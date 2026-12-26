@@ -1435,6 +1435,39 @@ def export_orrery_to_gguf(
                 "orrery_rms_norm_eps": str(float(rms_eps)),
                 "orrery_bos_token_id": str(int(cfg.get("bos_token_id", tok_payload["bos_token_id"]))),
             }
+            ckpt_base = os.path.realpath(str(ckpt_dir))
+            ckpt_prefix = ckpt_base if ckpt_base.endswith(os.sep) else ckpt_base + os.sep
+            rc_candidate = os.path.join(ckpt_base, "cplm_lexical_receipt.json")
+            if os.path.lexists(rc_candidate):
+                rc_real = os.path.realpath(rc_candidate)
+                if not rc_real.startswith(ckpt_prefix) or os.path.dirname(rc_real) != ckpt_base:
+                    raise ValueError(
+                        f"CPLM lexical receipt resolves outside checkpoint directory {ckpt_base}: {rc_candidate}"
+                    )
+                if not os.path.isfile(rc_real):
+                    raise ValueError(f"CPLM lexical receipt is not a regular file: {rc_real}")
+                rc_size = int(os.path.getsize(rc_real))
+                if rc_size > 1_048_576:
+                    raise ValueError(f"CPLM lexical receipt exceeds 1 MiB limit ({rc_size} bytes): {rc_real}")
+                _lr = json.loads(Path(rc_real).read_text(encoding="utf-8"))
+                if not isinstance(_lr, dict) or not isinstance(_lr.get("disjointness"), dict):
+                    raise ValueError(f"Invalid CPLM lexical receipt structure in {rc_real}")
+                _ov = _lr["disjointness"].get("overlap_detected")
+                if not isinstance(_ov, bool):
+                    raise ValueError(f"CPLM lexical receipt missing bool disjointness.overlap_detected in {rc_real}")
+                if _ov:
+                    raise ValueError(
+                        f"Refusing GGUF export: CPLM lexical receipt reports overlap_detected=True in {rc_real}"
+                    )
+                _tok_read = _lr.get("total_tokens_read")
+                if isinstance(_tok_read, bool) or not isinstance(_tok_read, int) or _tok_read < 0:
+                    raise ValueError(f"Invalid total_tokens_read={_tok_read!r} in CPLM lexical receipt {rc_real}")
+                _rc_sha = _lr.get("receipt_sha256")
+                if not isinstance(_rc_sha, str) or not _rc_sha:
+                    raise ValueError(f"Missing receipt_sha256 in CPLM lexical receipt {rc_real}")
+                cplm_meta["orrery_cplm_lex_receipt_sha256"] = _rc_sha
+                cplm_meta["orrery_cplm_lex_tokens_read"] = str(_tok_read)
+                cplm_meta["orrery_cplm_lex_overlap_detected"] = "0"
             _save_safetensors(cplm_dict, str(cplm_sidecar_path), metadata=cplm_meta)
             cplm_sidecar_tensors = len(cplm_dict)
         modelfile_path: Path | None = None

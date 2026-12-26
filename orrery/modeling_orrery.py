@@ -23,7 +23,7 @@ from pathlib import Path
 import shutil
 import sys
 from dataclasses import dataclass
-from typing import Any, Collection, Sequence
+from typing import Any, Collection, Iterable, Sequence
 
 import torch
 import torch.nn as nn
@@ -2055,6 +2055,7 @@ class _AttnForwardCtx:
         "doc_ids",
         "kv_valid",
         "value_residual",
+        "causal_right_padding",
         "v_first",
         "_dense",
         "_block_mask",
@@ -2068,10 +2069,12 @@ class _AttnForwardCtx:
         kv_valid: torch.Tensor | None = None,
         value_residual: bool = False,
         rocm_varlen_meta: tuple[torch.Tensor, int] | None = None,
+        causal_right_padding: bool = False,
     ):
         self.doc_ids = doc_ids  # [B, T] long, or None
         self.kv_valid = kv_valid  # [B, T] bool (False = pad key), or None
         self.value_residual = value_residual
+        self.causal_right_padding = bool(causal_right_padding)
         self.v_first: torch.Tensor | None = None
         self._dense: torch.Tensor | None = None
         self._block_mask: Any = None
@@ -2572,6 +2575,16 @@ class GroupedQueryAttention(nn.Module):
             if kv_len != seq_len:
                 raise ValueError("intra_doc_mask attention cannot be combined with a KV cache or past keys.")
             attn_out = self._doc_attention(q, k, v, attn_ctx)
+        elif (
+            attention_mask is not None
+            and attn_ctx is not None
+            and attn_ctx.causal_right_padding
+            and seq_len == kv_len
+        ):
+            # Caller guarantees strictly right-padded valid prefixes with loss masking on pad rows:
+            # native causal SDPA avoids materializing quadratic [B, 1, T, T] boolean masks while keeping
+            # the 2D [B, T] mask available for router stats, CPLM state, and recurrent layers.
+            attn_out = self._sdpa(q, k, v, is_causal=True)
         elif attention_mask is not None:
             # attention_mask: [B, kv_len] (1=real token, 0=pad)
             if seq_len == 1 and not self.training:
@@ -2786,6 +2799,7 @@ class FlexOlmoMoEFFN(nn.Module):
         if not isinstance(rb_mode, str) or rb_mode not in ROUTER_BIAS_MODES:
             raise ValueError(f"router_bias_mode must be one of {ROUTER_BIAS_MODES}, got {rb_mode!r}")
         self.router_bias_mode: str = rb_mode
+        self.moe_dispatch_mode: str = "segmented"
 
         if self.num_experts == 1:
             ffn_cls = ReLU2FFN if getattr(config, "mlp_act", "swiglu") == "relu2" else SwiGLUFFN
@@ -2947,7 +2961,10 @@ class FlexOlmoMoEFFN(nn.Module):
                 routed_3d = self.experts[e_idx](x) * weight_e
             routed_counts_f32: torch.Tensor | None = None
         else:
-            routed, routed_counts_f32 = self._dispatch_routed_experts(flat, topk_idx, topk_vals)
+            if self.moe_dispatch_mode == "padded_zero_sync":
+                routed, routed_counts_f32 = self._dispatch_routed_experts_zero_sync(flat, topk_idx, topk_vals)
+            else:
+                routed, routed_counts_f32 = self._dispatch_routed_experts(flat, topk_idx, topk_vals)
             routed_3d = routed.view(bsz, seq_len, dim)
 
         # Switch/GShard load-balancing auxiliary loss: f_i is the dispatch frequency over all top-k assignments
@@ -3064,6 +3081,76 @@ class FlexOlmoMoEFFN(nn.Module):
                 routed.index_add_(0, tok_ids, y_e * w_e)
 
         return routed, counts_i64.to(dtype=torch.float32) / float(self.top_k)
+
+    def _dispatch_routed_experts_zero_sync(
+        self,
+        flat: torch.Tensor,
+        topk_idx: torch.Tensor,
+        topk_vals: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Dispatch routed experts with zero D2H host syncs and FP8/MXFP8-aligned zero padding.
+
+        Ideal for compact expert banks (e.g. 3x1 top_k=2) and ``torch.compile``: eliminates
+        ``counts_i64.tolist()`` host synchronization and Dynamo graph breaks while preserving
+        exact per-token gating and aligned GEMM row counts.
+
+        Caveats vs segmented dispatch:
+        - Runs all ``num_experts`` on ``pad_align(N)`` rows (``E * pad_align(N)`` dense FLOPs/activations);
+          avoid on sparse banks where ``num_experts / top_k > 2.0``.
+        - Empty-expert weights receive exact ``0.0`` gradients (rather than ``None``), which triggers
+          AdamW weight decay on inactive experts if used outside standard training.
+        - IEEE-754 ``0 * Inf/NaN == NaN``: assumes finite hidden states and weights.
+        """
+        n_tok, _dim = flat.shape
+        if n_tok == 0:
+            return flat.clone(), flat.new_zeros((self.num_experts,), dtype=torch.float32)
+
+        override_align = getattr(self, "_routed_pad_align_override", None)
+        dev_type = flat.device.type
+        if override_align is not None:
+            align = max(1, int(override_align))
+        else:
+            align = 1
+            for expert in self.experts:
+                align = max(align, _expert_fp8_pad_align(expert, dev_type))
+
+        if align > 1:
+            rem = n_tok % align
+            x_in = F.pad(flat, (0, 0, 0, align - rem)) if rem != 0 else flat
+        else:
+            x_in = flat
+
+        routed: torch.Tensor | None = None
+        expert_counts: list[torch.Tensor] = []
+        for e_idx, expert in enumerate(self.experts):
+            is_e = topk_idx == e_idx  # [N, top_k]
+            expert_counts.append(is_e.sum())
+            w_e = (topk_vals * is_e.to(dtype=topk_vals.dtype)).sum(dim=-1, keepdim=True)  # [N, 1]
+            y_e = expert(x_in)
+            if x_in is not flat:
+                y_e = y_e[:n_tok]
+            contrib = y_e * w_e
+            routed = contrib if routed is None else (routed + contrib)
+
+        assert routed is not None
+        counts_f32 = torch.stack(expert_counts, dim=0).to(dtype=torch.float32)
+        return routed, counts_f32 / float(self.top_k)
+
+    def set_moe_dispatch_mode(self, mode: str) -> None:
+        if mode not in ("segmented", "padded_zero_sync"):
+            raise ValueError(f"moe_dispatch_mode must be 'segmented' or 'padded_zero_sync', got {mode!r}")
+        if mode == "padded_zero_sync" and self.num_experts > 1:
+            ratio = float(self.num_experts) / max(1, int(self.top_k))
+            if ratio > 2.0 and not getattr(self, "_warned_padded_zero_sync_ratio", False):
+                self._warned_padded_zero_sync_ratio = True
+                _LOGGER.warning(
+                    "moe_dispatch_mode='padded_zero_sync' enabled with num_experts=%d, top_k=%d "
+                    "(E/top_k=%.2f > 2.0); dense padded dispatch evaluates all experts on every token.",
+                    self.num_experts,
+                    self.top_k,
+                    ratio,
+                )
+        self.moe_dispatch_mode = mode
 
     @torch.no_grad()
     def _accumulate_expert_load_(self, load_vec: torch.Tensor | None) -> None:
@@ -4572,6 +4659,7 @@ class OrreryModel(OrreryPreTrainedModel):
         num_recursions: int | None = None,
         force_recurrent: bool = False,
         packed_doc_mask: bool | None = None,
+        causal_right_padding: bool = False,
         *,
         rope_dtype: torch.dtype | None = None,
         device: torch.device | str | None = None,
@@ -4729,8 +4817,11 @@ class OrreryModel(OrreryPreTrainedModel):
                 rocm_varlen_meta=precomputed_varlen,
             )
             self._prebuild_doc_masks(attn_ctx, device)
-        elif use_value_residual_mix:
-            attn_ctx = _AttnForwardCtx(value_residual=True)
+        elif use_value_residual_mix or (causal_right_padding and kv_mask is not None and past_len == 0):
+            attn_ctx = _AttnForwardCtx(
+                value_residual=use_value_residual_mix,
+                causal_right_padding=bool(causal_right_padding and kv_mask is not None and past_len == 0),
+            )
 
         ctx = OrreryForwardCtx(
             input_ids=input_ids,
@@ -5222,6 +5313,7 @@ class OrreryModel(OrreryPreTrainedModel):
         return_dict: bool | None = True,
         packed_doc_mask: bool | None = None,
         capture_recursion: int | None = None,
+        causal_right_padding: bool = False,
         **kwargs,
     ) -> BaseModelOutputWithPast:
         if "cache" in kwargs and past_key_values is None:
@@ -5237,6 +5329,7 @@ class OrreryModel(OrreryPreTrainedModel):
             num_recursions=num_recursions,
             force_recurrent=force_recurrent,
             packed_doc_mask=packed_doc_mask,
+            causal_right_padding=causal_right_padding,
         )
         x = self.embed(ctx, inputs_embeds=inputs_embeds)
         stage = self.run_blocks(x, ctx, capture_recursion=capture_recursion)
@@ -6273,41 +6366,70 @@ class CPLMPointerHead(nn.Module):
     @torch.no_grad()
     def build_and_set_lexical_memory(
         self,
-        tokens: torch.Tensor,
+        tokens: torch.Tensor | Iterable[torch.Tensor | None],
         *,
         bos_token_id: int | None = None,
         min_count: int = 2,
     ) -> dict[str, int]:
-        """Build document-isolated 1-gram and 2-gram top-K successor tables from a 1-D or 2-D training token tensor."""
+        """Build document-isolated 1-gram and 2-gram top-K successor tables from a tensor or chunk stream."""
         if not self.use_novel_lexical_mem:
             raise ValueError("build_and_set_lexical_memory requires config.cplm_use_novel_lexical_mem=True")
         eff_bos = self.bos_token_id if bos_token_id is None else bos_token_id
-        rows = tokens.detach().cpu().to(torch.int64)
-        if rows.ndim == 1:
-            rows = rows.unsqueeze(0)
-        elif rows.ndim != 2:
-            raise ValueError(f"Expected 1-D or 2-D token tensor, got {tuple(rows.shape)}")
         from collections import Counter, defaultdict
 
         uni_map: dict[int, Counter[int]] = defaultdict(Counter)
         bi_map: dict[int, Counter[int]] = defaultdict(Counter)
         v_cap = self.vocab_size
         sep_id = int(eff_bos) if eff_bos is not None else -1
-        for row_list in rows.tolist():
-            n = len(row_list)
-            for idx in range(n - 1):
-                cur_tok = int(row_list[idx])
-                nxt_tok = int(row_list[idx + 1])
+
+        def _ingest_row(row_list: list[int], prev_tail: list[int]) -> list[int]:
+            if not row_list:
+                return prev_tail
+            combined = (prev_tail + row_list) if prev_tail else row_list
+            prefix_len = len(prev_tail)
+            n = len(combined)
+            # Emit every transition (cur_tok -> nxt_tok) whose nxt_tok lies in row_list (index >= prefix_len).
+            start_idx = max(0, prefix_len - 1)
+            for idx in range(start_idx, n - 1):
+                cur_tok = int(combined[idx])
+                nxt_tok = int(combined[idx + 1])
                 if not (0 <= cur_tok < v_cap and 0 <= nxt_tok < v_cap):
                     continue
                 if nxt_tok == sep_id:
                     continue  # never cross a document boundary or emit separator as a successor
                 uni_map[cur_tok][nxt_tok] += 1
                 if idx >= 1 and cur_tok != sep_id:
-                    prev_tok = int(row_list[idx - 1])
+                    prev_tok = int(combined[idx - 1])
                     if 0 <= prev_tok < v_cap:
                         bi_key = (prev_tok << 32) | cur_tok
                         bi_map[bi_key][nxt_tok] += 1
+            return [int(combined[-2]), int(combined[-1])] if n >= 2 else [int(combined[-1])]
+
+        if isinstance(tokens, torch.Tensor):
+            rows = tokens.detach().cpu().to(torch.int64)
+            if rows.ndim == 1:
+                rows = rows.unsqueeze(0)
+            elif rows.ndim != 2:
+                raise ValueError(f"Expected 1-D or 2-D token tensor, got {tuple(rows.shape)}")
+            for row_list in rows.tolist():
+                _ingest_row(row_list, [])
+        else:
+            carry: list[int] = []
+            for chunk in tokens:
+                if chunk is None:
+                    carry = []
+                    continue
+                if not isinstance(chunk, torch.Tensor):
+                    raise ValueError(f"Expected torch.Tensor or None in token stream, got {type(chunk).__name__}")
+                rows = chunk.detach().cpu().to(torch.int64)
+                if rows.ndim == 1:
+                    carry = _ingest_row(rows.tolist(), carry)
+                elif rows.ndim == 2:
+                    carry = []
+                    for row_list in rows.tolist():
+                        _ingest_row(row_list, [])
+                else:
+                    raise ValueError(f"Expected 1-D or 2-D token chunk, got {tuple(rows.shape)}")
 
         k_cap = self.lexical_top_k
         min_c = max(1, int(min_count))
@@ -8183,6 +8305,17 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                 self.cplm_head = new_head
         return self.cplm_head
 
+    def set_moe_dispatch_mode(self, mode: str) -> int:
+        """Set runtime MoE routed-expert dispatch mode ('segmented' or 'padded_zero_sync') on all MoE blocks."""
+        if mode not in ("segmented", "padded_zero_sync"):
+            raise ValueError(f"moe_dispatch_mode must be 'segmented' or 'padded_zero_sync', got {mode!r}")
+        count = 0
+        for m in self.modules():
+            if isinstance(m, FlexOlmoMoEFFN) and m.num_experts > 1:
+                m.set_moe_dispatch_mode(mode)
+                count += 1
+        return count
+
     @torch.no_grad()
     def reset_aux_loss_free_router_accumulators(self, *, reset_integral: bool = False) -> None:
         """Discard accumulated microbatch expert load stats (e.g. on skipped or diagnostic steps)."""
@@ -8191,8 +8324,8 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                 m.reset_expert_load_stats_(reset_integral=reset_integral)
 
     @torch.no_grad()
-    def update_aux_loss_free_router_biases(self) -> int:
-        """Update all FlexOlmo aux-loss-free `exp_probs_b` buffers after an optimizer step (DDP-safe)."""
+    def update_aux_loss_free_router_biases(self, *, return_count: bool = True) -> int:
+        """Vectorized aux-loss-free `exp_probs_b` update across all MoE blocks (DDP-safe, zero per-layer syncs)."""
         mods = [
             m
             for m in self.modules()
@@ -8209,26 +8342,88 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
             and torch.distributed.is_initialized()
             and torch.distributed.get_world_size() > 1
         )
-        updated = 0
+        groups: dict[tuple[torch.device, int, str], list[FlexOlmoMoEFFN]] = {}
+        for m in mods:
+            assert m.exp_probs_b is not None
+            if m.exp_probs_b.dtype != torch.float32:
+                m.exp_probs_b.data = m.exp_probs_b.data.to(dtype=torch.float32)
+            dev = m.exp_probs_b.device
+            if m._expert_load_integral.dtype != torch.float32 or m._expert_load_integral.device != dev:
+                m._expert_load_integral = m._expert_load_integral.to(device=dev, dtype=torch.float32)
+            mode = str(m.router_bias_mode)
+            if mode not in ROUTER_BIAS_MODES:
+                raise ValueError(f"router_bias_mode must be one of {ROUTER_BIAS_MODES}, got {mode!r}")
+            groups.setdefault((dev, int(m.num_experts), mode), []).append(m)
+
+        packed_all: torch.Tensor | None = None
         if ddp_sync:
-            dev = mods[0]._expert_load_sum.device
-            packed = torch.stack(
-                [
-                    torch.cat([m._expert_load_sum.to(device=dev, dtype=torch.float32), m._expert_load_tokens.to(device=dev, dtype=torch.float32).reshape(1)])
-                    for m in mods
-                ],
-                dim=0,
-            )
-            torch.distributed.all_reduce(packed, op=torch.distributed.ReduceOp.SUM)
-            for idx, m in enumerate(mods):
-                row = packed[idx]
-                if m.update_router_bias_(load_sum=row[:-1], load_tokens=row[-1]):
-                    updated += 1
-        else:
+            # Preserve exact single all_reduce across all active MoE layers (matching legacy DDP ordering).
+            reduce_dev = mods[0]._expert_load_sum.device
+            max_e = max(int(m.num_experts) for m in mods)
+            rows_ddp: list[torch.Tensor] = []
             for m in mods:
-                if m.update_router_bias_():
-                    updated += 1
-        return updated
+                e_m = int(m.num_experts)
+                ls = m._expert_load_sum.to(device=reduce_dev, dtype=torch.float32)
+                if e_m < max_e:
+                    ls = F.pad(ls, (0, max_e - e_m))
+                lt = m._expert_load_tokens.to(device=reduce_dev, dtype=torch.float32).reshape(1)
+                rows_ddp.append(torch.cat([ls, lt], dim=0))
+            packed_all = torch.stack(rows_ddp, dim=0)
+            torch.distributed.all_reduce(packed_all, op=torch.distributed.ReduceOp.SUM)
+        mod_to_idx = {id(m): i for i, m in enumerate(mods)}
+
+        valid_totals: list[torch.Tensor] = []
+        for (dev, num_exp, mode), g_mods in groups.items():
+            if packed_all is not None:
+                idxs = [mod_to_idx[id(m)] for m in g_mods]
+                grp_rows = packed_all[idxs].to(device=dev, dtype=torch.float32)
+                l_sum = grp_rows[:, :num_exp]
+                l_tok = grp_rows[:, -1]
+            else:
+                l_sum = torch.stack([m._expert_load_sum.detach().to(device=dev, dtype=torch.float32) for m in g_mods], dim=0)
+                l_tok = torch.stack(
+                    [m._expert_load_tokens.detach().to(device=dev, dtype=torch.float32).reshape(()) for m in g_mods], dim=0
+                )
+            tok_ok = torch.isfinite(l_tok) & (l_tok > 0.0)
+            safe_tok = torch.where(tok_ok, l_tok, torch.ones_like(l_tok))
+            f_i = l_sum / safe_tok.unsqueeze(-1)
+            valid = tok_ok & torch.isfinite(f_i).all(dim=-1)
+            valid_col = valid.unsqueeze(-1)
+            target = 1.0 / float(num_exp)
+            f_i_safe = torch.where(valid_col, f_i, torch.full_like(f_i, target))
+            speeds = torch.tensor(
+                [float(m.router_bias_update_speed) for m in g_mods], device=dev, dtype=torch.float32
+            ).unsqueeze(-1)
+            bias_old = torch.stack([m.exp_probs_b.detach() for m in g_mods], dim=0)
+
+            if mode == "sign":
+                delta = speeds * torch.sign(target - f_i_safe)
+            else:  # "pi"
+                integ_old = torch.stack([m._expert_load_integral.detach() for m in g_mods], dim=0)
+                err = (target - f_i_safe) / max(target, 1e-6)
+                integ_cand = (integ_old * 0.9 + err).clamp(-5.0, 5.0)
+                integ_new = torch.where(valid_col, integ_cand, integ_old)
+                delta = (speeds * (err + 0.25 * integ_new)).clamp(-2.0 * speeds, 2.0 * speeds)
+                delta = delta - delta.mean(dim=-1, keepdim=True)
+                for row_i, m in enumerate(g_mods):
+                    m._expert_load_integral.copy_(integ_new[row_i])
+
+            bias_cand = bias_old + delta
+            bias_cand = bias_cand - bias_cand.mean(dim=-1, keepdim=True)
+            bias_new = torch.where(valid_col, bias_cand, bias_old)
+            for row_i, m in enumerate(g_mods):
+                assert m.exp_probs_b is not None
+                m.exp_probs_b.copy_(bias_new[row_i])
+                m.reset_expert_load_stats_(reset_integral=False)
+            if return_count:
+                valid_totals.append(valid.to(dtype=torch.int64).sum())
+
+        if not return_count:
+            return 0
+        total_updated = 0
+        for t_cnt in valid_totals:
+            total_updated += int(t_cnt.item())
+        return total_updated
 
     def parameter_summary(self) -> dict[str, int]:
         total = sum(p.numel() for p in self.parameters())

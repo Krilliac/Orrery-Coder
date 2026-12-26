@@ -467,10 +467,12 @@ def read_examples(path: Path, tokenizer, max_length: int, limit: int, truncate_r
 
 
 def collate_examples(examples, pad_id: int, device: torch.device, causal_right_padding: bool = False, padding_multiple: int = 8):
-    width = math.ceil(max(len(row["input_ids"]) for row in examples) / padding_multiple) * padding_multiple
+    max_len = max(len(row["input_ids"]) for row in examples)
+    width = math.ceil(max_len / padding_multiple) * padding_multiple
+    all_unpadded = all(len(row["input_ids"]) == width for row in examples)
     ids = torch.full((len(examples), width), pad_id, dtype=torch.long)
     labels = torch.full_like(ids, -100)
-    mask = None if causal_right_padding else torch.zeros_like(ids)
+    mask = None if (causal_right_padding or all_unpadded) else torch.zeros_like(ids)
     for i, example in enumerate(examples):
         n = len(example["input_ids"])
         tokens = example["input_ids"]
@@ -560,8 +562,12 @@ def run_sft_microbatches(
         chunk_input_tokens = sum(len(row["input_ids"]) for row in selected)
         chunk_supervised = sum(row["target_tokens"] for row in selected)
         batch = collate_examples(selected, pad_id, device, causal_right_padding, padding_multiple)
+        # collate_examples always builds strictly right-padded prefixes with -100 pad labels,
+        # so native causal SDPA skips quadratic [B, 1, T, T] boolean masks while keeping the 2D
+        # [B, T] attention_mask intact for router load stats, CPLM state, and recurrent layers.
+        call_fwd_kw = {**extra_fwd_kw, "causal_right_padding": True} if "attention_mask" in batch else extra_fwd_kw
         with _autocast(device):
-            out = model(**batch, use_cache=False, return_pure_ce=not use_router_aux_loss, **extra_fwd_kw)
+            out = model(**batch, use_cache=False, return_pure_ce=not use_router_aux_loss, **call_fwd_kw)
             if (
                 use_router_aux_loss
                 and getattr(out, "aux_loss", None) is not None
@@ -599,8 +605,9 @@ def evaluate(model, rows, batch_size, tokenizer, device, causal_right_padding=Fa
             selected = rows[start:start + batch_size]
             targets = sum(row["target_tokens"] for row in selected)
             batch = collate_examples(selected, tokenizer.pad_token_id, device, causal_right_padding)
+            call_fwd_kw = {**extra_fwd_kw, "causal_right_padding": True} if "attention_mask" in batch else extra_fwd_kw
             with _autocast(device):
-                loss = model(**batch, use_cache=False, return_pure_ce=True, **extra_fwd_kw).loss
+                loss = model(**batch, use_cache=False, return_pure_ce=True, **call_fwd_kw).loss
             loss_sum.add_(loss.detach().float() * targets)
             count += targets
     finally:
@@ -841,6 +848,18 @@ def build_parser():
                    help="Enable Wave-7 10-feature stop-grad uncertainty + match-margin CPLM mixture gate when attaching --use-cplm-head.")
     p.add_argument("--use-cplm-support-tilt", action="store_true",
                    help="Enable 12-feature zero-init active-support log-odds partition tilt (+13 params) inside CPLM head.")
+    p.add_argument("--use-cplm-novel-lexical-mem", action="store_true",
+                   help="Enable exclusive novel-token 1/2-gram train-only lexical memory branch inside CPLM head.")
+    p.add_argument("--cplm-lexical-data-dir", type=Path, default=None,
+                   help="Directory of disjoint uint16 .bin shard(s) (or manifest.json) for CPLM novel lexical memory (zero-mmap streaming).")
+    p.add_argument("--cplm-lexical-max-tokens", type=int, default=6_000_000,
+                   help="Maximum tokens streamed from --cplm-lexical-data-dir for CPLM novel lexical memory.")
+    p.add_argument("--cplm-lexical-top-k", type=int, default=32,
+                   help="Top-K successors kept per 1-gram/2-gram context in CPLM novel lexical memory.")
+    p.add_argument("--cplm-lexical-min-count", type=int, default=2,
+                   help="Minimum occurrence count required to retain a successor entry in CPLM novel lexical memory.")
+    p.add_argument("--cplm-lexical-disjoint-skip-tokens", type=int, default=0,
+                   help="Leading tokens skipped in --cplm-lexical-data-dir to keep lexical counts disjoint from train.")
     p.add_argument("--use-aux-loss-free-router", action="store_true",
                    help="Enable DeepSeek-V3 / GLM-4.5 aux-loss-free router bias balancing (`exp_probs_b`)")
     p.add_argument("--router-bias-update-speed", type=float, default=None,
@@ -922,26 +941,99 @@ def main(argv=None):
     model = OrreryForCausalLM.from_pretrained(args.model, local_files_only=True,
                                              **({"dtype": "auto"} if use_native_dtype else {"dtype": torch.float32}))
     if (
-        getattr(args, "use_cplm_uncertainty_gate", False) or getattr(args, "use_cplm_support_tilt", False)
+        getattr(args, "use_cplm_uncertainty_gate", False)
+        or getattr(args, "use_cplm_support_tilt", False)
+        or getattr(args, "use_cplm_novel_lexical_mem", False)
     ) and bool(getattr(args, "no_cplm_induction", False)):
-        raise ValueError("--use-cplm-uncertainty-gate / --use-cplm-support-tilt cannot be combined with --no-cplm-induction")
+        raise ValueError("--use-cplm-uncertainty-gate / --use-cplm-support-tilt / --use-cplm-novel-lexical-mem cannot be combined with --no-cplm-induction")
+    if getattr(args, "use_cplm_novel_lexical_mem", False):
+        if int(getattr(args, "cplm_lexical_max_tokens", 6_000_000)) < 1:
+            raise ValueError(f"--cplm-lexical-max-tokens must be >= 1, got {args.cplm_lexical_max_tokens}")
+        if int(getattr(args, "cplm_lexical_top_k", 32)) < 1:
+            raise ValueError(f"--cplm-lexical-top-k must be >= 1, got {args.cplm_lexical_top_k}")
+        if int(getattr(args, "cplm_lexical_min_count", 2)) < 1:
+            raise ValueError(f"--cplm-lexical-min-count must be >= 1, got {args.cplm_lexical_min_count}")
+        if int(getattr(args, "cplm_lexical_disjoint_skip_tokens", 0)) < 0:
+            raise ValueError(f"--cplm-lexical-disjoint-skip-tokens must be >= 0, got {args.cplm_lexical_disjoint_skip_tokens}")
+        if args.cplm_lexical_data_dir is not None and not Path(args.cplm_lexical_data_dir).is_dir():
+            raise ValueError(f"--cplm-lexical-data-dir does not exist or is not a directory: {args.cplm_lexical_data_dir}")
+        if not getattr(args, "use_cplm_head", False) and model.cplm_head is None:
+            raise ValueError("--use-cplm-novel-lexical-mem requires --use-cplm-head or a checkpoint with use_cplm_head=True")
+    elif getattr(args, "cplm_lexical_data_dir", None) is not None:
+        raise ValueError("--cplm-lexical-data-dir requires --use-cplm-novel-lexical-mem")
     if (
         getattr(args, "use_cplm_head", False)
         or getattr(args, "use_cplm_uncertainty_gate", False)
         or getattr(args, "use_cplm_support_tilt", False)
+        or getattr(args, "use_cplm_novel_lexical_mem", False)
     ):
         had_cplm = model.cplm_head is not None
+        explicit_lex_k = argv is None and any(a == "--cplm-lexical-top-k" or a.startswith("--cplm-lexical-top-k=") for a in sys.argv[1:]) or (
+            argv is not None and any(a == "--cplm-lexical-top-k" or a.startswith("--cplm-lexical-top-k=") for a in argv)
+        )
         model.enable_cplm_head(
             cplm_dim=int(getattr(args, "cplm_dim", 64)) if not had_cplm else None,
             use_induction=False if bool(getattr(args, "no_cplm_induction", False)) else (True if not had_cplm else None),
             use_pmi_prior=True if bool(getattr(args, "use_cplm_pmi_prior", False)) else None,
             use_uncertainty_gate=(
                 True
-                if (getattr(args, "use_cplm_uncertainty_gate", False) or getattr(args, "use_cplm_support_tilt", False))
+                if (
+                    getattr(args, "use_cplm_uncertainty_gate", False)
+                    or getattr(args, "use_cplm_support_tilt", False)
+                    or getattr(args, "use_cplm_novel_lexical_mem", False)
+                )
                 else None
             ),
             use_support_tilt=True if getattr(args, "use_cplm_support_tilt", False) else None,
+            use_novel_lexical_mem=True if getattr(args, "use_cplm_novel_lexical_mem", False) else None,
+            lexical_top_k=(
+                int(getattr(args, "cplm_lexical_top_k", 32))
+                if (getattr(args, "use_cplm_novel_lexical_mem", False) and (not had_cplm or explicit_lex_k))
+                else None
+            ),
         )
+    _needs_post_resume_lex = False
+    if model.cplm_head is not None and model.cplm_head.use_novel_lexical_mem:
+        had_populated_lex = bool(
+            model.cplm_head.lex_uni_keys.numel() > 0 or model.cplm_head.lex_bi_keys.numel() > 0
+        )
+        if not had_populated_lex and args.cplm_lexical_data_dir is None:
+            raise ValueError(
+                "CPLM novel lexical memory is enabled with empty buffers; pass --cplm-lexical-data-dir "
+                "pointing to a disjoint uint16 .bin shard directory."
+            )
+        if args.cplm_lexical_data_dir is not None and (not had_populated_lex or args.resume is None):
+            if args.resume is not None and args.tune == "full":
+                # Defer until after resume state_dict is loaded so we never write a stale receipt before overwrite.
+                _needs_post_resume_lex = True
+            else:
+                from orrery.cplm_lexical import build_cplm_lexical_memory_from_dir
+
+                lex_receipt = build_cplm_lexical_memory_from_dir(
+                    model.cplm_head,
+                    lexical_data_dir=args.cplm_lexical_data_dir,
+                    max_tokens=int(args.cplm_lexical_max_tokens),
+                    min_count=int(args.cplm_lexical_min_count),
+                    skip_tokens=int(args.cplm_lexical_disjoint_skip_tokens),
+                    bos_token_id=getattr(model.config, "bos_token_id", None),
+                    train_source_paths=[args.train],
+                    val_source_paths=[args.validation],
+                    receipt_path=args.out / "cplm_lexical_receipt.json",
+                )
+                print(
+                    json.dumps(
+                        {
+                            "event": "cplm_lexical_built",
+                            "total_tokens_read": lex_receipt["total_tokens_read"],
+                            "uni_contexts": lex_receipt["uni_contexts"],
+                            "bi_contexts": lex_receipt["bi_contexts"],
+                            "stored_entries": lex_receipt["stored_entries"],
+                            "overlap_detected": lex_receipt["disjointness"]["overlap_detected"],
+                            "receipt_sha256": lex_receipt["receipt_sha256"],
+                        }
+                    ),
+                    flush=True,
+                )
     if (
         getattr(args, "use_aux_loss_free_router", False)
         or getattr(args, "router_bias_update_speed", None) is not None
@@ -1092,8 +1184,41 @@ def main(argv=None):
                 raise ValueError("Sparse tuning requires an adapter checkpoint from the same mode")
             load_sparse_parameter_state(model, saved["model"])
         else:
+            from orrery.cplm_lexical import sync_dynamic_lexical_buffers
+
+            sync_dynamic_lexical_buffers(model, saved["model"])
             model.load_state_dict(saved["model"], strict=True)
             load_router_pi_integrals(model, saved.get("router_pi_integrals"))
+            if _needs_post_resume_lex and model.cplm_head is not None and (
+                model.cplm_head.lex_uni_keys.numel() == 0 and model.cplm_head.lex_bi_keys.numel() == 0
+            ):
+                from orrery.cplm_lexical import build_cplm_lexical_memory_from_dir
+
+                lex_receipt = build_cplm_lexical_memory_from_dir(
+                    model.cplm_head,
+                    lexical_data_dir=args.cplm_lexical_data_dir,
+                    max_tokens=int(args.cplm_lexical_max_tokens),
+                    min_count=int(args.cplm_lexical_min_count),
+                    skip_tokens=int(args.cplm_lexical_disjoint_skip_tokens),
+                    bos_token_id=getattr(model.config, "bos_token_id", None),
+                    train_source_paths=[args.train],
+                    val_source_paths=[args.validation],
+                    receipt_path=args.out / "cplm_lexical_receipt.json",
+                )
+                print(
+                    json.dumps(
+                        {
+                            "event": "cplm_lexical_built",
+                            "total_tokens_read": lex_receipt["total_tokens_read"],
+                            "uni_contexts": lex_receipt["uni_contexts"],
+                            "bi_contexts": lex_receipt["bi_contexts"],
+                            "stored_entries": lex_receipt["stored_entries"],
+                            "overlap_detected": lex_receipt["disjointness"]["overlap_detected"],
+                            "receipt_sha256": lex_receipt["receipt_sha256"],
+                        }
+                    ),
+                    flush=True,
+                )
         optimizer.load_state_dict(saved["optimizer"])
         step, epoch, cursor, best_loss = saved["step"], saved["epoch"], saved["cursor"], saved["best_loss"]
         best_step = saved.get("best_step")

@@ -157,12 +157,15 @@ def sequence_logprobs(
     *,
     return_aux_loss: bool = False,
     return_lengths: bool = False,
+    causal_right_padding: bool = False,
 ):
     """Sum shifted assistant-token log probabilities without prompt or padding targets."""
     raw_model = model
     while hasattr(raw_model, "_orig_mod"):
         raw_model = raw_model._orig_mod
     extra_fwd_kw = _unpacked_chat_fwd_kwargs(raw_model)
+    if causal_right_padding and "attention_mask" in batch:
+        extra_fwd_kw = {**extra_fwd_kw, "causal_right_padding": True}
     outputs = model.model(
         input_ids=batch["input_ids"],
         attention_mask=batch.get("attention_mask"),
@@ -293,9 +296,11 @@ def score_pairs(
             batch = collate_examples(c_examples + r_examples, tokenizer.pad_token_id, device)
             with _autocast(device):
                 if return_lengths:
-                    scores, lengths = sequence_logprobs(model, batch, chunk_size, return_lengths=True)
+                    scores, lengths = sequence_logprobs(
+                        model, batch, chunk_size, return_lengths=True, causal_right_padding=True
+                    )
                     return scores[:n_rows], scores[n_rows:], lengths[:n_rows], lengths[n_rows:]
-                scores = sequence_logprobs(model, batch, chunk_size)
+                scores = sequence_logprobs(model, batch, chunk_size, causal_right_padding=True)
                 return [scores[:n_rows], scores[n_rows:]]
 
     result = []
@@ -306,23 +311,27 @@ def score_pairs(
         with _autocast(device):
             if return_aux_loss and return_lengths:
                 score, length, aux = sequence_logprobs(
-                    model, batch, chunk_size, return_aux_loss=True, return_lengths=True
+                    model, batch, chunk_size, return_aux_loss=True, return_lengths=True, causal_right_padding=True
                 )
                 result.append(score)
                 lengths.append(length)
                 if aux is not None:
                     aux_terms.append(aux)
             elif return_aux_loss:
-                score, aux = sequence_logprobs(model, batch, chunk_size, return_aux_loss=True)
+                score, aux = sequence_logprobs(
+                    model, batch, chunk_size, return_aux_loss=True, causal_right_padding=True
+                )
                 result.append(score)
                 if aux is not None:
                     aux_terms.append(aux)
             elif return_lengths:
-                score, length = sequence_logprobs(model, batch, chunk_size, return_lengths=True)
+                score, length = sequence_logprobs(
+                    model, batch, chunk_size, return_lengths=True, causal_right_padding=True
+                )
                 result.append(score)
                 lengths.append(length)
             else:
-                result.append(sequence_logprobs(model, batch, chunk_size))
+                result.append(sequence_logprobs(model, batch, chunk_size, causal_right_padding=True))
     aux_loss = sum(aux_terms) / len(aux_terms) if aux_terms else None
     if return_aux_loss and return_lengths:
         return result[0], result[1], lengths[0], lengths[1], aux_loss
@@ -381,12 +390,14 @@ def _score_pairs_no_grad_sorted(
         batch = collate_examples([g[3] for g in group], tokenizer.pad_token_id, device)
         with _autocast(device):
             if return_lengths:
-                sc, ln = sequence_logprobs(model, batch, eval_chunk, return_lengths=True)
+                sc, ln = sequence_logprobs(
+                    model, batch, eval_chunk, return_lengths=True, causal_right_padding=True
+                )
                 all_scores.index_copy_(0, orig_indices, sc)
                 assert all_lengths is not None
                 all_lengths.index_copy_(0, orig_indices, ln)
             else:
-                sc = sequence_logprobs(model, batch, eval_chunk)
+                sc = sequence_logprobs(model, batch, eval_chunk, causal_right_padding=True)
                 all_scores.index_copy_(0, orig_indices, sc)
 
     pairs_sc = all_scores.view(n_pairs, 2)

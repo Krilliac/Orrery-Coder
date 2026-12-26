@@ -977,6 +977,73 @@ def apply_checkpoint_mode(model: torch.nn.Module, mode: str) -> str:
     return mode
 
 
+def _compute_lexical_train_refs(
+    args: argparse.Namespace,
+    *,
+    manifest_info: dict[str, Any] | None,
+    family_specs: Sequence[Any],
+    family_manifests: dict[str, dict[str, Any]],
+    resume_file: Path | None,
+    ddp_active: bool,
+) -> tuple[list[Path], list[Path], list[tuple[Path, int, int]]]:
+    """Collect train/val shard refs and sound bounded train slice ranges for CPLM lexical disjointness checks."""
+
+    def _safe_lex_ref_shard(root_dir: Path, raw_name: Any) -> Path:
+        if (
+            not isinstance(raw_name, str)
+            or not raw_name
+            or "\x00" in raw_name
+            or "/" in raw_name
+            or "\\" in raw_name
+            or ":" in raw_name
+            or raw_name in (".", "..")
+        ):
+            raise ValueError(f"Unsafe shard filename in data manifest: {raw_name!r}")
+        root_base = os.path.realpath(str(root_dir))
+        prefix = root_base if root_base.endswith(os.sep) else root_base + os.sep
+        resolved_str = os.path.realpath(os.path.join(root_base, raw_name))
+        if not resolved_str.startswith(prefix) or os.path.dirname(resolved_str) != root_base:
+            raise ValueError(f"Manifest shard {raw_name!r} resolves outside data dir {root_base}")
+        return Path(resolved_str)
+
+    train_ref_shards: list[Path] = []
+    val_ref_shards: list[Path] = []
+    train_slice_bounds: list[tuple[Path, int, int]] = []
+    if family_specs:
+        for f_spec in family_specs:
+            f_man = family_manifests[f_spec.name]
+            for s_info in manifest_train_shards(f_man):
+                if isinstance(s_info, dict) and isinstance(s_info.get("filename"), str):
+                    train_ref_shards.append(_safe_lex_ref_shard(f_spec.data_dir, s_info["filename"]))
+            _val_info = (f_man.get("shards") or {}).get("val")
+            if isinstance(_val_info, dict) and isinstance(_val_info.get("filename"), str):
+                val_ref_shards.append(_safe_lex_ref_shard(f_spec.data_dir, _val_info["filename"]))
+    elif manifest_info is not None and args.data_dir is not None:
+        _dd = Path(args.data_dir)
+        _t_shards: list[Path] = []
+        for s_info in manifest_train_shards(manifest_info):
+            if isinstance(s_info, dict) and isinstance(s_info.get("filename"), str):
+                _t_shards.append(_safe_lex_ref_shard(_dd, s_info["filename"]))
+        train_ref_shards.extend(_t_shards)
+        _val_info = (manifest_info.get("shards") or {}).get("val")
+        if isinstance(_val_info, dict) and isinstance(_val_info.get("filename"), str):
+            val_ref_shards.append(_safe_lex_ref_shard(_dd, _val_info["filename"]))
+        # Only bound [0, planned_toks) when single-process sequential concat with zero wrap/shuffle/resume.
+        _can_bound = (
+            resume_file is None
+            and not ddp_active
+            and int(getattr(args, "world_size", 1)) == 1
+            and str(getattr(args, "pack_mode", "concat")) == "concat"
+            and not bool(getattr(args, "randomize_data_order", False))
+            and not bool(getattr(args, "doc_shuffle", False))
+            and not bool(getattr(args, "allow_epochs", False))
+        )
+        _planned_toks = int(args.steps) * int(args.batch_size) * int(args.grad_accum) * int(args.seq_len)
+        if _can_bound and len(_t_shards) == 1 and _planned_toks > 0:
+            train_slice_bounds.append((_t_shards[0], 0, _planned_toks))
+    return train_ref_shards, val_ref_shards, train_slice_bounds
+
+
 def _stream_shard_unigram_counts(
     shard_paths: list[Path],
     vocab_size: int,
@@ -3316,6 +3383,8 @@ def _build_config_from_args(
         )
         preset_cfg["cplm_use_support_tilt"] = bool(getattr(args, "use_cplm_support_tilt", False))
         preset_cfg["cplm_use_novel_lexical_mem"] = bool(getattr(args, "use_cplm_novel_lexical_mem", False))
+        if getattr(args, "cplm_lexical_top_k", None) is not None:
+            preset_cfg["cplm_lexical_top_k"] = int(args.cplm_lexical_top_k)
     if getattr(args, "resid_dropout", None) is not None:
         preset_cfg["resid_dropout"] = float(args.resid_dropout)
     if getattr(args, "embed_dropout", None) is not None:
@@ -3797,6 +3866,41 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--use-cplm-novel-lexical-mem",
         action="store_true",
         help="Enable exclusive novel-token 1/2-gram train-only lexical memory branch inside CPLM head",
+    )
+    parser.add_argument(
+        "--cplm-lexical-data-dir",
+        type=Path,
+        default=None,
+        help="Directory containing disjoint uint16 .bin shard(s) (or manifest.json) for building CPLM novel lexical memory (zero-mmap streaming)",
+    )
+    parser.add_argument(
+        "--cplm-lexical-max-tokens",
+        type=int,
+        default=6_000_000,
+        help="Maximum tokens streamed from --cplm-lexical-data-dir when building CPLM novel lexical memory",
+    )
+    parser.add_argument(
+        "--cplm-lexical-top-k",
+        type=int,
+        default=32,
+        help="Top-K successors kept per 1-gram/2-gram context in CPLM novel lexical memory",
+    )
+    parser.add_argument(
+        "--cplm-lexical-min-count",
+        type=int,
+        default=2,
+        help="Minimum occurrence count required to retain a successor entry in CPLM novel lexical memory",
+    )
+    parser.add_argument(
+        "--cplm-lexical-disjoint-skip-tokens",
+        type=int,
+        default=0,
+        help="Leading tokens skipped in --cplm-lexical-data-dir to keep lexical counts provably disjoint from the training slice",
+    )
+    parser.add_argument(
+        "--moe-zero-sync-dispatch",
+        action="store_true",
+        help="Runtime-only opt-in zero-host-sync padded MoE dispatch (eliminates per-block counts_i64.tolist() D2H syncs; ideal for 3x1 top_k=2)",
     )
     parser.add_argument("--resid-dropout", type=float, default=None, help="Dropout on each residual branch output (default: the config's 0.0)")
     parser.add_argument("--embed-dropout", type=float, default=None, help="Dropout on the token embeddings (default: the config's 0.0)")
@@ -4664,6 +4768,23 @@ def _validate_run_args(args: argparse.Namespace) -> None:
             problems.append("--use-cplm-novel-lexical-mem cannot be combined with --no-cplm-induction")
         if not getattr(args, "use_cplm_head", False) and getattr(args, "resume", None) is None:
             problems.append("--use-cplm-novel-lexical-mem on a fresh model requires --use-cplm-head")
+        lex_dir = getattr(args, "cplm_lexical_data_dir", None)
+        if lex_dir is None and getattr(args, "resume", None) is None:
+            problems.append("--use-cplm-novel-lexical-mem requires --cplm-lexical-data-dir (disjoint uint16 .bin shard dir)")
+        elif lex_dir is not None and not Path(lex_dir).is_dir():
+            problems.append(f"--cplm-lexical-data-dir does not exist or is not a directory: {lex_dir}")
+        if int(getattr(args, "cplm_lexical_max_tokens", 6_000_000)) < 1:
+            problems.append(f"--cplm-lexical-max-tokens must be >= 1, got {args.cplm_lexical_max_tokens}")
+        if int(getattr(args, "cplm_lexical_top_k", 32)) < 1:
+            problems.append(f"--cplm-lexical-top-k must be >= 1, got {args.cplm_lexical_top_k}")
+        if int(getattr(args, "cplm_lexical_min_count", 2)) < 1:
+            problems.append(f"--cplm-lexical-min-count must be >= 1, got {args.cplm_lexical_min_count}")
+        if int(getattr(args, "cplm_lexical_disjoint_skip_tokens", 0)) < 0:
+            problems.append(
+                f"--cplm-lexical-disjoint-skip-tokens must be >= 0, got {args.cplm_lexical_disjoint_skip_tokens}"
+            )
+    elif getattr(args, "cplm_lexical_data_dir", None) is not None:
+        problems.append("--cplm-lexical-data-dir requires --use-cplm-novel-lexical-mem")
     if getattr(args, "tune", "full") == "cplm-head" and not (
         getattr(args, "use_cplm_head", False)
         or getattr(args, "use_cplm_uncertainty_gate", False)
@@ -6014,14 +6135,26 @@ def _main_body(
             ),
             use_support_tilt=True if getattr(args, "use_cplm_support_tilt", False) else None,
             use_novel_lexical_mem=True if getattr(args, "use_cplm_novel_lexical_mem", False) else None,
+            lexical_top_k=(
+                int(getattr(args, "cplm_lexical_top_k", 32))
+                if (
+                    getattr(args, "use_cplm_novel_lexical_mem", False)
+                    and (not had_existing_cplm or any(a == "--cplm-lexical-top-k" or a.startswith("--cplm-lexical-top-k=") for a in cli_args))
+                )
+                else None
+            ),
         )
         print(
             f"CPLM pointer head active: copy_dim={cplm_mod.copy_dim}, "
             f"induction={cplm_mod.use_induction}, pmi_prior={cplm_mod.use_pmi_prior}, "
             f"uncertainty_gate={cplm_mod.use_uncertainty_gate}, support_tilt={cplm_mod.use_support_tilt}, "
-            f"novel_lexical_mem={cplm_mod.use_novel_lexical_mem}",
+            f"novel_lexical_mem={cplm_mod.use_novel_lexical_mem}, lexical_top_k={cplm_mod.lexical_top_k}",
             flush=True,
         )
+
+    if getattr(args, "moe_zero_sync_dispatch", False):
+        n_zs = model.set_moe_dispatch_mode("padded_zero_sync")
+        print(f"MoE dispatch mode set to padded_zero_sync on {n_zs} routed block(s)", flush=True)
 
     if (
         model.cplm_head is not None
@@ -6091,6 +6224,52 @@ def _main_body(
                     f"({counted_toks:,} tokens counted, Laplace +1.0 smoothing)",
                     flush=True,
                 )
+
+    cplm_lexical_receipt: dict[str, Any] | None = None
+    if model.cplm_head is not None and model.cplm_head.use_novel_lexical_mem:
+        had_populated_lex = bool(
+            model.cplm_head.lex_uni_keys.numel() > 0 or model.cplm_head.lex_bi_keys.numel() > 0
+        )
+        lex_dir_arg = getattr(args, "cplm_lexical_data_dir", None)
+        if not had_populated_lex and lex_dir_arg is None:
+            raise ValueError(
+                "CPLM novel lexical memory is enabled with empty buffers; pass --cplm-lexical-data-dir "
+                "pointing to a disjoint uint16 .bin shard directory."
+            )
+        if lex_dir_arg is not None and (not had_populated_lex or resume_file is None):
+            from orrery.cplm_lexical import build_cplm_lexical_memory_from_dir
+
+            _train_ref_shards, _val_ref_shards, _train_slice_bounds = _compute_lexical_train_refs(
+                args,
+                manifest_info=manifest_info,
+                family_specs=family_specs,
+                family_manifests=family_manifests,
+                resume_file=resume_file,
+                ddp_active=ddp_active,
+            )
+            _lex_receipt_file = Path(args.out) / "cplm_lexical_receipt.json" if getattr(args, "out", None) is not None else None
+            cplm_lexical_receipt = build_cplm_lexical_memory_from_dir(
+                model.cplm_head,
+                lexical_data_dir=Path(lex_dir_arg),
+                max_tokens=int(getattr(args, "cplm_lexical_max_tokens", 6_000_000)),
+                min_count=int(getattr(args, "cplm_lexical_min_count", 2)),
+                skip_tokens=int(getattr(args, "cplm_lexical_disjoint_skip_tokens", 0)),
+                bos_token_id=getattr(cfg, "bos_token_id", None),
+                train_shard_paths=_train_ref_shards,
+                val_shard_paths=_val_ref_shards,
+                train_slice_ranges=_train_slice_bounds,
+                receipt_path=_lex_receipt_file,
+            )
+            print(
+                f"CPLM novel lexical memory built (zero-mmap): "
+                f"tokens={cplm_lexical_receipt['total_tokens_read']:,}, "
+                f"uni_ctx={cplm_lexical_receipt['uni_contexts']:,}, "
+                f"bi_ctx={cplm_lexical_receipt['bi_contexts']:,}, "
+                f"entries={cplm_lexical_receipt['stored_entries']:,}, "
+                f"overlap={cplm_lexical_receipt['disjointness']['overlap_detected']}, "
+                f"receipt_sha256={cplm_lexical_receipt['receipt_sha256'][:16]}",
+                flush=True,
+            )
 
     # Freeze & mark inactive sibling experts BEFORE GPU transfer so they NEVER allocate VRAM!
     resolved_train_layers: list[int] | None = None
