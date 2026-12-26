@@ -2217,8 +2217,11 @@ def evaluate_val(
     mtp_disabled = False
     use_cpu_bf16 = device.type == "cpu" and any(p.dtype == torch.bfloat16 for p in raw_model.parameters())
     split_state = ValBlobSplit(blob_opener) if isinstance(blob_opener, torch.Tensor) else blob_opener
-    if split_state is not None and split_state.unavailable is None and getattr(raw_model, "delta_head", None) is not None:
-        split_state.unavailable = "the model has a delta/span head, whose logits are not the plain LM-head logits"
+    if split_state is not None and split_state.unavailable is None and (
+        getattr(raw_model, "delta_head", None) is not None
+        or getattr(raw_model, "cplm_head", None) is not None
+    ):
+        split_state.unavailable = "the model has a delta/span or CPLM pointer head, whose logits are not the plain LM-head logits"
     split_sums: list[torch.Tensor] | None = None
     split_opener: torch.Tensor | None = None
     split_softcap = float(getattr(getattr(raw_model, "config", None), "logit_softcap", 0.0))
@@ -3223,8 +3226,16 @@ def _build_config_from_args(
         if start_id is None:
             raise ValueError(f"--intra-doc-mask needs a document-start token, but there is none ({start_kind})")
         preset_cfg["bos_token_id"] = int(start_id)
-    if getattr(args, "attn_value_residual", False):
+    if getattr(args, "attn_value_residual", False) or getattr(args, "attn_value_residual_dynamic", False):
         preset_cfg["attn_value_residual"] = True
+    if getattr(args, "attn_value_residual_dynamic", False):
+        preset_cfg["attn_value_residual_dynamic"] = True
+    if getattr(args, "use_cplm_head", False) or getattr(args, "use_cplm_uncertainty_gate", False):
+        preset_cfg["use_cplm_head"] = True
+        preset_cfg["cplm_dim"] = int(getattr(args, "cplm_dim", 64))
+        preset_cfg["cplm_use_induction"] = not bool(getattr(args, "no_cplm_induction", False))
+        preset_cfg["cplm_use_pmi_prior"] = bool(getattr(args, "use_cplm_pmi_prior", False))
+        preset_cfg["cplm_use_uncertainty_gate"] = bool(getattr(args, "use_cplm_uncertainty_gate", False))
     if getattr(args, "resid_dropout", None) is not None:
         preset_cfg["resid_dropout"] = float(args.resid_dropout)
     if getattr(args, "embed_dropout", None) is not None:
@@ -3679,6 +3690,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # Core-v2 model flags (new models only; a --resume checkpoint keeps its own config)
     parser.add_argument("--intra-doc-mask", action="store_true", help="Block-diagonal attention over documents in a packed row (all-GQA models)")
     parser.add_argument("--attn-value-residual", action="store_true", help="ResFormer value residual from the first GQA layer")
+    parser.add_argument(
+        "--attn-value-residual-dynamic",
+        action="store_true",
+        help="Zero-init token-gated per-KV-head dynamic value residual (MUDDFormer + MHAR; implies --attn-value-residual)",
+    )
+    parser.add_argument(
+        "--use-cplm-head",
+        action="store_true",
+        help="Enable opt-in <|file_sep|>-isolated exact-normalized CPLM / Bifocal ICPLM pointer output head (sidecar-exportable)",
+    )
+    parser.add_argument("--cplm-dim", type=int, default=64, help="Pointer projection dimension for --use-cplm-head (even int >= 4)")
+    parser.add_argument("--no-cplm-induction", action="store_true", help="Use symbol-only CPLM+RoPE instead of Bifocal Symbol+Induction ICPLM")
+    parser.add_argument("--use-cplm-pmi-prior", action="store_true", help="Enable Output Embedding Centering + unigram log-prior buffer inside CPLM head")
+    parser.add_argument(
+        "--use-cplm-uncertainty-gate",
+        action="store_true",
+        help="Enable Wave-7 10-feature stop-grad uncertainty + suffix/pointer match-margin mixture gate inside CPLM head",
+    )
     parser.add_argument("--resid-dropout", type=float, default=None, help="Dropout on each residual branch output (default: the config's 0.0)")
     parser.add_argument("--embed-dropout", type=float, default=None, help="Dropout on the token embeddings (default: the config's 0.0)")
     parser.add_argument(
@@ -3761,11 +3790,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--tune",
-        choices=("full", "sparse-expert-outputs", "routers-only"),
+        choices=("full", "sparse-expert-outputs", "routers-only", "cplm-head"),
         default="full",
         help="Parameter subset to train: full (default), sparse-expert-outputs (routers + routed expert down_proj "
-        "for shard-based FlexOlmo joint router calibration), or routers-only (fast post-merge router calibration; "
-        "arXiv:2603.02217, arXiv:2609.32821).",
+        "for shard-based FlexOlmo joint router calibration), routers-only (fast post-merge router calibration; "
+        "arXiv:2603.02217, arXiv:2609.32821), or cplm-head (freeze 100%% of base model and train only cplm_head).",
     )
     parser.add_argument(
         "--use-aux-loss-free-router",
@@ -4520,13 +4549,25 @@ def _validate_run_args(args: argparse.Namespace) -> None:
     if getattr(args, "resume", None) is not None and (
         getattr(args, "intra_doc_mask", False)
         or getattr(args, "attn_value_residual", False)
+        or getattr(args, "attn_value_residual_dynamic", False)
         or getattr(args, "resid_dropout", None) is not None
         or getattr(args, "embed_dropout", None) is not None
     ):
         problems.append(
-            "--intra-doc-mask, --attn-value-residual, --resid-dropout and --embed-dropout configure a new model; "
-            "a --resume checkpoint keeps the config it was saved with"
+            "--intra-doc-mask, --attn-value-residual, --attn-value-residual-dynamic, --resid-dropout and --embed-dropout "
+            "configure a new model; a --resume checkpoint keeps the config it was saved with"
         )
+    if getattr(args, "cplm_dim", 64) < 4 or (int(getattr(args, "cplm_dim", 64)) % 2) != 0:
+        problems.append(f"--cplm-dim must be an even int >= 4, got {args.cplm_dim}")
+    if getattr(args, "use_cplm_uncertainty_gate", False):
+        if bool(getattr(args, "no_cplm_induction", False)):
+            problems.append("--use-cplm-uncertainty-gate cannot be combined with --no-cplm-induction")
+        if not getattr(args, "use_cplm_head", False) and getattr(args, "resume", None) is None:
+            problems.append("--use-cplm-uncertainty-gate on a fresh model requires --use-cplm-head")
+    if getattr(args, "tune", "full") == "cplm-head" and not (
+        getattr(args, "use_cplm_head", False) or getattr(args, "use_cplm_uncertainty_gate", False)
+    ) and getattr(args, "resume", None) is None:
+        problems.append("--tune cplm-head on a fresh model requires --use-cplm-head")
     opts = optim_opts_from_args(args)
     snoo_opts = snoo_opts_from_args(args)
     ns_mode = str(getattr(args, "muon_ns_mode", "standard"))
@@ -5835,6 +5876,20 @@ def _main_body(
             flush=True,
         )
 
+    if getattr(args, "use_cplm_head", False) or getattr(args, "use_cplm_uncertainty_gate", False):
+        cplm_mod = model.enable_cplm_head(
+            cplm_dim=int(getattr(args, "cplm_dim", 64)),
+            use_induction=not bool(getattr(args, "no_cplm_induction", False)),
+            use_pmi_prior=bool(getattr(args, "use_cplm_pmi_prior", False)),
+            use_uncertainty_gate=True if getattr(args, "use_cplm_uncertainty_gate", False) else None,
+        )
+        print(
+            f"CPLM pointer head active: copy_dim={cplm_mod.copy_dim}, "
+            f"induction={cplm_mod.use_induction}, pmi_prior={cplm_mod.use_pmi_prior}, "
+            f"uncertainty_gate={cplm_mod.use_uncertainty_gate}",
+            flush=True,
+        )
+
     # Freeze & mark inactive sibling experts BEFORE GPU transfer so they NEVER allocate VRAM!
     resolved_train_layers: list[int] | None = None
     if args.train_expert is not None:
@@ -5886,8 +5941,17 @@ def _main_body(
             f"(trainable={tl_counts['trainable']:,}, frozen={tl_counts['frozen']:,})",
             flush=True,
         )
-    elif getattr(args, "tune", "full") in ("sparse-expert-outputs", "routers-only"):
-        if args.tune == "routers-only":
+    elif getattr(args, "tune", "full") in ("sparse-expert-outputs", "routers-only", "cplm-head"):
+        if args.tune == "cplm-head":
+            from orrery.sparse_adapters import configure_cplm_head
+
+            sparse_counts = configure_cplm_head(model)
+            mode_label = "CPLM pointer-head-only calibration mode"
+            if lowprec_opts["sr_bf16_weights"]:
+                from orrery.lowprec_training import apply_sr_bf16_weights
+
+                apply_sr_bf16_weights(model, include_embeddings=lowprec_opts["sr_bf16_include_embeddings"])
+        elif args.tune == "routers-only":
             from orrery.sparse_adapters import configure_routers_only
 
             sparse_counts = configure_routers_only(model)
@@ -5905,9 +5969,11 @@ def _main_body(
             engram_mode = "cpu"
         hero_cnt = int(sparse_counts.get("hero_alpha", 0))
         hero_str = f", hero_alpha={hero_cnt:,}" if hero_cnt else ""
+        cplm_cnt = int(sparse_counts.get("cplm_head", 0))
+        cplm_str = f", cplm_head={cplm_cnt:,}" if cplm_cnt else ""
         print(
             f"{mode_label} active: "
-            f"trainable={sparse_counts['trainable']:,} (routers={sparse_counts['routers']:,}{hero_str}, "
+            f"trainable={sparse_counts['trainable']:,} (routers={sparse_counts['routers']:,}{hero_str}{cplm_str}, "
             f"expert_outputs={sparse_counts['expert_outputs']:,}), frozen={sparse_counts['frozen']:,}, "
             f"blocks={sparse_counts['routed_blocks']}",
             flush=True,

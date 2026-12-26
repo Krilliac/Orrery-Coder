@@ -12,6 +12,7 @@ from orrery.modeling_orrery import FlexOlmoMoEFFN
 
 __all__ = [
     "base_model_identity",
+    "configure_cplm_head",
     "configure_routers_only",
     "configure_shared_expert",
     "configure_sparse_expert_outputs",
@@ -22,6 +23,34 @@ __all__ = [
     "sparse_parameter_state",
     "sparse_parameters_finite",
 ]
+
+
+def configure_cplm_head(model) -> dict[str, int]:
+    """Freeze 100% of base embeddings, attention, routers and experts; train only ``model.cplm_head``."""
+    cplm = getattr(model, "cplm_head", None)
+    if cplm is None:
+        raise ValueError("--tune cplm-head requires a model with use_cplm_head=True (model.cplm_head)")
+    model.requires_grad_(False)
+    for module in model.modules():
+        if isinstance(module, FlexOlmoMoEFFN) and module.num_experts > 1:
+            module._active_branch_expert = None
+            module._force_active_branch_weight = None
+            module.reset_expert_load_stats_()
+    cplm.requires_grad_(True)
+    if getattr(model, "model", None) is not None and model.model.engram is not None:
+        model.model.engram.place_table_on_cpu()
+        model.config.engram_device = "cpu"
+    total = sum(param.numel() for param in model.parameters())
+    cplm_count = sum(param.numel() for param in cplm.parameters() if param.requires_grad)
+    return {
+        "cplm_head": cplm_count,
+        "trainable": cplm_count,
+        "frozen": total - cplm_count,
+        "total": total,
+        "routers": 0,
+        "expert_outputs": 0,
+        "routed_blocks": sum(1 for m in model.modules() if isinstance(m, FlexOlmoMoEFFN) and m.num_experts > 1),
+    }
 
 
 def configure_routers_only(model) -> dict[str, int]:
@@ -111,8 +140,12 @@ def configure_sparse_expert_outputs(model) -> dict[str, int]:
     if model.model.engram is not None:
         model.model.engram.place_table_on_cpu()
         model.config.engram_device = "cpu"
+    cplm_count = 0
+    if getattr(model, "cplm_head", None) is not None:
+        model.cplm_head.requires_grad_(True)
+        cplm_count = sum(param.numel() for param in model.cplm_head.parameters())
     total = sum(param.numel() for param in model.parameters())
-    trainable_count = output_count + router_count + hero_alpha_count
+    trainable_count = output_count + router_count + hero_alpha_count + cplm_count
     counts = {
         "expert_outputs": output_count,
         "routers": router_count,
@@ -123,6 +156,8 @@ def configure_sparse_expert_outputs(model) -> dict[str, int]:
     }
     if hero_alpha_count > 0:
         counts["hero_alpha"] = hero_alpha_count
+    if cplm_count > 0:
+        counts["cplm_head"] = cplm_count
     return counts
 
 
@@ -195,6 +230,9 @@ def _sparse_trainable_buffers(model) -> dict[str, torch.Tensor]:
                 active_ids.add(id(module.exp_probs_b))
                 if getattr(module, "router_bias_mode", "sign") == "pi":
                     active_ids.add(id(module._expert_load_integral))
+    if getattr(model, "cplm_head", None) is not None and getattr(model.cplm_head, "use_pmi_prior", False):
+        if any(p.requires_grad for p in model.cplm_head.parameters()):
+            active_ids.add(id(model.cplm_head.unigram_log_prior))
     if not active_ids:
         return {}
     return clean_state_dict({name: buf for name, buf in model.named_buffers() if id(buf) in active_ids})

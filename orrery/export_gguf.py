@@ -653,6 +653,7 @@ def check_exportable_config(
     allow_softcap_drop: bool = False,
     allow_attn_value_residual: bool = False,
     allow_per_head_value_residual: bool = False,
+    allow_cplm_sidecar: bool = False,
 ) -> float:
     """Refuse Orrery config features the target cannot reproduce; return the softcap.
 
@@ -696,6 +697,15 @@ def check_exportable_config(
             raise ValueError(f"Cannot export checkpoint with {flag}=True to GGUF: {flag} is not exportable yet.")
     if cfg.get("attn_value_residual_per_head", False) and not cfg.get("attn_value_residual", False):
         raise ValueError("Invalid config: attn_value_residual_per_head=True requires attn_value_residual=True.")
+    if cfg.get("attn_value_residual_dynamic", False):
+        raise ValueError(
+            "Cannot export checkpoint with attn_value_residual_dynamic=True to GGUF / Qwen3: "
+            "dynamic token-gated value residuals have no standard GGUF op."
+        )
+    if cfg.get("use_cplm_head", False) and not allow_cplm_sidecar:
+        raise ValueError(
+            "Cannot export checkpoint with use_cplm_head=True to stock Qwen3 without CPLM sidecar support."
+        )
     if cfg.get("attn_value_residual", False):
         if not allow_attn_value_residual:
             raise ValueError("Cannot export checkpoint with attn_value_residual=True to stock Qwen3.")
@@ -746,6 +756,7 @@ def validate_gguf_exportable(
     allow_softcap_drop: bool = False,
     allow_attn_value_residual: bool = True,
     allow_per_head_value_residual: bool = False,
+    allow_cplm_sidecar: bool = True,
 ) -> float:
     """Validate that ``cfg`` (dict or OrreryConfig) is exportable to GGUF v3; raises ValueError on blockers."""
     return check_exportable_config(
@@ -753,6 +764,7 @@ def validate_gguf_exportable(
         allow_softcap_drop=allow_softcap_drop,
         allow_attn_value_residual=allow_attn_value_residual,
         allow_per_head_value_residual=allow_per_head_value_residual,
+        allow_cplm_sidecar=allow_cplm_sidecar,
     )
 
 
@@ -788,7 +800,7 @@ def gguf_tensor_names(param_name: str, cfg: dict[str, Any], *, loop_cond_folded:
         return ("output.weight",)
     if name == "model.norm.weight":
         return ("output_norm.weight",)
-    if name.startswith(("model.loop_cond.", "mtp_heads.")):
+    if name.startswith(("model.loop_cond.", "mtp_heads.", "cplm_head.")):
         return ()
     layers = _collect_layer_prefixes(cfg)
     for il, (prefix, _) in enumerate(layers):
@@ -1005,6 +1017,7 @@ def export_orrery_to_gguf(
         allow_softcap_drop=allow_softcap_drop,
         allow_attn_value_residual=True,
         allow_per_head_value_residual=allow_per_head_value_residual,
+        allow_cplm_sidecar=True,
     )
     attn_value_residual = bool(cfg.get("attn_value_residual", False))
     attn_value_residual_per_head = bool(cfg.get("attn_value_residual_per_head", False)) and attn_value_residual
@@ -1332,6 +1345,33 @@ def export_orrery_to_gguf(
             base_gguf = out_path
 
         base_bytes = writer.write(base_gguf)
+        cplm_sidecar_path: Path | None = None
+        cplm_sidecar_tensors = 0
+        if bool(cfg.get("use_cplm_head", False)):
+            from safetensors.torch import save_file as _save_safetensors
+
+            cplm_keys = sorted(k for k in store.keys() if k.startswith("cplm_head."))
+            if not cplm_keys:
+                raise ValueError("Checkpoint has use_cplm_head=True, but no 'cplm_head.*' tensors were found.")
+            cplm_dict: dict[str, torch.Tensor] = {}
+            for ck in cplm_keys:
+                ct = store.get(ck).detach().cpu().contiguous()
+                if ct.is_floating_point() and not torch.isfinite(ct.float()).all():
+                    raise ValueError(f"CPLM sidecar tensor {ck!r} contains non-finite values.")
+                cplm_dict[ck] = ct
+            cplm_sidecar_path = out_path.with_suffix(out_path.suffix + ".cplm.safetensors")
+            cplm_meta = {
+                "format": "pt",
+                "orrery_cplm_dim": str(int(cfg.get("cplm_dim", 64))),
+                "orrery_cplm_use_induction": "1" if bool(cfg.get("cplm_use_induction", True)) else "0",
+                "orrery_cplm_use_pmi_prior": "1" if bool(cfg.get("cplm_use_pmi_prior", False)) else "0",
+                "orrery_cplm_use_uncertainty_gate": "1" if bool(cfg.get("cplm_use_uncertainty_gate", False)) else "0",
+                "orrery_rope_theta": str(float(rope_theta)),
+                "orrery_rms_norm_eps": str(float(rms_eps)),
+                "orrery_bos_token_id": str(int(cfg.get("bos_token_id", tok_payload["bos_token_id"]))),
+            }
+            _save_safetensors(cplm_dict, str(cplm_sidecar_path), metadata=cplm_meta)
+            cplm_sidecar_tensors = len(cplm_dict)
         modelfile_path: Path | None = None
         modelfile_skipped_reason: str | None = None
         if write_modelfile:
@@ -1362,6 +1402,8 @@ def export_orrery_to_gguf(
             "tied_output": lm_head_w is None,
             "loop_cond_folded": loop_cond_folded,
             "softcap_dropped": softcap > 0.0,
+            "cplm_sidecar_path": str(cplm_sidecar_path.resolve()) if cplm_sidecar_path is not None else None,
+            "cplm_sidecar_tensors": cplm_sidecar_tensors,
             "file_size_bytes": base_bytes,
             "file_size_mb": round(base_bytes / (1024 ** 2), 2),
         }

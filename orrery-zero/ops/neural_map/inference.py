@@ -149,6 +149,7 @@ class Trace:
     residual_flow: np.ndarray | None = None  # [L, T, 6] float32; NaN denotes an unmeasured/undefined scalar
     output_entropy_bits: np.ndarray | None = None  # [T] float32, actual final vocabulary distribution
     top1_margin: np.ndarray | None = None  # [T] float32, top-1 minus top-2 probability
+    cplm_copy_gate: np.ndarray | None = None  # [T] float32, effective CPLM pointer copy probability g_t when present
 
 
 RESIDUAL_FLOW_FIELDS = ("input_rms", "post_attn_rms", "output_rms", "attn_update_rms", "mlp_update_rms", "update_cosine")
@@ -356,6 +357,12 @@ def trace(model: torch.nn.Module, ids: torch.Tensor, *, top_k: int = TOP_K, keep
     t1 = time.perf_counter()
 
     logits = out.logits[0].float()
+    raw_cplm_gate = getattr(out, "cplm_copy_gate", None)
+    cplm_gate = (
+        raw_cplm_gate[0].detach().float().cpu().numpy().copy()
+        if isinstance(raw_cplm_gate, torch.Tensor) and raw_cplm_gate.ndim == 2 and raw_cplm_gate.shape[1] == seq
+        else None
+    )
     final_ids = logits.argmax(dim=-1)                                      # [T]
     output_p = torch.softmax(logits, dim=-1)
     output_entropy = -(output_p * torch.log2(output_p.clamp_min(1e-30))).sum(dim=-1).numpy().copy()
@@ -398,6 +405,7 @@ def trace(model: torch.nn.Module, ids: torch.Tensor, *, top_k: int = TOP_K, keep
         doc_mask_active=use_doc, mask_matches_doc_ids=mask_ok,
         seconds={"forward": t1 - t0, "lens": t2 - t1},
         residual_flow=flow, output_entropy_bits=output_entropy, top1_margin=margin,
+        cplm_copy_gate=cplm_gate,
     )
 
 
@@ -1716,21 +1724,24 @@ class PromptEngine:
                 "final_p": round(float(tr.final_p[s, i]), 6), "final_rank": int(tr.final_rank[s, i]),
             })
         last = streams[-1]["top"][0]
+        res_flow_payload: dict[str, Any] = {
+            "layers": [
+                {name: _finite_scalar(tr.residual_flow[layer, i, column])
+                 for column, name in enumerate(RESIDUAL_FLOW_FIELDS)}
+                if tr.residual_flow is not None else None
+                for layer in range(tr.acts.shape[0])
+            ],
+            "output_entropy_bits": _finite_scalar(tr.output_entropy_bits[i]) if tr.output_entropy_bits is not None else None,
+            "top1_margin": _finite_scalar(tr.top1_margin[i]) if tr.top1_margin is not None else None,
+        }
+        if tr.cplm_copy_gate is not None:
+            res_flow_payload["cplm_copy_gate"] = _finite_scalar(tr.cplm_copy_gate[i])
         return {
             "run_id": run_id, "pos": i,
             "allowed_sources": n_allowed, "entropy_max_bits": round(max_bits, 4),
             "entropy_bits": [[round(float(v), 4) for v in row] for row in tr.entropy[:, :, i]],
             "lens": streams,
-            "residual_flow": {
-                "layers": [
-                    {name: _finite_scalar(tr.residual_flow[layer, i, column])
-                     for column, name in enumerate(RESIDUAL_FLOW_FIELDS)}
-                    if tr.residual_flow is not None else None
-                    for layer in range(tr.acts.shape[0])
-                ],
-                "output_entropy_bits": _finite_scalar(tr.output_entropy_bits[i]) if tr.output_entropy_bits is not None else None,
-                "top1_margin": _finite_scalar(tr.top1_margin[i]) if tr.top1_margin is not None else None,
-            },
+            "residual_flow": res_flow_payload,
             "final": {"id": last["id"], "text": last["text"], "p": last["p"],
                       "first_top1_stream": int(run["first"][i]), "stable_top1_stream": int(run["stable"][i])},
         }

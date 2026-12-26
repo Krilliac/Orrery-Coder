@@ -362,6 +362,10 @@ class OrreryCache(Cache):
         self.delta_copy_ids: torch.Tensor | None = None
         self.delta_copy_mask: torch.Tensor | None = None
         self.v3_cont_keys: torch.Tensor | None = None
+        self.cplm_k_sym: torch.Tensor | None = None
+        self.cplm_k_ind: torch.Tensor | None = None
+        self.cplm_ids: torch.Tensor | None = None
+        self.cplm_mask: torch.Tensor | None = None
         self._adaptive_packed: bool = False
         self._seen_tokens: int = 0
         # Number of block executions (prelude + trunk * recursions + coda) that filled this cache
@@ -413,6 +417,8 @@ class OrreryCache(Cache):
             return int(self.smear_prev.shape[0])
         if self.delta_copy_keys is not None:
             return int(self.delta_copy_keys.shape[0])
+        if self.cplm_k_sym is not None:
+            return int(self.cplm_k_sym.shape[0])
         if self.adaptive_kv_mask:
             return int(next(iter(self.adaptive_kv_mask.values())).shape[0])
         return -1
@@ -432,6 +438,10 @@ class OrreryCache(Cache):
         self.delta_copy_ids = None
         self.delta_copy_mask = None
         self.v3_cont_keys = None
+        self.cplm_k_sym = None
+        self.cplm_k_ind = None
+        self.cplm_ids = None
+        self.cplm_mask = None
         self._adaptive_packed = False
         self._seen_tokens = 0
         self._num_slots = None
@@ -532,6 +542,14 @@ class OrreryCache(Cache):
             self.delta_copy_mask = self.delta_copy_mask[:, :max_length]
         if self.v3_cont_keys is not None:
             self.v3_cont_keys = self.v3_cont_keys[:, :max_length, :]
+        if self.cplm_k_sym is not None:
+            self.cplm_k_sym = self.cplm_k_sym[:, :max_length, :]
+        if self.cplm_k_ind is not None:
+            self.cplm_k_ind = self.cplm_k_ind[:, :max_length, :]
+        if self.cplm_ids is not None:
+            self.cplm_ids = self.cplm_ids[:, :max_length]
+        if self.cplm_mask is not None:
+            self.cplm_mask = self.cplm_mask[:, :max_length]
         if self._seen_tokens == 0:
             self._num_slots = None
 
@@ -564,6 +582,14 @@ class OrreryCache(Cache):
             self.delta_copy_mask = self.delta_copy_mask.repeat_interleave(repeats, dim=0)
         if self.v3_cont_keys is not None:
             self.v3_cont_keys = self.v3_cont_keys.repeat_interleave(repeats, dim=0)
+        if self.cplm_k_sym is not None:
+            self.cplm_k_sym = self.cplm_k_sym.repeat_interleave(repeats, dim=0)
+        if self.cplm_k_ind is not None:
+            self.cplm_k_ind = self.cplm_k_ind.repeat_interleave(repeats, dim=0)
+        if self.cplm_ids is not None:
+            self.cplm_ids = self.cplm_ids.repeat_interleave(repeats, dim=0)
+        if self.cplm_mask is not None:
+            self.cplm_mask = self.cplm_mask.repeat_interleave(repeats, dim=0)
 
     def batch_select_indices(self, indices: torch.Tensor):
         self._kv_buf.clear()
@@ -597,6 +623,14 @@ class OrreryCache(Cache):
             self.delta_copy_mask = self.delta_copy_mask[indices.to(device=self.delta_copy_mask.device)]
         if self.v3_cont_keys is not None:
             self.v3_cont_keys = self.v3_cont_keys[indices.to(device=self.v3_cont_keys.device)]
+        if self.cplm_k_sym is not None:
+            self.cplm_k_sym = self.cplm_k_sym[indices.to(device=self.cplm_k_sym.device)]
+        if self.cplm_k_ind is not None:
+            self.cplm_k_ind = self.cplm_k_ind[indices.to(device=self.cplm_k_ind.device)]
+        if self.cplm_ids is not None:
+            self.cplm_ids = self.cplm_ids[indices.to(device=self.cplm_ids.device)]
+        if self.cplm_mask is not None:
+            self.cplm_mask = self.cplm_mask[indices.to(device=self.cplm_mask.device)]
 
     def reorder_cache(self, beam_idx: torch.LongTensor):
         """Reorder every cached KV, DeltaNet, Conv1d, and Engram state for beam search."""
@@ -619,7 +653,10 @@ class CausalDepthwiseConv1d(nn.Module):
         )
 
     def forward(
-        self, x: torch.Tensor, conv_state: torch.Tensor | None = None
+        self,
+        x: torch.Tensor,
+        conv_state: torch.Tensor | None = None,
+        doc_positions: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # x: [B, T, C]
         bsz, seq_len, channels = x.shape
@@ -635,8 +672,22 @@ class CausalDepthwiseConv1d(nn.Module):
 
         full = torch.cat([prefix, xt], dim=-1)  # [B, C, T + K - 1]
         new_state = full[:, :, -pad_len:].detach()
-        out = self.conv(full)  # [B, C, T]
-        return out.transpose(1, 2), new_state
+        if doc_positions is None:
+            out = self.conv(full)  # [B, C, T]
+            return out.transpose(1, 2), new_state
+
+        # Intra-document isolation (`intra_doc_mask=True`): zero every tap `lag` that crosses `<|file_sep|>`
+        # (`doc_positions < lag`), matching standalone per-document zero-padded causal convolution bit-for-bit.
+        dp = doc_positions.to(device=x.device)
+        w = self.conv.weight  # [C, 1, K]
+        acc = full[:, :, pad_len : pad_len + seq_len] * w[:, 0, self.kernel_size - 1].view(1, channels, 1)
+        for lag in range(1, self.kernel_size):
+            tap = full[:, :, pad_len - lag : pad_len - lag + seq_len]
+            keep = (dp >= lag).to(dtype=tap.dtype).unsqueeze(1)  # [B, 1, T]
+            acc = acc + (tap * keep) * w[:, 0, self.kernel_size - 1 - lag].view(1, channels, 1)
+        if self.conv.bias is not None:
+            acc = acc + self.conv.bias.view(1, channels, 1)
+        return acc.transpose(1, 2), new_state
 
 
 class _ZeroInitLinear(nn.Linear):
@@ -2036,6 +2087,8 @@ class GroupedQueryAttention(nn.Module):
         # attn_value_residual (ResFormer): None = off; "first" = stores its values for later layers; "mix" = blends them.
         self.vres_role: str | None = None
         self.value_lam: nn.Parameter | None = None
+        self.vres_gate_norm: RMSNorm | None = None
+        self.vres_gate_proj: _ZeroInitLinear | None = None
         # config.value_embeds: index of the OrreryModel.value_embeds table feeding this layer, and its scalar gate (init 0).
         self.ve_table: int | None = None
         self.ve_gate: nn.Parameter | None = None
@@ -2051,22 +2104,37 @@ class GroupedQueryAttention(nn.Module):
             with torch.no_grad():
                 self.ve_gate.zero_()
 
-    def enable_value_residual(self, first: bool, *, per_head: bool = False) -> None:
+    def enable_value_residual(self, first: bool, *, per_head: bool = False, dynamic: bool = False) -> None:
         """Turn on ResFormer value mixing for this layer. The first GQA layer owns no parameter; the rest own ``lam``.
 
         When ``per_head=True`` (MHAR, arXiv:2607.27230), allocates one FP32 scalar per KV head ``(num_kv_heads,)``
-        instead of a single layer-wide scalar ``(1,)``.
+        instead of a single layer-wide scalar ``(1,)``. When ``dynamic=True`` (MUDDFormer + MHAR, arXiv:2502.12170),
+        allocates a zero-init token-dependent per-KV-head gate ``sigmoid(W * RMSNorm(x) + b)`` starting at ``0.5``.
         """
         self.vres_role = "first" if first else "mix"
         if not first:
-            shape = (self.num_kv_heads,) if per_head else (1,)
-            self.value_lam = nn.Parameter(torch.full(shape, 0.5, dtype=torch.float32))
-            self.value_lam._no_weight_decay = True
+            if dynamic:
+                self.value_lam = None
+                self.vres_gate_norm = RMSNorm(self.hidden_size, eps=self.q_norm.eps)
+                self.vres_gate_proj = _ZeroInitLinear(self.hidden_size, self.num_kv_heads, bias=True)
+                self.vres_gate_proj.weight._no_weight_decay = True
+                if self.vres_gate_proj.bias is not None:
+                    self.vres_gate_proj.bias._no_weight_decay = True
+            else:
+                shape = (self.num_kv_heads,) if per_head else (1,)
+                self.value_lam = nn.Parameter(torch.full(shape, 0.5, dtype=torch.float32))
+                self.value_lam._no_weight_decay = True
 
     def reset_value_residual(self) -> None:
         if self.value_lam is not None and self.value_lam.device.type != "meta":
             with torch.no_grad():
                 self.value_lam.fill_(0.5)
+        if self.vres_gate_norm is not None and self.vres_gate_norm.weight.device.type != "meta":
+            with torch.no_grad():
+                self.vres_gate_norm.weight.fill_(1.0)
+        if self.vres_gate_proj is not None and self.vres_gate_proj.weight.device.type != "meta":
+            with torch.no_grad():
+                self.vres_gate_proj.reset_parameters()
 
     def fuse_projections(self) -> bool:
         """Pack ``q_proj``, ``k_proj``, ``v_proj`` into one ``qkv_proj`` with per-slice Muon split metadata."""
@@ -2250,6 +2318,7 @@ class GroupedQueryAttention(nn.Module):
                 qkv.dtype == torch.bfloat16
                 and self.head_dim == 128
                 and self.kv_conv is None
+                and self.vres_gate_proj is None
                 and value_embed is None
                 and cache is None
                 and attn_ctx is not None
@@ -2373,9 +2442,21 @@ class GroupedQueryAttention(nn.Module):
                 vf = v_first_in if return_v_first else attn_ctx.v_first
                 if vf is None:
                     raise RuntimeError("attn_value_residual: a mixing GQA layer ran before the first GQA layer.")
-                lam = self.value_lam.to(v.dtype)
-                if lam.numel() > 1:
-                    lam = lam.view(1, self.num_kv_heads, 1, 1)
+                if self.vres_gate_proj is not None and self.vres_gate_norm is not None:
+                    h_vg = (
+                        hidden_states
+                        if torch.is_autocast_enabled() or hidden_states.dtype == self.vres_gate_proj.weight.dtype
+                        else hidden_states.to(self.vres_gate_proj.weight.dtype)
+                    )
+                    norm_vg = self.vres_gate_norm(h_vg)
+                    if not torch.is_autocast_enabled() and norm_vg.dtype != self.vres_gate_proj.weight.dtype:
+                        norm_vg = norm_vg.to(self.vres_gate_proj.weight.dtype)
+                    lam_logits = self.vres_gate_proj(norm_vg).float()
+                    lam = torch.sigmoid(lam_logits).permute(0, 2, 1).unsqueeze(-1).to(v.dtype)
+                else:
+                    lam = self.value_lam.to(v.dtype)
+                    if lam.numel() > 1:
+                        lam = lam.view(1, self.num_kv_heads, 1, 1)
                 v = lam * v + (1.0 - lam) * vf.to(v.dtype)
 
         if cache is not None:
@@ -3012,11 +3093,17 @@ class EngramConditionalMemory(nn.Module):
         self._touched_bucket_chunks.clear()
         return idx
 
-    def _compute_hashes(self, ids_with_hist: torch.Tensor) -> torch.Tensor:
+    def _compute_hashes(
+        self, ids_with_hist: torch.Tensor, doc_positions: torch.Tensor | None = None
+    ) -> torch.Tensor:
         # ids_with_hist: [B, T + 2] (prepended with 2 history tokens)
         t0 = ids_with_hist[:, 2:].to(torch.int64)
         t1 = ids_with_hist[:, 1:-1].to(torch.int64)
         t2 = ids_with_hist[:, :-2].to(torch.int64)
+        if doc_positions is not None:
+            dp = doc_positions.to(device=t0.device)
+            t1 = torch.where(dp >= 1, t1, torch.zeros_like(t1))
+            t2 = torch.where(dp >= 2, t2, torch.zeros_like(t2))
         mod = self.num_buckets
         # Half heads hash bigrams, half hash trigrams
         half = max(1, self.num_heads // 2)
@@ -3042,6 +3129,7 @@ class EngramConditionalMemory(nn.Module):
         cache: OrreryCache | None = None,
         use_cache: bool = False,
         attention_mask: torch.Tensor | None = None,
+        doc_positions: torch.Tensor | None = None,
     ) -> torch.Tensor:
         bsz, seq_len = input_ids.shape
         if cache is not None and cache.engram_last_tokens is not None:
@@ -3062,7 +3150,7 @@ class EngramConditionalMemory(nn.Module):
             cache.engram_last_tokens = new_hist
 
         table_dev = self.table.weight.device
-        bucket_ids = self._compute_hashes(ids_with_hist.to(table_dev))  # [B, T, H]
+        bucket_ids = self._compute_hashes(ids_with_hist.to(table_dev), doc_positions=doc_positions)  # [B, T, H]
         # Only the sparse row-only optimizer group drains this list, and that group exists only for a
         # trainable table: recording for a frozen table would grow host RAM without bound.
         if self.training and table_dev.type == "cpu" and self.table.weight.requires_grad:
@@ -3090,7 +3178,7 @@ class EngramConditionalMemory(nn.Module):
             gated_val = gated_val * attention_mask.to(dtype=gated_val.dtype).unsqueeze(-1)
 
         prev_conv = cache.engram_conv_state if cache is not None else None
-        smoothed, new_conv = self.short_conv(gated_val, conv_state=prev_conv)
+        smoothed, new_conv = self.short_conv(gated_val, conv_state=prev_conv, doc_positions=doc_positions)
         if use_cache and cache is not None:
             if attention_mask is not None and prev_conv is not None and seq_len == 1:
                 new_conv = torch.where(
@@ -3886,10 +3974,13 @@ class OrreryModel(OrreryPreTrainedModel):
         if getattr(config, "attn_value_residual", False):
             # First GQA layer in execution order (prelude, trunk, coda) provides v_first; every later one mixes it.
             vr_per_head = bool(getattr(config, "attn_value_residual_per_head", False))
+            vr_dynamic = bool(getattr(config, "attn_value_residual_dynamic", False))
             seen_first = False
             for block in (*self.prelude, *self.trunk, *self.coda):
                 if block.layer_type == "gqa":
-                    block.mixer.enable_value_residual(first=not seen_first, per_head=vr_per_head)
+                    block.mixer.enable_value_residual(
+                        first=not seen_first, per_head=vr_per_head, dynamic=vr_dynamic
+                    )
                     seen_first = True
         self.embed_dropout = float(getattr(config, "embed_dropout", 0.0))
 
@@ -4526,7 +4617,19 @@ class OrreryModel(OrreryPreTrainedModel):
                 ctx.cos, ctx.sin = self._rope_tables(ctx, x.dtype)
 
         if self.engram is not None and input_ids is not None:
-            x = self.engram(input_ids, x, cache=cache, use_cache=ctx.use_cache, attention_mask=ctx.cur_mask)
+            engram_doc_pos = (
+                ctx.doc_positions
+                if (ctx.attn_ctx is not None and ctx.attn_ctx.doc_ids is not None)
+                else None
+            )
+            x = self.engram(
+                input_ids,
+                x,
+                cache=cache,
+                use_cache=ctx.use_cache,
+                attention_mask=ctx.cur_mask,
+                doc_positions=engram_doc_pos,
+            )
         return x
 
     def run_blocks(
@@ -5151,6 +5254,787 @@ def _chunked_lm_loss(
     return (total[0], total[1]) if z_loss else total
 
 
+class CPLMPointerHead(nn.Module):
+    """Exact-normalized `<|file_sep|>`-isolated Copy-Pointer Language Model head (`CPLM` / Bifocal `ICPLM`).
+
+    Supports two strictly causal, intra-document (`doc_ids_q == doc_ids_k`), exact-sum-to-1 pointer modes:
+      - ``use_induction=False`` (Wave-6 ``S2_cplm_rope``): QK-RMSNorm + per-document RoPE symbol pointer
+        ``j <= t -> x_j`` with learnable ``<sink>`` key and ``ln|V|`` copy-gate calibration.
+      - ``use_induction=True`` (Wave-6 ``ICPLM`` Bifocal Champion): sharp symbol stream ``j <= t -> x_j`` PLUS
+        distance-invariant Partial-RoPE twin-init induction stream ``j < t -> x_{j+1}`` with learnable
+        ``1/2/3``-gram intra-document exact suffix match bonuses, log-recency decay, Scalable-Softmax, and a
+        length-calibrated ``<sink_ind>`` (``+ scale * ln(doc_pos + 1)``) that suppresses novel-token tax at 4K/8K+.
+
+    Optional ``use_pmi_prior=True`` adds Output Embedding Centering (arXiv:2601.02031) plus a train-unigram
+    log-prior buffer ``unigram_log_prior``. Optional ``cplm_use_uncertainty_gate=True`` (Wave-7 ``W1`` champion)
+    replaces the uncalibrated ``lse_v`` mixture anchor with a shift-invariant (``z_lm == 0.0``) 10-feature
+    stop-grad predictive-uncertainty + intra-document suffix/pointer match-margin gate (+228 params).
+    Base-LM ``logsumexp`` is evaluated chunkwise and pointer attention is evaluated in query tiles of
+    ``query_tile_size`` so peak memory stays bounded at 4K/8K/16K context lengths.
+    """
+
+    NUM_GATE_FEATURES = 10
+    _UNCERT_GATE_PRIOR_INIT = (
+        (1.55, 1.05),    # f0: H_norm(p_lm) - 0.50 (suppress copy when trunk is certain)
+        (1.15, 0.85),    # f1: top1_uncert - 0.40
+        (0.75, 0.55),    # f2: ambig_12 - 0.50
+        (0.80, -0.15),   # f3: sym_adv (best symbol score over sink)
+        (0.90, -0.15),   # f4: sym_sharp (symbol peak over prefix lse)
+        (-0.50, 2.35),   # f5: ind_adv (best induction score over sink)
+        (0.50, 0.30),    # f6: log_doc_prog (richer intra-doc cache deep in file)
+        (-2.20, -3.50),  # f7: is_doc_start (suppress futile copy at doc_pos == 0)
+        (0.85, 1.25),    # f8: has_m1 - 0.65 (whether x_t has appeared in active doc)
+        (-0.40, 1.15),   # f9: has_m2 + 0.5*has_m3 (exact 2/3-gram replay -> surge w_ind)
+    )
+
+    def __init__(self, config: OrreryConfig):
+        super().__init__()
+        self.hidden_size = int(config.hidden_size)
+        self.vocab_size = int(config.vocab_size)
+        self.copy_dim = int(getattr(config, "cplm_dim", 64))
+        self.use_induction = bool(getattr(config, "cplm_use_induction", True))
+        self.use_pmi_prior = bool(getattr(config, "cplm_use_pmi_prior", False))
+        self.use_uncertainty_gate = bool(getattr(config, "cplm_use_uncertainty_gate", False))
+        if self.use_uncertainty_gate and not self.use_induction:
+            raise ValueError("cplm_use_uncertainty_gate=True requires cplm_use_induction=True.")
+        self.query_tile_size = int(getattr(config, "cplm_query_tile_size", 256))
+        self.copy_bias_offset = float(getattr(config, "cplm_copy_bias_offset", -2.2))
+        self.init_sink_bias = float(getattr(config, "cplm_sink_bias", 1.0))
+        self.rms_norm_eps = float(config.rms_norm_eps)
+        self.bos_token_id = getattr(config, "bos_token_id", None)
+
+        init_sym_bias = -1.70 if self.use_uncertainty_gate else (math.log(max(2, self.vocab_size)) + self.copy_bias_offset)
+        init_ind_bias = -1.40 if self.use_uncertainty_gate else (math.log(max(2, self.vocab_size)) - 1.5)
+
+        # Stream 1: Symbol Copy (`j <= t -> x_j`)
+        self.q_sym_proj = nn.Linear(self.hidden_size, self.copy_dim, bias=False)
+        self.k_sym_proj = nn.Linear(self.hidden_size, self.copy_dim, bias=False)
+        self.q_sym_norm = RMSNorm(self.copy_dim, eps=self.rms_norm_eps)
+        self.k_sym_norm = RMSNorm(self.copy_dim, eps=self.rms_norm_eps)
+        self.sym_rotary = RotaryEmbedding(
+            self.copy_dim,
+            max_position_embeddings=int(config.max_position_embeddings),
+            theta=float(config.rope_theta),
+        )
+        self.w_copy_sym = nn.Parameter(torch.zeros(self.hidden_size))
+        self.copy_sym_bias = nn.Parameter(torch.tensor(init_sym_bias))
+        self.k_sym_sink = nn.Parameter(torch.zeros(self.copy_dim))
+        self.sink_sym_bias = nn.Parameter(torch.tensor(self.init_sink_bias))
+        for p_nd in (self.w_copy_sym, self.copy_sym_bias, self.k_sym_sink, self.sink_sym_bias):
+            p_nd._no_weight_decay = True
+
+        # Stream 2: Induction-Shifted Copy (`j < t -> x_{j+1}`)
+        if self.use_induction:
+            self.ind_rope_dim = max(2, (self.copy_dim // 2) & ~1)
+            self.q_ind_proj = nn.Linear(self.hidden_size, self.copy_dim, bias=False)
+            self.k_ind_proj = nn.Linear(self.hidden_size, self.copy_dim, bias=False)
+            self.q_ind_norm = RMSNorm(self.copy_dim, eps=self.rms_norm_eps)
+            self.k_ind_norm = RMSNorm(self.copy_dim, eps=self.rms_norm_eps)
+            self.ind_rotary = RotaryEmbedding(
+                self.ind_rope_dim,
+                max_position_embeddings=int(config.max_position_embeddings),
+                theta=float(config.rope_theta),
+            )
+            self.w_copy_ind = nn.Parameter(torch.zeros(self.hidden_size))
+            self.copy_ind_bias = nn.Parameter(torch.tensor(init_ind_bias))
+            self.k_ind_sink = nn.Parameter(torch.zeros(self.copy_dim))
+            self.sink_ind_bias = nn.Parameter(torch.tensor(3.2))
+            self.sink_ind_len_scale = nn.Parameter(torch.tensor(1.0))
+            self.ssmax_ind = nn.Parameter(torch.tensor(0.35))
+            self.sfx_weights = nn.Parameter(torch.tensor([3.2, 3.6, 4.0]))
+            self.raw_recency = nn.Parameter(torch.tensor(-1.0))
+            for p_ind in (
+                self.w_copy_ind,
+                self.copy_ind_bias,
+                self.k_ind_sink,
+                self.sink_ind_bias,
+                self.sink_ind_len_scale,
+                self.ssmax_ind,
+                self.sfx_weights,
+                self.raw_recency,
+            ):
+                p_ind._no_weight_decay = True
+
+        if self.use_uncertainty_gate:
+            self.router_gate_prior: nn.Parameter | None = nn.Parameter(
+                torch.tensor(self._UNCERT_GATE_PRIOR_INIT, dtype=torch.float32)
+            )
+            self.router_gate_fc1: nn.Linear | None = nn.Linear(self.NUM_GATE_FEATURES, 16, bias=True)
+            self.router_gate_fc2: nn.Linear | None = nn.Linear(16, 2, bias=False)
+            self.router_gate_prior._no_weight_decay = True
+            self.router_gate_fc1.weight._no_weight_decay = True
+            if self.router_gate_fc1.bias is not None:
+                self.router_gate_fc1.bias._no_weight_decay = True
+            self.router_gate_fc2.weight._no_weight_decay = True
+        else:
+            self.router_gate_prior = None
+            self.router_gate_fc1 = None
+            self.router_gate_fc2 = None
+
+        if self.use_pmi_prior:
+            self.register_buffer("unigram_log_prior", torch.zeros(self.vocab_size, dtype=torch.float32), persistent=True)
+            self.prior_scale = nn.Parameter(torch.tensor(0.85))
+            self.lm_delta_bias = nn.Parameter(torch.zeros(self.vocab_size))
+            self.prior_scale._no_weight_decay = True
+            self.lm_delta_bias._no_weight_decay = True
+
+        self.reset_cplm_parameters()
+
+    def reset_cplm_parameters(self) -> None:
+        if self.q_sym_proj.weight.device.type == "meta":
+            return
+        with torch.no_grad():
+            init_sym_bias = -1.70 if self.use_uncertainty_gate else (math.log(max(2, self.vocab_size)) + self.copy_bias_offset)
+            init_ind_bias = -1.40 if self.use_uncertainty_gate else (math.log(max(2, self.vocab_size)) - 1.5)
+            nn.init.normal_(self.q_sym_proj.weight, mean=0.0, std=0.02)
+            nn.init.normal_(self.k_sym_proj.weight, mean=0.0, std=0.02)
+            self.q_sym_norm.weight.fill_(1.0)
+            self.k_sym_norm.weight.fill_(1.0)
+            self.w_copy_sym.zero_()
+            self.copy_sym_bias.fill_(init_sym_bias)
+            self.k_sym_sink.zero_()
+            self.sink_sym_bias.fill_(self.init_sink_bias)
+            if self.use_induction:
+                nn.init.normal_(self.q_ind_proj.weight, mean=0.0, std=0.02)
+                self.k_ind_proj.weight.copy_(self.q_ind_proj.weight)
+                self.q_ind_norm.weight.fill_(1.0)
+                self.k_ind_norm.weight.fill_(1.0)
+                self.w_copy_ind.zero_()
+                self.copy_ind_bias.fill_(init_ind_bias)
+                self.k_ind_sink.zero_()
+                self.sink_ind_bias.fill_(3.2)
+                self.sink_ind_len_scale.fill_(1.0)
+                self.ssmax_ind.fill_(0.35)
+                self.sfx_weights.copy_(torch.tensor([3.2, 3.6, 4.0], device=self.sfx_weights.device))
+                self.raw_recency.fill_(-1.0)
+            if (
+                self.use_uncertainty_gate
+                and self.router_gate_prior is not None
+                and self.router_gate_fc1 is not None
+                and self.router_gate_fc2 is not None
+            ):
+                self.router_gate_prior.copy_(
+                    torch.tensor(
+                        self._UNCERT_GATE_PRIOR_INIT,
+                        dtype=self.router_gate_prior.dtype,
+                        device=self.router_gate_prior.device,
+                    )
+                )
+                nn.init.normal_(self.router_gate_fc1.weight, mean=0.0, std=0.15)
+                if self.router_gate_fc1.bias is not None:
+                    nn.init.zeros_(self.router_gate_fc1.bias)
+                nn.init.zeros_(self.router_gate_fc2.weight)
+            if self.use_pmi_prior:
+                self.prior_scale.fill_(0.85)
+                self.lm_delta_bias.zero_()
+
+    @torch.no_grad()
+    def set_unigram_log_prior(self, log_prior: torch.Tensor) -> None:
+        if not self.use_pmi_prior:
+            raise ValueError("set_unigram_log_prior requires config.cplm_use_pmi_prior=True")
+        if log_prior.ndim != 1 or log_prior.numel() != self.vocab_size:
+            raise ValueError(f"Expected 1-D unigram_log_prior of length {self.vocab_size}, got {tuple(log_prior.shape)}")
+        p = log_prior.detach().to(device=self.unigram_log_prior.device, dtype=torch.float32)
+        self.unigram_log_prior.copy_(p - p.mean())
+
+    @staticmethod
+    def _segment_doc_ids_and_positions(
+        ids_all: torch.Tensor,
+        valid_all: torch.Tensor,
+        bos_token_id: int | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        first_valid = valid_all & (valid_all.long().cumsum(dim=-1) == 1)
+        if bos_token_id is not None:
+            is_start = first_valid | (valid_all & (ids_all == int(bos_token_id)))
+        else:
+            is_start = first_valid
+        doc_ids = is_start.long().cumsum(dim=-1)
+        idx = torch.arange(ids_all.shape[1], device=ids_all.device, dtype=torch.long).unsqueeze(0).expand_as(doc_ids)
+        start_idx = torch.cummax(torch.where(is_start, idx, torch.zeros_like(idx)), dim=-1).values
+        doc_pos = (idx - start_idx) * valid_all.long()
+        return doc_ids, doc_pos
+
+    def base_lm_logits(
+        self,
+        h_slice: torch.Tensor,
+        lm_head_weight: torch.Tensor,
+        softcap: float = 0.0,
+    ) -> torch.Tensor:
+        w_eff = (lm_head_weight - lm_head_weight.mean(dim=0, keepdim=True)) if self.use_pmi_prior else lm_head_weight
+        h_in = h_slice if torch.is_autocast_enabled() or h_slice.dtype == w_eff.dtype else h_slice.to(w_eff.dtype)
+        logits = F.linear(h_in, w_eff).float()
+        if softcap > 0.0:
+            logits = softcap * torch.tanh(logits / softcap)
+        if self.use_pmi_prior:
+            logits = (
+                logits
+                + self.prior_scale.float() * self.unigram_log_prior.to(device=logits.device, dtype=torch.float32)
+                + self.lm_delta_bias.float()
+            )
+        return logits
+
+    @torch.no_grad()
+    def _lm_uncertainty_features(self, logits: torch.Tensor, lse: torch.Tensor) -> torch.Tensor:
+        """Compute stop-grad shift-invariant base-LM uncertainty features `[h_norm, top1_uncert, ambig_12]`."""
+        ln_v = math.log(max(2, self.vocab_size))
+        lp = logits - lse.unsqueeze(-1)
+        p = torch.exp(lp)
+        # NaN-safe Shannon entropy even under extreme +/-200 or -inf logit spikes
+        ent_terms = torch.where(p > 0.0, -p * lp, torch.zeros_like(p))
+        h_norm_feat = ent_terms.sum(dim=-1) / ln_v - 0.50
+        if self.vocab_size >= 2:
+            top2 = torch.topk(logits, k=2, dim=-1).values
+            top1_val, top2_val = top2[..., 0], top2[..., 1]
+        else:
+            top1_val = logits[..., 0]
+            top2_val = logits[..., 0]
+        top1_uncert_feat = -(top1_val - lse) / ln_v - 0.40
+        ambig_12_feat = 0.50 - torch.tanh((top1_val - top2_val).clamp_min(0.0) * 0.35)
+        return torch.stack([h_norm_feat, top1_uncert_feat, ambig_12_feat], dim=-1)
+
+    def _chunked_lse_and_target_logp(
+        self,
+        h_shift: torch.Tensor,
+        lm_head_weight: torch.Tensor,
+        shift_labels: torch.Tensor,
+        *,
+        chunk_size: int = 1024,
+        softcap: float = 0.0,
+        use_ckpt: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        bsz, slen, dim = h_shift.shape
+        flat_h = h_shift.reshape(-1, dim)
+        flat_y = shift_labels.reshape(-1).clamp(min=0)
+        n = flat_h.shape[0]
+        step_sz = max(1, int(chunk_size))
+        lse_parts: list[torch.Tensor] = []
+        lp_parts: list[torch.Tensor] = []
+        uncert_parts: list[torch.Tensor] = []
+
+        if self.use_uncertainty_gate:
+            def _chunk_fn_u(
+                hc: torch.Tensor, yc: torch.Tensor, lmw: torch.Tensor
+            ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                lg = self.base_lm_logits(hc, lmw, softcap=softcap)
+                lse_c = torch.logsumexp(lg, dim=-1)
+                tgt_c = lg.gather(-1, yc.unsqueeze(-1)).squeeze(-1) - lse_c
+                unc_c = self._lm_uncertainty_features(lg.detach(), lse_c.detach())
+                return lse_c, tgt_c, unc_c
+
+            for start in range(0, n, step_sz):
+                end = min(n, start + step_sz)
+                hc = flat_h[start:end]
+                yc = flat_y[start:end]
+                if use_ckpt and torch.is_grad_enabled() and (
+                    hc.requires_grad or lm_head_weight.requires_grad or self.use_pmi_prior
+                ):
+                    lse_c, lp_c, unc_c = torch.utils.checkpoint.checkpoint(
+                        _chunk_fn_u, hc, yc, lm_head_weight, use_reentrant=False
+                    )
+                else:
+                    lse_c, lp_c, unc_c = _chunk_fn_u(hc, yc, lm_head_weight)
+                lse_parts.append(lse_c)
+                lp_parts.append(lp_c)
+                uncert_parts.append(unc_c)
+            return (
+                torch.cat(lse_parts, dim=0).reshape(bsz, slen),
+                torch.cat(lp_parts, dim=0).reshape(bsz, slen),
+                torch.cat(uncert_parts, dim=0).reshape(bsz, slen, 3),
+            )
+
+        def _chunk_fn(hc: torch.Tensor, yc: torch.Tensor, lmw: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            lg = self.base_lm_logits(hc, lmw, softcap=softcap)
+            lse_c = torch.logsumexp(lg, dim=-1)
+            tgt_c = lg.gather(-1, yc.unsqueeze(-1)).squeeze(-1) - lse_c
+            return lse_c, tgt_c
+
+        for start in range(0, n, step_sz):
+            end = min(n, start + step_sz)
+            hc = flat_h[start:end]
+            yc = flat_y[start:end]
+            if use_ckpt and torch.is_grad_enabled() and (
+                hc.requires_grad or lm_head_weight.requires_grad or self.use_pmi_prior
+            ):
+                lse_c, lp_c = torch.utils.checkpoint.checkpoint(
+                    _chunk_fn, hc, yc, lm_head_weight, use_reentrant=False
+                )
+            else:
+                lse_c, lp_c = _chunk_fn(hc, yc, lm_head_weight)
+            lse_parts.append(lse_c)
+            lp_parts.append(lp_c)
+        return torch.cat(lse_parts, dim=0).reshape(bsz, slen), torch.cat(lp_parts, dim=0).reshape(bsz, slen), None
+
+    def _prepare_pointer_state(
+        self,
+        h_normed: torch.Tensor,
+        input_ids: torch.Tensor,
+        *,
+        attention_mask: torch.Tensor | None = None,
+        cache: OrreryCache | None = None,
+        use_cache: bool = False,
+        bos_token_id: int | None = None,
+    ) -> dict[str, Any]:
+        bsz, seq_len, _ = h_normed.shape
+        if attention_mask is not None:
+            cur_valid = attention_mask[:, -seq_len:].to(device=h_normed.device, dtype=torch.bool)
+        else:
+            cur_valid = torch.ones((bsz, seq_len), device=h_normed.device, dtype=torch.bool)
+
+        has_past = cache is not None and cache.cplm_ids is not None and cache.cplm_k_sym is not None
+        if has_past:
+            assert cache is not None and cache.cplm_ids is not None and cache.cplm_mask is not None
+            past_ids = cache.cplm_ids.to(device=input_ids.device)
+            past_valid = cache.cplm_mask.to(device=h_normed.device, dtype=torch.bool)
+            past_len = int(past_ids.shape[1])
+            ids_all = torch.cat([past_ids, input_ids], dim=1)
+            valid_all = torch.cat([past_valid, cur_valid], dim=1)
+        else:
+            past_len = 0
+            ids_all = input_ids
+            valid_all = cur_valid
+
+        eff_bos = self.bos_token_id if bos_token_id is None else bos_token_id
+        doc_ids_all, doc_pos_all = self._segment_doc_ids_and_positions(ids_all, valid_all, eff_bos)
+        cur_doc_pos = doc_pos_all[:, past_len:]
+
+        h_sym = (
+            h_normed
+            if torch.is_autocast_enabled() or h_normed.dtype == self.q_sym_proj.weight.dtype
+            else h_normed.to(self.q_sym_proj.weight.dtype)
+        )
+        q_sym = self.q_sym_norm(self.q_sym_proj(h_sym))
+        k_sym = self.k_sym_norm(self.k_sym_proj(h_sym))
+        cos_s, sin_s = self.sym_rotary(position_ids=cur_doc_pos, dtype=torch.float32)
+        q_sym = apply_rope(q_sym.unsqueeze(1), cos_s, sin_s).squeeze(1).float()
+        k_sym = apply_rope(k_sym.unsqueeze(1), cos_s, sin_s).squeeze(1).float()
+
+        if has_past:
+            assert cache is not None and cache.cplm_k_sym is not None
+            k_sym_all = torch.cat([cache.cplm_k_sym.to(device=k_sym.device, dtype=k_sym.dtype), k_sym], dim=1)
+        else:
+            k_sym_all = k_sym
+
+        q_ind: torch.Tensor | None = None
+        k_ind_all: torch.Tensor | None = None
+        if self.use_induction:
+            h_ind = (
+                h_normed
+                if torch.is_autocast_enabled() or h_normed.dtype == self.q_ind_proj.weight.dtype
+                else h_normed.to(self.q_ind_proj.weight.dtype)
+            )
+            q_ind_raw = self.q_ind_norm(self.q_ind_proj(h_ind)).float()
+            k_ind_raw = self.k_ind_norm(self.k_ind_proj(h_ind)).float()
+            cos_i, sin_i = self.ind_rotary(position_ids=cur_doc_pos, dtype=torch.float32)
+            rdim = self.ind_rope_dim
+            q_ind = torch.cat(
+                [q_ind_raw[..., :-rdim], apply_rope(q_ind_raw[..., -rdim:].unsqueeze(1), cos_i, sin_i).squeeze(1)],
+                dim=-1,
+            )
+            k_ind = torch.cat(
+                [k_ind_raw[..., :-rdim], apply_rope(k_ind_raw[..., -rdim:].unsqueeze(1), cos_i, sin_i).squeeze(1)],
+                dim=-1,
+            )
+            if has_past and cache is not None and cache.cplm_k_ind is not None:
+                k_ind_all = torch.cat([cache.cplm_k_ind.to(device=k_ind.device, dtype=k_ind.dtype), k_ind], dim=1)
+            else:
+                k_ind_all = k_ind
+
+        if use_cache and cache is not None:
+            cache.cplm_k_sym = k_sym_all.detach()
+            cache.cplm_k_ind = k_ind_all.detach() if k_ind_all is not None else None
+            cache.cplm_ids = ids_all.detach()
+            cache.cplm_mask = valid_all.detach()
+
+        return {
+            "past_len": past_len,
+            "ids_all": ids_all,
+            "valid_all": valid_all,
+            "doc_ids_all": doc_ids_all,
+            "doc_pos_all": doc_pos_all,
+            "q_sym": q_sym,
+            "k_sym_all": k_sym_all,
+            "q_ind": q_ind,
+            "k_ind_all": k_ind_all,
+        }
+
+    def _mixture_gate_logs(
+        self, h_q: torch.Tensor, lse_q: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        hf = h_q.float()
+        z_sym = (hf * self.w_copy_sym.float().view(1, 1, -1)).sum(dim=-1) + self.copy_sym_bias.float()
+        if self.use_induction:
+            z_ind = (hf * self.w_copy_ind.float().view(1, 1, -1)).sum(dim=-1) + self.copy_ind_bias.float()
+            log_w = F.log_softmax(torch.stack([lse_q, z_sym, z_ind], dim=-1), dim=-1)
+            return log_w[..., 0], log_w[..., 1], log_w[..., 2]
+        log_w = F.log_softmax(torch.stack([lse_q, z_sym], dim=-1), dim=-1)
+        return log_w[..., 0], log_w[..., 1], torch.full_like(log_w[..., 0], float("-inf"))
+
+    def _tile_mixture_gate_logs(
+        self,
+        h_tile: torch.Tensor,
+        lse_tile: torch.Tensor,
+        lm_uncert_tile: torch.Tensor | None = None,
+        ptr_gate_tile: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if not self.use_uncertainty_gate:
+            return self._mixture_gate_logs(h_tile, lse_tile)
+        assert (
+            lm_uncert_tile is not None
+            and ptr_gate_tile is not None
+            and self.router_gate_prior is not None
+            and self.router_gate_fc1 is not None
+            and self.router_gate_fc2 is not None
+        )
+        phi = torch.cat([lm_uncert_tile, ptr_gate_tile], dim=-1)
+        hf = h_tile.float()
+        base_z_sym = (hf * self.w_copy_sym.float().view(1, 1, -1)).sum(dim=-1) + self.copy_sym_bias.float()
+        base_z_ind = (hf * self.w_copy_ind.float().view(1, 1, -1)).sum(dim=-1) + self.copy_ind_bias.float()
+        phi_fc = (
+            phi
+            if torch.is_autocast_enabled() or phi.dtype == self.router_gate_fc1.weight.dtype
+            else phi.to(self.router_gate_fc1.weight.dtype)
+        )
+        fc1_out = F.silu(self.router_gate_fc1(phi_fc))
+        if not torch.is_autocast_enabled() and fc1_out.dtype != self.router_gate_fc2.weight.dtype:
+            fc1_out = fc1_out.to(self.router_gate_fc2.weight.dtype)
+        gate_mod = torch.matmul(phi, self.router_gate_prior.float()) + 4.0 * self.router_gate_fc2(fc1_out).float()
+        z_sym_t = base_z_sym + gate_mod[..., 0]
+        z_ind_t = base_z_ind + gate_mod[..., 1]
+        z_lm_t = torch.zeros_like(z_sym_t)
+        log_w = F.log_softmax(torch.stack([z_lm_t, z_sym_t, z_ind_t], dim=-1), dim=-1)
+        return log_w[..., 0], log_w[..., 1], log_w[..., 2]
+
+    def _tile_pointer_attention(
+        self,
+        state: dict[str, Any],
+        q_abs_idx: torch.Tensor,
+        q_rel_slice: slice | torch.Tensor,
+    ) -> dict[str, Any]:
+        ids_all: torch.Tensor = state["ids_all"]
+        valid_all: torch.Tensor = state["valid_all"]
+        doc_ids_all: torch.Tensor = state["doc_ids_all"]
+        doc_pos_all: torch.Tensor = state["doc_pos_all"]
+
+        max_k = int(q_abs_idx.max().item()) + 1 if q_abs_idx.numel() > 0 else 0
+        k_idx = torch.arange(max_k, device=ids_all.device, dtype=torch.long)
+
+        q_doc = doc_ids_all[:, q_abs_idx]
+        k_doc = doc_ids_all[:, :max_k]
+        k_valid = valid_all[:, :max_k]
+        same_doc = (q_doc[:, :, None] == k_doc[:, None, :]) & k_valid[:, None, :]
+        valid_sym = same_doc & (q_abs_idx[None, :, None] >= k_idx[None, None, :])
+
+        base_scale = 1.0 / math.sqrt(self.copy_dim)
+        qs_c = state["q_sym"][:, q_rel_slice]
+        ks_c = state["k_sym_all"][:, :max_k]
+        k_sym_sink = F.rms_norm(self.k_sym_sink.float(), (self.copy_dim,), None, self.rms_norm_eps)
+        sc_sym = (torch.bmm(qs_c, ks_c.transpose(1, 2)) * base_scale).masked_fill(~valid_sym, float("-inf"))
+        sk_sym = ((qs_c * k_sym_sink.view(1, 1, -1)).sum(dim=-1, keepdim=True) * base_scale) + self.sink_sym_bias.float()
+        la_sym_all = F.log_softmax(torch.cat([sc_sym, sk_sym], dim=-1), dim=-1)
+        la_sym, ls_sym = la_sym_all[..., :-1], la_sym_all[..., -1]
+
+        out: dict[str, Any] = {
+            "max_k": max_k,
+            "inp_k": ids_all[:, :max_k],
+            "valid_sym": valid_sym,
+            "la_sym": la_sym,
+            "ls_sym": ls_sym,
+        }
+
+        if self.use_induction:
+            next_valid = F.pad(valid_all[:, 1:], (0, 1), value=False)[:, :max_k]
+            valid_ind = same_doc & next_valid[:, None, :] & (q_abs_idx[None, :, None] > k_idx[None, None, :])
+            qi_c = state["q_ind"][:, q_rel_slice]
+            ki_c = state["k_ind_all"][:, :max_k]
+            dp_q_f = doc_pos_all[:, q_abs_idx].float()
+            ss_mult_ind = (1.0 + F.softplus(self.ssmax_ind.float()) * torch.log(dp_q_f + math.e) / 4.0).unsqueeze(-1)
+            sink_len_ind = F.softplus(self.sink_ind_len_scale.float()) * torch.log(dp_q_f + 1.0)
+            sc_ind = torch.bmm(qi_c, ki_c.transpose(1, 2)) * base_scale * ss_mult_ind
+
+            inp_q = ids_all[:, q_abs_idx]
+            inp_k = ids_all[:, :max_k]
+            dp_q = doc_pos_all[:, q_abs_idx]
+            dp_k = doc_pos_all[:, :max_k]
+            prev1_all = F.pad(ids_all[:, :-1], (1, 0), value=-2)
+            prev2_all = F.pad(ids_all[:, :-2], (2, 0), value=-3)
+            m1 = (inp_q[:, :, None] == inp_k[:, None, :]) & valid_ind
+            m2 = m1 & (dp_q[:, :, None] >= 1) & (dp_k[:, None, :] >= 1) & (
+                prev1_all[:, q_abs_idx, None] == prev1_all[:, None, :max_k]
+            )
+            m3 = m2 & (dp_q[:, :, None] >= 2) & (dp_k[:, None, :] >= 2) & (
+                prev2_all[:, q_abs_idx, None] == prev2_all[:, None, :max_k]
+            )
+            sfx_w = F.softplus(self.sfx_weights.float())
+            recency_coef = F.softplus(self.raw_recency.float())
+            dist = (q_abs_idx[:, None] - k_idx[None, :]).clamp_min(1).float().unsqueeze(0)
+            bonus = sfx_w[0] * m1.float() + sfx_w[1] * m2.float() + sfx_w[2] * m3.float() - recency_coef * torch.log(dist)
+            sc_ind = (sc_ind + bonus).masked_fill(~valid_ind, float("-inf"))
+            k_ind_sink = F.rms_norm(self.k_ind_sink.float(), (self.copy_dim,), None, self.rms_norm_eps)
+            sk_ind = (
+                (qi_c * k_ind_sink.view(1, 1, -1)).sum(dim=-1) * base_scale
+                + self.sink_ind_bias.float()
+                + sink_len_ind
+            ).unsqueeze(-1)
+            la_ind_all = F.log_softmax(torch.cat([sc_ind, sk_ind], dim=-1), dim=-1)
+            out["valid_ind"] = valid_ind
+            out["la_ind"] = la_ind_all[..., :-1]
+            out["ls_ind"] = la_ind_all[..., -1]
+            out["nxt_k"] = F.pad(ids_all[:, 1:], (0, 1), value=0)[:, :max_k]
+            if self.use_uncertainty_gate:
+                with torch.no_grad():
+                    sc_sym_d = sc_sym.detach()
+                    sk_sym_d = sk_sym.detach()
+                    sc_ind_d = sc_ind.detach()
+                    sk_ind_d = sk_ind.detach()
+                    has_valid_sym = valid_sym.any(dim=-1)
+                    safe_sc_sym = torch.where(has_valid_sym.unsqueeze(-1), sc_sym_d, torch.zeros_like(sc_sym_d))
+                    max_sc_sym = safe_sc_sym.max(dim=-1).values
+                    lse_sc_sym = torch.logsumexp(safe_sc_sym, dim=-1)
+                    doc_len_q = dp_q_f + 1.0
+                    sym_adv_feat = torch.where(
+                        has_valid_sym,
+                        torch.tanh((max_sc_sym - sk_sym_d.squeeze(-1)) / 3.0),
+                        torch.full_like(max_sc_sym, -1.0),
+                    )
+                    sym_sharp_feat = torch.where(
+                        has_valid_sym,
+                        torch.tanh((max_sc_sym - (lse_sc_sym - torch.log(doc_len_q))) / 2.5),
+                        torch.zeros_like(max_sc_sym),
+                    )
+                    has_valid_ind = valid_ind.any(dim=-1)
+                    safe_sc_ind = torch.where(has_valid_ind.unsqueeze(-1), sc_ind_d, torch.zeros_like(sc_ind_d))
+                    max_sc_ind = safe_sc_ind.max(dim=-1).values
+                    raw_ind_adv = torch.where(
+                        has_valid_ind,
+                        (max_sc_ind - sk_ind_d.squeeze(-1)) / 3.5,
+                        torch.full_like(max_sc_ind, -4.0),
+                    )
+                    ind_adv_feat = torch.tanh(raw_ind_adv)
+                    log_doc_prog_feat = torch.log(doc_len_q) / math.log(257.0) - 0.50
+                    is_doc_start_feat = (dp_q == 0).float()
+                    has_m1_feat = m1.any(dim=-1).float() - 0.65
+                    has_multigram_feat = m2.any(dim=-1).float() + 0.50 * m3.any(dim=-1).float()
+                    out["ptr_gate_feats"] = torch.stack(
+                        [
+                            sym_adv_feat,
+                            sym_sharp_feat,
+                            ind_adv_feat,
+                            log_doc_prog_feat,
+                            is_doc_start_feat,
+                            has_m1_feat,
+                            has_multigram_feat,
+                        ],
+                        dim=-1,
+                    )
+        return out
+
+    def forward_nll(
+        self,
+        h_normed: torch.Tensor,
+        input_ids: torch.Tensor,
+        shift_labels: torch.Tensor,
+        lm_head_weight: torch.Tensor,
+        *,
+        attention_mask: torch.Tensor | None = None,
+        cache: OrreryCache | None = None,
+        use_cache: bool = False,
+        bos_token_id: int | None = None,
+        softcap: float = 0.0,
+        chunk_size: int = 1024,
+        use_chunked: bool = True,
+        compute_z_loss: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+        """Compute exact `[B, T_q]` next-token NLL (`T_q = shift_labels.shape[1]`), optional z-loss, and `g_t`."""
+        tq = int(shift_labels.shape[1])
+        h_shift = h_normed[:, :tq, :]
+        state = self._prepare_pointer_state(
+            h_normed,
+            input_ids,
+            attention_mask=attention_mask,
+            cache=cache,
+            use_cache=use_cache,
+            bos_token_id=bos_token_id,
+        )
+        past_len: int = state["past_len"]
+        lse_v, log_p_lm_target, uncert_feats = self._chunked_lse_and_target_logp(
+            h_shift,
+            lm_head_weight,
+            shift_labels,
+            chunk_size=chunk_size,
+            softcap=softcap,
+            use_ckpt=use_chunked,
+        )
+        z_loss_val: torch.Tensor | None = None
+        if compute_z_loss:
+            valid_tok = shift_labels != -100
+            z_loss_val = (lse_v.square() * valid_tok.to(lse_v.dtype)).sum() / valid_tok.sum().clamp(min=1)
+
+        if not self.use_uncertainty_gate:
+            static_lw_lm0, static_lw_sym, static_lw_ind = self._mixture_gate_logs(h_shift, lse_v)
+        else:
+            static_lw_lm0 = static_lw_sym = static_lw_ind = None
+        safe_targets = shift_labels.clamp(min=0)
+        tile = max(1, min(tq, self.query_tile_size))
+        nll_chunks: list[torch.Tensor] = []
+        gate_chunks: list[torch.Tensor] = []
+
+        for t0 in range(0, tq, tile):
+            t1 = min(tq, t0 + tile)
+            q_abs = past_len + torch.arange(t0, t1, device=h_normed.device, dtype=torch.long)
+            t_attn = self._tile_pointer_attention(state, q_abs, slice(t0, t1))
+            tgt_c = safe_targets[:, t0:t1]
+            if self.use_uncertainty_gate:
+                assert uncert_feats is not None
+                lw_lm0, lw_sym, lw_ind = self._tile_mixture_gate_logs(
+                    h_shift[:, t0:t1],
+                    lse_v[:, t0:t1],
+                    uncert_feats[:, t0:t1],
+                    t_attn.get("ptr_gate_feats"),
+                )
+            else:
+                assert static_lw_lm0 is not None and static_lw_sym is not None and static_lw_ind is not None
+                lw_lm0 = static_lw_lm0[:, t0:t1]
+                lw_sym = static_lw_sym[:, t0:t1]
+                lw_ind = static_lw_ind[:, t0:t1]
+
+            inp_k = t_attn["inp_k"]
+            valid_sym = t_attn["valid_sym"]
+            la_sym, ls_sym = t_attn["la_sym"], t_attn["ls_sym"]
+            match_sym = (inp_k.unsqueeze(1) == tgt_c.unsqueeze(2)) & valid_sym
+            has_sym = match_sym.any(dim=-1)
+            mla_sym = la_sym.masked_fill(~match_sym, float("-inf"))
+            safe_sym = torch.where(has_sym.unsqueeze(-1), mla_sym, torch.zeros_like(mla_sym))
+            sym_term = torch.where(
+                has_sym,
+                lw_sym + torch.logsumexp(safe_sym, dim=-1),
+                torch.full_like(ls_sym, float("-inf")),
+            )
+
+            if self.use_induction:
+                valid_ind = t_attn["valid_ind"]
+                la_ind, ls_ind = t_attn["la_ind"], t_attn["ls_ind"]
+                nxt_k = t_attn["nxt_k"]
+                match_ind = (nxt_k.unsqueeze(1) == tgt_c.unsqueeze(2)) & valid_ind
+                has_ind = match_ind.any(dim=-1)
+                mla_ind = la_ind.masked_fill(~match_ind, float("-inf"))
+                safe_ind = torch.where(has_ind.unsqueeze(-1), mla_ind, torch.zeros_like(mla_ind))
+                ind_term = torch.where(
+                    has_ind,
+                    lw_ind + torch.logsumexp(safe_ind, dim=-1),
+                    torch.full_like(ls_ind, float("-inf")),
+                )
+                log_w_gen = torch.logsumexp(
+                    torch.stack(
+                        [lw_lm0, lw_sym + ls_sym, lw_ind + ls_ind],
+                        dim=-1,
+                    ),
+                    dim=-1,
+                )
+            else:
+                log_w_gen = torch.logaddexp(lw_lm0, lw_sym + ls_sym)
+                has_ind = torch.zeros_like(has_sym)
+                ind_term = torch.full_like(ls_sym, float("-inf"))
+
+            gen_term = log_w_gen + log_p_lm_target[:, t0:t1]
+            lp_c = torch.where(has_sym, torch.logaddexp(gen_term, sym_term), gen_term)
+            if self.use_induction:
+                lp_c = torch.where(has_ind, torch.logaddexp(lp_c, ind_term), lp_c)
+            nll_chunks.append(-lp_c)
+            with torch.no_grad():
+                gate_chunks.append((1.0 - torch.exp(log_w_gen)).clamp(0.0, 1.0))
+
+        token_nll = torch.cat(nll_chunks, dim=1)
+        token_nll = torch.where(shift_labels != -100, token_nll, torch.zeros_like(token_nll))
+        g_t = torch.cat(gate_chunks, dim=1)
+        return token_nll, z_loss_val, g_t
+
+    def forward_log_probs(
+        self,
+        h_normed: torch.Tensor,
+        input_ids: torch.Tensor,
+        lm_head_weight: torch.Tensor,
+        *,
+        logits_to_keep: int | torch.Tensor = 0,
+        attention_mask: torch.Tensor | None = None,
+        cache: OrreryCache | None = None,
+        use_cache: bool = False,
+        bos_token_id: int | None = None,
+        softcap: float = 0.0,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return exact normalized `[B, Q, V]` log-probabilities (`sum_v exp(log_p) == 1.0`) and `[B, Q]` copy gate `g_t`."""
+        seq_len = int(h_normed.shape[1])
+        state = self._prepare_pointer_state(
+            h_normed,
+            input_ids,
+            attention_mask=attention_mask,
+            cache=cache,
+            use_cache=use_cache,
+            bos_token_id=bos_token_id,
+        )
+        past_len: int = state["past_len"]
+        if isinstance(logits_to_keep, int):
+            start_pos = max(0, seq_len - logits_to_keep) if logits_to_keep > 0 else 0
+            q_rel_all = torch.arange(start_pos, seq_len, device=h_normed.device, dtype=torch.long)
+        else:
+            q_rel_all = torch.remainder(logits_to_keep.to(device=h_normed.device, dtype=torch.long), seq_len)
+
+        nq = int(q_rel_all.numel())
+        if nq == 0:
+            return (
+                h_normed.new_empty((h_normed.shape[0], 0, self.vocab_size), dtype=torch.float32),
+                h_normed.new_empty((h_normed.shape[0], 0), dtype=torch.float32),
+            )
+
+        tile = max(1, min(nq, self.query_tile_size))
+        lp_chunks: list[torch.Tensor] = []
+        gate_chunks: list[torch.Tensor] = []
+
+        for q0 in range(0, nq, tile):
+            q1 = min(nq, q0 + tile)
+            q_rel = q_rel_all[q0:q1]
+            q_abs = past_len + q_rel
+            h_c = h_normed[:, q_rel, :]
+            logits_c = self.base_lm_logits(h_c, lm_head_weight, softcap=softcap)
+            lse_c = torch.logsumexp(logits_c, dim=-1)
+            t_attn = self._tile_pointer_attention(state, q_abs, q_rel)
+            lm_uncert_c = (
+                self._lm_uncertainty_features(logits_c.detach(), lse_c.detach())
+                if self.use_uncertainty_gate
+                else None
+            )
+            log_w_lm0, log_w_sym, log_w_ind = self._tile_mixture_gate_logs(
+                h_c, lse_c, lm_uncert_c, t_attn.get("ptr_gate_feats")
+            )
+
+            ls_sym = t_attn["ls_sym"]
+            if self.use_induction:
+                ls_ind = t_attn["ls_ind"]
+                log_w_gen = torch.logsumexp(
+                    torch.stack([log_w_lm0, log_w_sym + ls_sym, log_w_ind + ls_ind], dim=-1),
+                    dim=-1,
+                )
+            else:
+                log_w_gen = torch.logaddexp(log_w_lm0, log_w_sym + ls_sym)
+
+            lp_gen_all = log_w_gen.unsqueeze(-1) + (logits_c - lse_c.unsqueeze(-1))
+            p_copy_all = torch.zeros_like(lp_gen_all)
+            inp_k = t_attn["inp_k"].clamp(0, self.vocab_size - 1)
+            alpha_sym_w = torch.exp(log_w_sym.unsqueeze(-1) + t_attn["la_sym"]) * t_attn["valid_sym"].float()
+            p_copy_all = p_copy_all.scatter_add(-1, inp_k.unsqueeze(1).expand(-1, q1 - q0, -1), alpha_sym_w)
+            if self.use_induction:
+                nxt_k = t_attn["nxt_k"].clamp(0, self.vocab_size - 1)
+                alpha_ind_w = torch.exp(log_w_ind.unsqueeze(-1) + t_attn["la_ind"]) * t_attn["valid_ind"].float()
+                p_copy_all = p_copy_all.scatter_add(-1, nxt_k.unsqueeze(1).expand(-1, q1 - q0, -1), alpha_ind_w)
+
+            has_copy_v = p_copy_all > 0.0
+            log_p_copy_all = torch.log(torch.where(has_copy_v, p_copy_all, torch.ones_like(p_copy_all)))
+            lp_chunks.append(torch.where(has_copy_v, torch.logaddexp(lp_gen_all, log_p_copy_all), lp_gen_all))
+            with torch.no_grad():
+                gate_chunks.append((1.0 - torch.exp(log_w_gen)).clamp(0.0, 1.0))
+
+        return torch.cat(lp_chunks, dim=1), torch.cat(gate_chunks, dim=1)
+
+
 class MultiTokenPredictionHead(nn.Module):
     """DeepSeek-V3 style lightweight Multi-Token Prediction (MTP) auxiliary block.
 
@@ -5309,6 +6193,11 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         else:
             self.delta_head = None
 
+        if getattr(config, "use_cplm_head", False):
+            self.cplm_head: CPLMPointerHead | None = CPLMPointerHead(config)
+        else:
+            self.cplm_head = None
+
         if getattr(config, "use_line_critic", False) and v3c is not None:
             self.mental_compiler_head = v3c.LineExecutionCritic(
                 config.hidden_size,
@@ -5327,6 +6216,8 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         self.post_init()
         if self.delta_head is not None:
             self.delta_head.reset_delta_parameters()
+        if self.cplm_head is not None:
+            self.cplm_head.reset_cplm_parameters()
 
     def set_rope_theta(self, theta: float) -> int:
         """Update ``config.rope_theta`` and every ``RotaryEmbedding`` submodule (clears cached cos/sin tables)."""
@@ -5555,6 +6446,71 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                 m.enable_hero_router()
                 enabled += 1
         return enabled
+
+    def enable_cplm_head(
+        self,
+        *,
+        cplm_dim: int | None = None,
+        use_induction: bool | None = None,
+        use_pmi_prior: bool | None = None,
+        use_uncertainty_gate: bool | None = None,
+        query_tile_size: int | None = None,
+    ) -> CPLMPointerHead:
+        """Attach or upgrade an opt-in ``CPLMPointerHead`` in-place (for post-merge calibration or ``--resume``)."""
+        if self.delta_head is not None:
+            raise ValueError("use_cplm_head=True cannot be combined with a delta/span output head")
+        if cplm_dim is not None:
+            self.config.cplm_dim = int(cplm_dim)
+        if use_induction is not None:
+            self.config.cplm_use_induction = bool(use_induction)
+        if use_pmi_prior is not None:
+            self.config.cplm_use_pmi_prior = bool(use_pmi_prior)
+        if use_uncertainty_gate is not None:
+            self.config.cplm_use_uncertainty_gate = bool(use_uncertainty_gate)
+        if query_tile_size is not None:
+            self.config.cplm_query_tile_size = int(query_tile_size)
+        self.config.use_cplm_head = True
+        if hasattr(self, "model") and getattr(self.model, "config", None) is not None:
+            for attr in (
+                "use_cplm_head",
+                "cplm_dim",
+                "cplm_use_induction",
+                "cplm_use_pmi_prior",
+                "cplm_use_uncertainty_gate",
+                "cplm_query_tile_size",
+            ):
+                setattr(self.model.config, attr, getattr(self.config, attr))
+        validate_core_v2_config(self.config)
+        dev = self.lm_head.weight.device
+        if self.cplm_head is None:
+            self.cplm_head = CPLMPointerHead(self.config)
+            if dev.type != "meta":
+                self.cplm_head = self.cplm_head.to(device=dev)
+        else:
+            self.cplm_head.query_tile_size = int(self.config.cplm_query_tile_size)
+            needs_rebuild = (
+                self.cplm_head.copy_dim != int(self.config.cplm_dim)
+                or self.cplm_head.use_induction != bool(self.config.cplm_use_induction)
+                or self.cplm_head.use_pmi_prior != bool(self.config.cplm_use_pmi_prior)
+                or self.cplm_head.use_uncertainty_gate != bool(self.config.cplm_use_uncertainty_gate)
+            )
+            if needs_rebuild:
+                old_head = self.cplm_head
+                gate_mode_changed = old_head.use_uncertainty_gate != bool(self.config.cplm_use_uncertainty_gate)
+                target_dtype = old_head.q_sym_proj.weight.dtype
+                new_head = CPLMPointerHead(self.config)
+                if dev.type != "meta":
+                    new_head = new_head.to(device=dev, dtype=target_dtype)
+                    with torch.no_grad():
+                        old_sd = old_head.state_dict()
+                        new_sd = new_head.state_dict()
+                        for k_name, old_t in old_sd.items():
+                            if gate_mode_changed and k_name in ("copy_sym_bias", "copy_ind_bias"):
+                                continue
+                            if k_name in new_sd and new_sd[k_name].shape == old_t.shape:
+                                new_sd[k_name].copy_(old_t.to(device=new_sd[k_name].device, dtype=new_sd[k_name].dtype))
+                self.cplm_head = new_head
+        return self.cplm_head
 
     @torch.no_grad()
     def reset_aux_loss_free_router_accumulators(self, *, reset_integral: bool = False) -> None:
@@ -5788,6 +6744,8 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         blockers: list[str] = []
         if self.delta_head is not None:
             blockers.append("delta/span output head")
+        if self.cplm_head is not None:
+            blockers.append("cplm pointer output head")
         if self.mental_compiler_head is not None:
             blockers.append("mental compiler / line critic head")
         if self.model.adaptive_loop is not None:
@@ -5894,6 +6852,8 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         _check_logits_to_keep(logits_to_keep)
         if self.delta_head is not None:
             raise ValueError("loop_contrastive_logits is not supported with a delta/span output head")
+        if self.cplm_head is not None:
+            raise ValueError("loop_contrastive_logits is not supported with a cplm pointer output head")
 
         alpha_f = float(alpha)
         tau_f = float(plausibility_tau)
@@ -5990,6 +6950,7 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         delta_ortho_loss: torch.Tensor | None = None
         mutation_gate_logits: torch.Tensor | None = None
         mutation_gate: torch.Tensor | None = None
+        cplm_copy_gate: torch.Tensor | None = None
 
         need_aux_signals = (
             labels is not None
@@ -6000,7 +6961,95 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
             )
         )
 
-        if self.delta_head is None:
+        if self.cplm_head is not None:
+            if input_ids is None:
+                raise ValueError("use_cplm_head=True requires input_ids (cannot copy tokens from inputs_embeds alone).")
+            cplm_cache = (
+                in_cache
+                if in_cache is not None
+                else (getattr(outputs, "cache", None) if _USE_CACHE_FIELD else outputs.past_key_values)
+            )
+            bos_id = getattr(self.config, "bos_token_id", None)
+            chunk_sz = int(getattr(self.config, "chunked_ce_size", 1024))
+            if labels is None:
+                logits, g_t = self.cplm_head.forward_log_probs(
+                    h,
+                    input_ids,
+                    self.lm_head.weight,
+                    logits_to_keep=logits_to_keep,
+                    attention_mask=attention_mask,
+                    cache=cplm_cache,
+                    use_cache=bool(use_cache),
+                    bos_token_id=bos_id,
+                    softcap=softcap,
+                )
+                cplm_copy_gate = g_t.detach()
+            elif return_logits is True:
+                logits, g_t = self.cplm_head.forward_log_probs(
+                    h,
+                    input_ids,
+                    self.lm_head.weight,
+                    logits_to_keep=0,
+                    attention_mask=attention_mask,
+                    cache=cplm_cache,
+                    use_cache=bool(use_cache),
+                    bos_token_id=bos_id,
+                    softcap=softcap,
+                )
+                cplm_copy_gate = g_t.detach()
+                if seq_len <= 1:
+                    ce_loss = h.new_zeros((), dtype=torch.float32)
+                else:
+                    shift_lp = logits[:, :-1, :]
+                    shift_labels = labels[:, 1:].contiguous()
+                    valid_mask = shift_labels != -100
+                    valid = valid_mask.sum()
+                    per_tok = -shift_lp.gather(-1, shift_labels.clamp(min=0).unsqueeze(-1)).squeeze(-1)
+                    per_tok = torch.where(valid_mask, per_tok, torch.zeros_like(per_tok))
+                    ce_loss = per_tok.sum() / valid.clamp(min=1)
+                    if need_aux_signals:
+                        per_tok_ce_detached = per_tok.detach()
+                    if use_z:
+                        _, z_loss_val, _ = self.cplm_head.forward_nll(
+                            h,
+                            input_ids,
+                            shift_labels,
+                            self.lm_head.weight,
+                            attention_mask=attention_mask,
+                            cache=None,
+                            use_cache=False,
+                            bos_token_id=bos_id,
+                            softcap=softcap,
+                            chunk_size=chunk_sz,
+                            use_chunked=use_chunked,
+                            compute_z_loss=True,
+                        )
+            else:
+                if seq_len <= 1:
+                    ce_loss = h.new_zeros((), dtype=torch.float32)
+                    cplm_copy_gate = h.new_zeros((bsz, 0), dtype=torch.float32)
+                else:
+                    shift_labels = labels[:, 1:].contiguous()
+                    valid = (shift_labels != -100).sum()
+                    per_tok, z_loss_val, g_t = self.cplm_head.forward_nll(
+                        h,
+                        input_ids,
+                        shift_labels,
+                        self.lm_head.weight,
+                        attention_mask=attention_mask,
+                        cache=cplm_cache,
+                        use_cache=bool(use_cache),
+                        bos_token_id=bos_id,
+                        softcap=softcap,
+                        chunk_size=chunk_sz,
+                        use_chunked=use_chunked,
+                        compute_z_loss=use_z,
+                    )
+                    ce_loss = per_tok.sum() / valid.clamp(min=1)
+                    cplm_copy_gate = g_t.detach()
+                    if need_aux_signals:
+                        per_tok_ce_detached = per_tok.detach()
+        elif self.delta_head is None:
             ce_loss, z_loss_val, logits, per_tok_ce_detached = self._lm_ce_terms(
                 h,
                 labels,
@@ -6298,6 +7347,7 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         out.surprise_logits = surprise_logits
         out.surprise_scores = surprise_scores
         out.mutation_gate_logits = mutation_gate_logits
+        out.cplm_copy_gate = cplm_copy_gate
         out.mutation_gate = mutation_gate
         out.mental_compiler_logits = mc_logits
         out.mental_compiler_scores = mc_scores

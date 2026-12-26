@@ -45,6 +45,7 @@ from orrery.posttrain_code import (
     write_best_blob,
 )
 from orrery.sparse_adapters import (
+    configure_cplm_head,
     configure_shared_expert,
     configure_sparse_expert_outputs,
     load_sparse_parameter_state,
@@ -176,22 +177,41 @@ def sequence_logprobs(
     counts_list = keep_mask.sum(dim=1).tolist()
     if any(c == 0 for c in counts_list):
         raise ValueError("Every preference answer needs at least one supervised token")
-    flat_keep = keep_mask.reshape(-1)
-    all_states = hidden.reshape(-1, hidden.shape[-1])[flat_keep]
-    all_labels = targets.reshape(-1)[flat_keep]
     step_chunk = max(1, int(chunk_size))
-    use_ckpt = torch.is_grad_enabled() and (all_states.requires_grad or raw_model.lm_head.weight.requires_grad)
-    token_chunks = []
-    for start in range(0, all_states.shape[0], step_chunk):
-        x = all_states[start : start + step_chunk]
-        y = all_labels[start : start + step_chunk]
-        if use_ckpt:
-            val = checkpoint(_head_logprob_tokens, x, raw_model.lm_head.weight, y, softcap, use_reentrant=False)
-        else:
-            val = _head_logprob_tokens(x, raw_model.lm_head.weight, y, softcap)
-        token_chunks.append(val)
-    all_token_lp = token_chunks[0] if len(token_chunks) == 1 else torch.cat(token_chunks, dim=0)
-    stacked = torch.stack([seg.sum() for seg in torch.split(all_token_lp, counts_list)])
+    if getattr(raw_model, "cplm_head", None) is not None:
+        use_ckpt = torch.is_grad_enabled() and (
+            outputs.last_hidden_state.requires_grad
+            or raw_model.lm_head.weight.requires_grad
+            or any(p.requires_grad for p in raw_model.cplm_head.parameters())
+        )
+        per_tok_nll, _, _ = raw_model.cplm_head.forward_nll(
+            outputs.last_hidden_state,
+            batch["input_ids"],
+            targets,
+            raw_model.lm_head.weight,
+            attention_mask=batch.get("attention_mask"),
+            bos_token_id=getattr(raw_model.config, "bos_token_id", None),
+            softcap=softcap,
+            chunk_size=step_chunk,
+            use_chunked=use_ckpt,
+        )
+        stacked = (-per_tok_nll * keep_mask.to(per_tok_nll.dtype)).sum(dim=1)
+    else:
+        flat_keep = keep_mask.reshape(-1)
+        all_states = hidden.reshape(-1, hidden.shape[-1])[flat_keep]
+        all_labels = targets.reshape(-1)[flat_keep]
+        use_ckpt = torch.is_grad_enabled() and (all_states.requires_grad or raw_model.lm_head.weight.requires_grad)
+        token_chunks = []
+        for start in range(0, all_states.shape[0], step_chunk):
+            x = all_states[start : start + step_chunk]
+            y = all_labels[start : start + step_chunk]
+            if use_ckpt:
+                val = checkpoint(_head_logprob_tokens, x, raw_model.lm_head.weight, y, softcap, use_reentrant=False)
+            else:
+                val = _head_logprob_tokens(x, raw_model.lm_head.weight, y, softcap)
+            token_chunks.append(val)
+        all_token_lp = token_chunks[0] if len(token_chunks) == 1 else torch.cat(token_chunks, dim=0)
+        stacked = torch.stack([seg.sum() for seg in torch.split(all_token_lp, counts_list)])
     len_tensor = (
         torch.tensor([float(c) for c in counts_list], device=stacked.device, dtype=torch.float32)
         if return_lengths
@@ -495,8 +515,10 @@ def build_parser():
                    help="LR schedule after linear warmup (default constant; cosine decays to 10%% of --lr).")
     p.add_argument("--allow-agent-markers", action="store_true",
                    help="Allow Orrery agent/coding content markers (<tool_call>, <tool_response>, <think>, <|file_sep|>, FIM) in DPO pairs while still banning turn-forging/reserved tokens.")
-    p.add_argument("--tune", choices=("full", "shared-expert", "shared-expert-outputs", "sparse-expert-outputs"), default="full",
-                   help="Parameter scope to optimize. 'shared-expert-outputs' / 'shared-expert' (SEAL) freeze routed specialist experts and keep frozen weights in native checkpoint dtype (BF16) while optimizing trainable weights in FP32 to fit 3B+ MoE in 16 GB VRAM without BF16 RTN update erasure.")
+    p.add_argument("--tune", choices=("full", "shared-expert", "shared-expert-outputs", "sparse-expert-outputs", "cplm-head"), default="full",
+                   help="Parameter scope to optimize. 'shared-expert-outputs' / 'shared-expert' (SEAL) or 'cplm-head' freeze routed specialist experts and keep frozen weights in native checkpoint dtype (BF16) while optimizing trainable weights in FP32 to fit 3B+ MoE in 16 GB VRAM without BF16 RTN update erasure.")
+    p.add_argument("--use-cplm-uncertainty-gate", action="store_true",
+                   help="Attach or upgrade policy CPLM pointer head with Wave-7 10-feature stop-grad uncertainty + match-margin mixture gate.")
     p.add_argument("--loss-type", choices=("dpo", "simpo"), default="dpo",
                    help="Preference objective: 'dpo' (frozen SFT reference) or 'simpo' (reference-free length-normalized average logprob margin, arXiv:2405.14734).")
     p.add_argument("--simpo-gamma", type=float, default=0.5,
@@ -587,9 +609,11 @@ def main(argv=None):
             "max_pairs_per_prompt", "allow_agent_markers", "lr_schedule", "tune",
             "loss_type", "simpo_gamma", "sft_nll_coef", "compile",
             "fused_projections", "use_aux_loss_free_router", "router_bias_update_speed",
-            "router_bias_mode", "router_aux_loss_coef",
+            "router_bias_mode", "router_aux_loss_coef", "use_cplm_uncertainty_gate",
         )
     }
+    if args.use_cplm_uncertainty_gate:
+        config["use_cplm_uncertainty_gate"] = True
     if args.compile:
         config["compile"] = True
     if args.max_pairs_per_prompt != 1:  # absent at the default so older checkpoints still resume
@@ -630,8 +654,12 @@ def main(argv=None):
     if (wants_alf or args.router_aux_loss_coef is not None) and policy_cfg.num_experts <= 1:
         raise ValueError("Aux-loss-free router options require a model with routed experts")
     if sparse_tuning:
-        if policy_cfg.num_experts <= 1:
+        if args.tune != "cplm-head" and policy_cfg.num_experts <= 1:
             raise ValueError(f"--tune {args.tune} requires a model with routed experts")
+        if args.tune == "cplm-head" and not (
+            getattr(policy_cfg, "use_cplm_head", False) or getattr(args, "use_cplm_uncertainty_gate", False)
+        ):
+            raise ValueError("--tune cplm-head requires a checkpoint with use_cplm_head=True (or --use-cplm-uncertainty-gate)")
         if args.tune == "sparse-expert-outputs":
             use_alf_cfg = bool(getattr(policy_cfg, "use_aux_loss_free_router", False)) or wants_alf
             coef_cfg = (
@@ -719,6 +747,8 @@ def main(argv=None):
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     policy = OrreryForCausalLM.from_pretrained(args.model, local_files_only=True, **load_dtype_kwargs).to(device)
+    if getattr(args, "use_cplm_uncertainty_gate", False):
+        policy.enable_cplm_head(use_induction=True, use_uncertainty_gate=True)
     if policy.config.use_engram or policy.config.max_position_embeddings < args.max_length:
         raise ValueError("Preference training requires a non-Engram policy with sufficient context")
     if policy.config.vocab_size != len(tokenizer):
@@ -736,6 +766,8 @@ def main(argv=None):
         tuning_counts = configure_shared_expert(policy, outputs_only=True)
     elif args.tune == "sparse-expert-outputs":
         tuning_counts = configure_sparse_expert_outputs(policy)
+    elif args.tune == "cplm-head":
+        tuning_counts = configure_cplm_head(policy)
     if sparse_tuning and device.type == "cuda":
         promoted_dtypes = promote_trainable_to_fp32(policy)
     set_attention_backend(policy, args.attn_backend)

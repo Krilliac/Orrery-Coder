@@ -3006,11 +3006,13 @@ def is_fast_engine_eligible(model: nn.Module) -> bool:
         return False
     if getattr(inner, "embed_norm", None) is not None:
         return False
-    if getattr(model, "delta_head", None) is not None:
+    if getattr(model, "delta_head", None) is not None or getattr(model, "cplm_head", None) is not None:
+        return False
+    if getattr(cfg, "use_cplm_head", False):
         return False
     if int(getattr(cfg, "num_experts", 1)) != 1:
         return False
-    if getattr(cfg, "attn_value_residual_per_head", False):
+    if getattr(cfg, "attn_value_residual_per_head", False) or getattr(cfg, "attn_value_residual_dynamic", False):
         return False
     if str(getattr(cfg, "mlp_act", "swiglu")) != "swiglu":
         return False

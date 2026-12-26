@@ -73,10 +73,6 @@ def validate_core_v2_config(config: Any) -> None:
                 "intra_doc_mask=True is incompatible with kv_short_conv: the K/V short convolution mixes the last "
                 "tokens of the previous document into the first tokens of the next one."
             )
-        if getattr(config, "use_engram", False):
-            raise ValueError(
-                "intra_doc_mask=True is incompatible with use_engram: engram hashes n-grams that span document boundaries."
-            )
         if has_adaptive:
             raise ValueError(
                 "intra_doc_mask=True is not supported together with the adaptive / boundary-deliberation middle loop."
@@ -100,6 +96,40 @@ def validate_core_v2_config(config: Any) -> None:
         raise ValueError(f"attn_value_residual_per_head must be a bool, got {vr_per_head!r}")
     if vr_per_head and not getattr(config, "attn_value_residual", False):
         raise ValueError("attn_value_residual_per_head=True requires attn_value_residual=True.")
+    vr_dynamic = getattr(config, "attn_value_residual_dynamic", False)
+    if not isinstance(vr_dynamic, bool):
+        raise ValueError(f"attn_value_residual_dynamic must be a bool, got {vr_dynamic!r}")
+    if vr_dynamic and not getattr(config, "attn_value_residual", False):
+        raise ValueError("attn_value_residual_dynamic=True requires attn_value_residual=True.")
+    if vr_dynamic and vr_per_head:
+        raise ValueError(
+            "attn_value_residual_dynamic=True already produces per-KV-head dynamic gates; "
+            "do not combine with static attn_value_residual_per_head=True."
+        )
+    for cplm_bool in ("use_cplm_head", "cplm_use_induction", "cplm_use_pmi_prior", "cplm_use_uncertainty_gate"):
+        val_b = getattr(config, cplm_bool, False if cplm_bool != "cplm_use_induction" else True)
+        if not isinstance(val_b, bool):
+            raise ValueError(f"{cplm_bool} must be a bool, got {val_b!r}")
+    if getattr(config, "cplm_use_uncertainty_gate", False):
+        if not getattr(config, "use_cplm_head", False):
+            raise ValueError("cplm_use_uncertainty_gate=True requires use_cplm_head=True.")
+        if not getattr(config, "cplm_use_induction", True):
+            raise ValueError("cplm_use_uncertainty_gate=True requires cplm_use_induction=True.")
+    cplm_dim = getattr(config, "cplm_dim", 64)
+    if isinstance(cplm_dim, bool) or not isinstance(cplm_dim, int) or cplm_dim < 4 or (cplm_dim % 2) != 0:
+        raise ValueError(f"cplm_dim must be an even int >= 4, got {cplm_dim!r}")
+    cplm_tile = getattr(config, "cplm_query_tile_size", 256)
+    if isinstance(cplm_tile, bool) or not isinstance(cplm_tile, int) or cplm_tile < 1:
+        raise ValueError(f"cplm_query_tile_size must be an int >= 1, got {cplm_tile!r}")
+    for cplm_flt in ("cplm_copy_bias_offset", "cplm_sink_bias"):
+        val_f = getattr(config, cplm_flt, 0.0)
+        if isinstance(val_f, bool) or not isinstance(val_f, (int, float)) or not math.isfinite(float(val_f)):
+            raise ValueError(f"{cplm_flt} must be a finite float, got {val_f!r}")
+    if getattr(config, "use_cplm_head", False):
+        if getattr(config, "use_delta_head", False) or getattr(config, "use_span_delta", False):
+            raise ValueError("use_cplm_head=True cannot be combined with use_delta_head or use_span_delta.")
+        if has_adaptive:
+            raise ValueError("use_cplm_head=True is not supported together with the adaptive / boundary-deliberation loop.")
     hero_router = getattr(config, "use_hero_router", False)
     if not isinstance(hero_router, bool):
         raise ValueError(f"use_hero_router must be a bool, got {hero_router!r}")  # noqa: TRY004
@@ -409,8 +439,18 @@ class OrreryConfig(PretrainedConfig):
         intra_doc_mask: bool = False,
         attn_value_residual: bool = False,
         attn_value_residual_per_head: bool = False,
+        attn_value_residual_dynamic: bool = False,
         resid_dropout: float = 0.0,
         embed_dropout: float = 0.0,
+        # Opt-in Wave-6/7 CPLM / Bifocal Induction Pointer Head (default off; sidecar-exportable for pure GGUF)
+        use_cplm_head: bool = False,
+        cplm_dim: int = 64,
+        cplm_use_induction: bool = True,
+        cplm_use_pmi_prior: bool = False,
+        cplm_use_uncertainty_gate: bool = False,
+        cplm_copy_bias_offset: float = -2.2,
+        cplm_sink_bias: float = 1.0,
+        cplm_query_tile_size: int = 256,
         # Residual-pathway options (modded-nanogpt style). All default off; each changes inference math, so a model
         # trained with one is not exportable to Qwen3 / GGUF (the exporters refuse it).
         unet_skips: bool = False,  # first-half layer outputs -> mirrored second-half layer inputs, scalar gates init 0
@@ -563,8 +603,25 @@ class OrreryConfig(PretrainedConfig):
         self.intra_doc_mask = bool(intra_doc_mask)
         self.attn_value_residual = bool(attn_value_residual)
         self.attn_value_residual_per_head = attn_value_residual_per_head
+        self.attn_value_residual_dynamic = attn_value_residual_dynamic
         self.resid_dropout = float(resid_dropout)
         self.embed_dropout = float(embed_dropout)
+        self.use_cplm_head = use_cplm_head
+        self.cplm_dim = cplm_dim
+        self.cplm_use_induction = cplm_use_induction
+        self.cplm_use_pmi_prior = cplm_use_pmi_prior
+        self.cplm_use_uncertainty_gate = cplm_use_uncertainty_gate
+        self.cplm_copy_bias_offset = (
+            float(cplm_copy_bias_offset)
+            if not isinstance(cplm_copy_bias_offset, bool) and isinstance(cplm_copy_bias_offset, (int, float))
+            else cplm_copy_bias_offset
+        )
+        self.cplm_sink_bias = (
+            float(cplm_sink_bias)
+            if not isinstance(cplm_sink_bias, bool) and isinstance(cplm_sink_bias, (int, float))
+            else cplm_sink_bias
+        )
+        self.cplm_query_tile_size = cplm_query_tile_size
         self.unet_skips = unet_skips
         self.smear_gate = smear_gate
         self.value_embeds = value_embeds
@@ -697,8 +754,11 @@ class OrreryConfig(PretrainedConfig):
             intra_doc_mask=False,
             attn_value_residual=False,
             attn_value_residual_per_head=False,
+            attn_value_residual_dynamic=False,
             resid_dropout=0.0,
             embed_dropout=0.0,
+            use_cplm_head=False,
+            cplm_use_uncertainty_gate=False,
             unet_skips=False,
             smear_gate=False,
             value_embeds=0,

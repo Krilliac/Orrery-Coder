@@ -44,6 +44,7 @@ from orrery.release_hygiene import (
 )
 from orrery.sparse_adapters import (
     base_model_identity,
+    configure_cplm_head,
     configure_routers_only,
     configure_shared_expert,
     configure_sparse_expert_outputs,
@@ -826,8 +827,18 @@ def build_parser():
     p.add_argument("--padding-multiple", type=int, default=8, help="Round physical training widths to this multiple")
     p.add_argument("--allow-agent-markers", action="store_true",
                    help="Allow Orrery agent/coding content markers (<think>, <tool_call>, <tool_response>, <|file_sep|>, FIM) in SFT examples while banning turn-forging/reserved tokens (note: --tool-dialogues still validates assistant actions with tool_protocol.parse_action; chat-mode SFT accepts <think>...</think> + <tool_call>).")
-    p.add_argument("--tune", choices=("full", "sparse-expert-outputs", "sparse-low-rank", "shared-expert", "shared-expert-outputs", "routers-only"), default="full",
-                   help="Tune the full model, routed output matrices, routed low-rank factors plus routers, MoE shared_expert (SEAL), or MoE routers only.")
+    p.add_argument("--tune", choices=("full", "sparse-expert-outputs", "sparse-low-rank", "shared-expert", "shared-expert-outputs", "routers-only", "cplm-head"), default="full",
+                   help="Tune the full model, routed output matrices, routed low-rank factors plus routers, MoE shared_expert (SEAL), MoE routers only, or CPLM pointer head only.")
+    p.add_argument("--use-cplm-head", action="store_true",
+                   help="Attach or enable opt-in <|file_sep|>-isolated CPLM / Bifocal ICPLM pointer output head.")
+    p.add_argument("--cplm-dim", type=int, default=64,
+                   help="Pointer projection dimension when attaching --use-cplm-head.")
+    p.add_argument("--no-cplm-induction", action="store_true",
+                   help="Use symbol-only CPLM+RoPE instead of Bifocal Symbol+Induction ICPLM when attaching --use-cplm-head.")
+    p.add_argument("--use-cplm-pmi-prior", action="store_true",
+                   help="Enable Output Embedding Centering + unigram log-prior buffer when attaching --use-cplm-head.")
+    p.add_argument("--use-cplm-uncertainty-gate", action="store_true",
+                   help="Enable Wave-7 10-feature stop-grad uncertainty + match-margin CPLM mixture gate when attaching --use-cplm-head.")
     p.add_argument("--use-aux-loss-free-router", action="store_true",
                    help="Enable DeepSeek-V3 / GLM-4.5 aux-loss-free router bias balancing (`exp_probs_b`)")
     p.add_argument("--router-bias-update-speed", type=float, default=None,
@@ -904,9 +915,19 @@ def main(argv=None):
     low_rank_tuning = args.tune == "sparse-low-rank"
     shared_expert_tuning = args.tune in ("shared-expert", "shared-expert-outputs")
     routers_only_tuning = args.tune == "routers-only"
-    use_native_dtype = low_rank_tuning or ((shared_expert_tuning or routers_only_tuning) and device.type == "cuda")
+    cplm_head_tuning = args.tune == "cplm-head"
+    use_native_dtype = low_rank_tuning or ((shared_expert_tuning or routers_only_tuning or cplm_head_tuning) and device.type == "cuda")
     model = OrreryForCausalLM.from_pretrained(args.model, local_files_only=True,
                                              **({"dtype": "auto"} if use_native_dtype else {"dtype": torch.float32}))
+    if getattr(args, "use_cplm_uncertainty_gate", False) and bool(getattr(args, "no_cplm_induction", False)):
+        raise ValueError("--use-cplm-uncertainty-gate cannot be combined with --no-cplm-induction")
+    if getattr(args, "use_cplm_head", False) or getattr(args, "use_cplm_uncertainty_gate", False):
+        model.enable_cplm_head(
+            cplm_dim=int(getattr(args, "cplm_dim", 64)),
+            use_induction=not bool(getattr(args, "no_cplm_induction", False)),
+            use_pmi_prior=bool(getattr(args, "use_cplm_pmi_prior", False)),
+            use_uncertainty_gate=True if getattr(args, "use_cplm_uncertainty_gate", False) else None,
+        )
     if (
         getattr(args, "use_aux_loss_free_router", False)
         or getattr(args, "router_bias_update_speed", None) is not None
@@ -935,6 +956,7 @@ def main(argv=None):
         "shared-expert",
         "shared-expert-outputs",
         "routers-only",
+        "cplm-head",
     )
     if low_rank_tuning and device.type == "cuda" and next(model.parameters()).dtype != torch.bfloat16:
         raise ValueError("Sparse low-rank CUDA training requires a BF16 source export")
@@ -955,13 +977,15 @@ def main(argv=None):
             tuning_counts = configure_shared_expert(model, outputs_only=(args.tune == "shared-expert-outputs"))
         elif routers_only_tuning:
             tuning_counts = configure_routers_only(model)
+        elif cplm_head_tuning:
+            tuning_counts = configure_cplm_head(model)
         else:
             tuning_counts = configure_sparse_expert_outputs(model)
         # This transfer temporarily detaches the CPU lookup table so it never
         # allocates a GPU copy. Every routed expert participates in this mode.
         from orrery.train_lm import place_model_on_device
         place_model_on_device(model, device, "cpu" if model.model.engram is not None else "off")
-        if (shared_expert_tuning or routers_only_tuning) and device.type == "cuda":
+        if (shared_expert_tuning or routers_only_tuning or cplm_head_tuning) and device.type == "cuda":
             promoted_dtypes = promote_trainable_to_fp32(model)
     else:
         model.to(device)
@@ -1000,7 +1024,7 @@ def main(argv=None):
     if sparse_tuning:
         objective = (
             "assistant_token_cross_entropy"
-            if shared_expert_tuning
+            if (shared_expert_tuning or cplm_head_tuning)
             else "assistant_token_cross_entropy_plus_router_load_balance"
         )
         config.update(base_model=(lowrank_base_identity(args.model) if low_rank_tuning else base_model_identity(args.model)), trainable_parameters=tuning_counts,
