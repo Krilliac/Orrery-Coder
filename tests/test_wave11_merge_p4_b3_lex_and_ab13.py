@@ -664,7 +664,7 @@ def test_export_gguf_dirichlet_fail_closed_and_wave10_compat(tmp_path: Path) -> 
     bi_ids = torch.tensor([[40, 60, vocab_size, vocab_size]], dtype=torch.int32)
     bi_cnts = torch.tensor([[3.0, 2.0, 0.0, 0.0]], dtype=torch.float32)
 
-    # (a) cplm_use_dirichlet_backoff=True MUST fail closed with clear C++ CplmSidecar error.
+    # (a) Wave-12 unlocked: cplm_use_dirichlet_backoff=True exports cleanly with (1, 16) gate weight and FP32 Dirichlet scalars.
     cfg_dir = _make_cplm_test_config(vocab_size=vocab_size, dirichlet_backoff=True)
     cfg_dir.logit_softcap = 0.0
     m_dir = OrreryForCausalLM(cfg_dir).float().eval()
@@ -676,16 +676,27 @@ def test_export_gguf_dirichlet_fail_closed_and_wave10_compat(tmp_path: Path) -> 
     _make_tiny_3x1_ckpt(m_dir, ckpt_dir, sharded=False)
     for fn in ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"):
         shutil.copy2(tok_dir / fn, ckpt_dir / fn)
-    with pytest.raises(ValueError, match="cplm_use_dirichlet_backoff=True sidecar export is not yet supported"):
-        export_orrery_to_gguf(
-            ckpt_dir,
-            tmp_path / "out_dir.gguf",
-            outtype="f32",
-            write_modelfile=False,
-            cplm_lex_format="csr_v1",
-        )
+    out_dir_gguf = tmp_path / "out_dir.gguf"
+    export_orrery_to_gguf(
+        ckpt_dir,
+        out_dir_gguf,
+        outtype="f32",
+        write_modelfile=False,
+        cplm_lex_format="csr_v1",
+    )
+    dir_sidecar_path = out_dir_gguf.with_suffix(out_dir_gguf.suffix + ".cplm.safetensors")
+    assert dir_sidecar_path.is_file()
+    dir_sc_sd = load_file(str(dir_sidecar_path))
+    assert tuple(dir_sc_sd["cplm_head.novel_lex_gate_proj.weight"].shape) == (1, 16)
+    assert dir_sc_sd["cplm_head.raw_dirichlet_tau"].dtype == torch.float32
+    assert dir_sc_sd["cplm_head.raw_count_gamma"].dtype == torch.float32
+    from safetensors import safe_open
 
-    # (b) cplm_use_dirichlet_backoff=False exports cleanly with (1, 14) gate weight and zero Dirichlet keys/meta.
+    with safe_open(str(dir_sidecar_path), framework="pt", device="cpu") as sf:
+        dir_meta = sf.metadata() or {}
+    assert dir_meta.get("orrery_cplm_use_dirichlet_backoff") == "1"
+
+    # (b) cplm_use_dirichlet_backoff=False exports cleanly with (1, 14) gate weight, meta="0", and zero Dirichlet keys.
     cfg_std = _make_cplm_test_config(vocab_size=vocab_size, dirichlet_backoff=False)
     cfg_std.logit_softcap = 0.0
     m_std = OrreryForCausalLM(cfg_std).float().eval()
@@ -712,11 +723,9 @@ def test_export_gguf_dirichlet_fail_closed_and_wave10_compat(tmp_path: Path) -> 
     assert tuple(sc_sd["cplm_head.novel_lex_gate_proj.weight"].shape) == (1, 14)
     assert "cplm_head.raw_dirichlet_tau" not in sc_sd
     assert "cplm_head.raw_count_gamma" not in sc_sd
-    from safetensors import safe_open
-
     with safe_open(str(sidecar_path), framework="pt", device="cpu") as sf:
         meta = sf.metadata() or {}
-    assert "orrery_cplm_use_dirichlet_backoff" not in meta
+    assert meta.get("orrery_cplm_use_dirichlet_backoff") == "0"
 
 
 def test_enable_cplm_head_bf16_keeps_dirichlet_scalars_fp32() -> None:

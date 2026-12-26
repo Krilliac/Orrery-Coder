@@ -1,0 +1,1174 @@
+"""Deterministic, CPU-only topological causal repository packer (IDF + Tarjan + Eades + 2-opt).
+
+Extracts provider -> consumer rare-symbol and local-import dependency arcs from
+Python (AST) and C/C++/Rust/TypeScript (lexical), splits oversized files on
+newline boundaries before packing, clusters files into fixed-capacity context
+windows using a modular frontier heuristic + FFD range-max segment tree, and
+orders each window causally via iterative Tarjan SCC condensation, weighted
+Eades sink/source peeling, and bounded-distance 2-opt swap refinement.
+
+Zero hardcoded host paths; rejects symlinks and path traversal in filesystem scans.
+"""
+from __future__ import annotations
+
+import ast
+import hashlib
+import math
+import os
+import posixpath
+import re
+import stat
+import time
+from bisect import bisect_right
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from itertools import chain
+from operator import index
+from pathlib import Path
+from typing import Any, Callable, Hashable, Iterable, Sequence
+
+EXTENSIONS: dict[str, set[str]] = {
+    "python": {".py", ".pyi"},
+    "cpp": {".cpp", ".cc", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".c", ".cu", ".cuh"},
+    "rust": {".rs"},
+    "typescript": {".ts", ".tsx", ".mts", ".cts"},
+}
+LANGUAGE: dict[str, str] = {ext: lang for lang, exts in EXTENSIONS.items() for ext in exts}
+HEADERS: set[str] = {".h", ".hh", ".hpp", ".hxx", ".cuh"}
+
+
+def _integer(value: int, name: str, minimum: int = 1) -> int:
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be an integer, got bool")
+    val = index(value)
+    if val < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {val}")
+    return val
+
+
+def idf(documents: int, frequency: int) -> float:
+    """Smoothed inverse file frequency in nats, with a positive floor of 1.0."""
+    n = _integer(documents, "documents", minimum=1)
+    df = _integer(frequency, "frequency", minimum=1)
+    if df > n:
+        raise ValueError(f"frequency ({df}) exceeds corpus size ({n})")
+    return 1.0 + math.log((n + 1) / (df + 1))
+
+
+@dataclass(frozen=True, slots=True)
+class Arc:
+    """Provider -> consumer directed dependency edge."""
+
+    source: int
+    target: int
+    weight: float
+    feature: Hashable | None = None
+
+
+def first_fit_decreasing(sizes: Sequence[int], capacity: int) -> list[list[int]]:
+    """True first-fit decreasing using a range-maximum segment tree over bins."""
+    cap = _integer(capacity, "capacity", minimum=1)
+    size_list = [_integer(s, "size", minimum=1) for s in sizes]
+    if any(s > cap for s in size_list):
+        raise ValueError("an item exceeds capacity; split it before packing")
+    n = len(size_list)
+    if n == 0:
+        return []
+    base = 1 << max(0, n - 1).bit_length()
+    free = [0] * (2 * base)
+    bins: list[list[int]] = []
+    for item in sorted(range(n), key=lambda v: -size_list[v]):
+        need = size_list[item]
+        pos = 1
+        if free[pos] < need:
+            pos = base + len(bins)
+            bins.append([])
+            free[pos] = cap
+        else:
+            while pos < base:
+                pos *= 2
+                if free[pos] < need:
+                    pos += 1
+        bins[pos - base].append(item)
+        free[pos] -= need
+        while pos > 1:
+            pos //= 2
+            free[pos] = max(free[2 * pos], free[2 * pos + 1])
+    return bins
+
+
+def _clusters(
+    sizes: Sequence[int],
+    links: Sequence[Sequence[tuple[int, float, Hashable | None]]],
+    capacity: int,
+) -> list[list[int]]:
+    priority = []
+    for v, neighbors in enumerate(links):
+        mass: dict[int, float] = defaultdict(float)
+        for u, w, _ in neighbors:
+            if sizes[u] + sizes[v] <= capacity:
+                mass[u] += w
+        priority.append((max(mass.values(), default=0.0), sum(mass.values()), sizes[v], -v))
+    unused = set(range(len(sizes)))
+    blocks: list[list[int]] = []
+    for seed in sorted(unused, key=priority.__getitem__, reverse=True):
+        if seed not in unused:
+            continue
+        room = capacity
+        block: list[int] = []
+        frontier: dict[int, list[tuple[float, Hashable | None]]] = defaultdict(list)
+        covered: dict[Hashable, float] = {}
+        chosen: int | None = seed
+        while chosen is not None:
+            unused.remove(chosen)
+            block.append(chosen)
+            room -= sizes[chosen]
+            for w, feature in frontier.pop(chosen, ()):
+                if feature is not None:
+                    covered[feature] = max(covered.get(feature, 0.0), w)
+            for v, w, feature in links[chosen]:
+                if v in unused and sizes[v] <= room:
+                    frontier[v].append((w, feature))
+            best = None
+            chosen = None
+            for v, cross in frontier.items():
+                if sizes[v] > room:
+                    continue
+                novel: dict[Hashable, float] = {}
+                total = 0.0
+                for w, feature in cross:
+                    total += w
+                    if feature is not None:
+                        gain = w - covered.get(feature, 0.0)
+                        if gain > novel.get(feature, 0.0):
+                            novel[feature] = gain
+                rank = (total + sum(novel.values()), total, sizes[v], -v)
+                if best is None or rank > best:
+                    best, chosen = rank, v
+        blocks.append(block)
+    return blocks
+
+
+def _tarjan(vertices: Sequence[int], out: dict[int, dict[int, float]]) -> list[list[int]]:
+    """Iterative Tarjan SCC, returning components in source-to-sink condensation order."""
+    number: dict[int, int] = {}
+    low: dict[int, int] = {}
+    active: set[int] = set()
+    stack: list[int] = []
+    components: list[list[int]] = []
+
+    def push(v: int):
+        number[v] = low[v] = len(number)
+        active.add(v)
+        stack.append(v)
+        return v, iter(out[v])
+
+    for root in vertices:
+        if root in number:
+            continue
+        frames = [push(root)]
+        while frames:
+            v, edges = frames[-1]
+            u = next(edges, None)
+            if u is None:
+                frames.pop()
+                if frames:
+                    parent = frames[-1][0]
+                    if low[v] < low[parent]:
+                        low[parent] = low[v]
+                if low[v] == number[v]:
+                    comp: list[int] = []
+                    while True:
+                        node = stack.pop()
+                        active.remove(node)
+                        comp.append(node)
+                        if node == v:
+                            break
+                    components.append(comp)
+            elif u not in number:
+                frames.append(push(u))
+            elif u in active and number[u] < low[v]:
+                low[v] = number[u]
+    components.reverse()
+    return components
+
+
+def _eades(
+    comp: Sequence[int],
+    out: dict[int, dict[int, float]],
+    incoming: dict[int, dict[int, float]],
+) -> list[int]:
+    """Weighted sink/source peeling with max ``(out - in)`` on the residual SCC."""
+    alive = set(comp)
+    outgoing = {v: {u: w for u, w in out[v].items() if u in alive} for v in comp}
+    entering = {v: {u: w for u, w in incoming[v].items() if u in alive} for v in comp}
+    left: list[int] = []
+    right: list[int] = []
+    while alive:
+        sink = min((v for v in alive if not outgoing[v]), default=None)
+        if sink is not None:
+            pick = sink
+            right.append(pick)
+        else:
+            pick = min((v for v in alive if not entering[v]), default=None)
+            if pick is None:
+                pick = max(
+                    alive,
+                    key=lambda v: (
+                        math.fsum(outgoing[v].values()) - math.fsum(entering[v].values()),
+                        -v,
+                    ),
+                )
+            left.append(pick)
+        alive.remove(pick)
+        for v in outgoing[pick]:
+            del entering[v][pick]
+        for v in entering[pick]:
+            del outgoing[v][pick]
+    return left + right[::-1]
+
+
+def _swap_refine(
+    order: list[int],
+    out: dict[int, dict[int, float]],
+    passes: int,
+    radius: int,
+) -> list[int]:
+    """Strictly improving bounded-distance two-position swaps inside one SCC."""
+
+    def gain(a: int, b: int) -> float:
+        return out[b].get(a, 0.0) - out[a].get(b, 0.0)
+
+    for _ in range(passes):
+        changed = False
+        for i, a in enumerate(order):
+            for j in range(i + 1, min(len(order), i + radius + 1)):
+                b = order[j]
+                delta = gain(a, b) + math.fsum(
+                    gain(a, x) + gain(x, b) for x in order[i + 1 : j]
+                )
+                if delta > 0.0:
+                    order[i], order[j] = b, a
+                    changed = True
+                    break
+        if not changed:
+            break
+    return order
+
+
+def causal_order(
+    vertices: Sequence[int],
+    arcs: Iterable[Arc],
+    *,
+    passes: int = 2,
+    radius: int = 8,
+) -> list[int]:
+    """Order one context window causally. Endpoints must belong to ``vertices``."""
+    passes_i = _integer(passes, "passes", minimum=0)
+    radius_i = _integer(radius, "radius", minimum=1)
+    out: dict[int, dict[int, float]] = {v: {} for v in vertices}
+    if len(out) != len(vertices):
+        raise ValueError("duplicate vertex")
+    incoming: dict[int, dict[int, float]] = {v: {} for v in vertices}
+    for edge in arcs:
+        a, b, w = edge.source, edge.target, float(edge.weight)
+        if a not in out or b not in out or not math.isfinite(w) or w < 0.0:
+            raise ValueError("invalid arc")
+        if a != b and w > 0.0:
+            out[a][b] = incoming[b][a] = out[a].get(b, 0.0) + w
+    result: list[int] = []
+    for comp in _tarjan(vertices, out):
+        if len(comp) > 1:
+            comp = _swap_refine(_eades(comp, out, incoming), out, passes_i, radius_i)
+        result.extend(comp)
+    return result
+
+
+def pack_repo(
+    sizes: Sequence[int],
+    arcs: Iterable[Arc],
+    capacity: int = 8192,
+    *,
+    reserve: int = 0,
+    passes: int = 2,
+    radius: int = 8,
+) -> list[list[int]]:
+    """Cluster and bin-pack pre-sized units, then order each window causally."""
+    room = _integer(capacity, "capacity", minimum=1) - _integer(reserve, "reserve", minimum=0)
+    size_list = [_integer(s, "size", minimum=1) for s in sizes]
+    n = len(size_list)
+    if room <= 0 or any(s > room for s in size_list):
+        raise ValueError("nonpositive room or oversized unit; split before packing")
+    links: list[list[tuple[int, float, Hashable | None]]] = [[] for _ in size_list]
+    directed: list[Arc] = []
+    for arc in arcs:
+        a = _integer(arc.source, "source", minimum=0)
+        b = _integer(arc.target, "target", minimum=0)
+        w = float(arc.weight)
+        if max(a, b) >= n or not math.isfinite(w) or w < 0.0:
+            raise ValueError("invalid arc")
+        if a == b or w == 0.0 or size_list[a] + size_list[b] > room:
+            continue
+        links[a].append((b, w, arc.feature))
+        links[b].append((a, w, arc.feature))
+        directed.append(arc)
+    blocks = _clusters(size_list, links, room)
+    groups = first_fit_decreasing([sum(size_list[v] for v in g) for g in blocks], room)
+    windows = [[v for g in row for v in blocks[g]] for row in groups]
+    owner = {v: i for i, row in enumerate(windows) for v in row}
+    inside: list[list[Arc]] = [[] for _ in windows]
+    for arc in directed:
+        if owner[arc.source] == owner[arc.target]:
+            inside[owner[arc.source]].append(arc)
+    return [
+        causal_order(row, edges, passes=passes, radius=radius)
+        for row, edges in zip(windows, inside)
+    ]
+
+
+def next_fit(order: Sequence[int], sizes: Sequence[int], room: int) -> list[list[int]]:
+    """Baseline sequential next-fit packing preserving ``order``."""
+    room_i = _integer(room, "room", minimum=1)
+    rows: list[list[int]] = []
+    free = 0
+    for u in order:
+        sz = sizes[u]
+        if sz > room_i:
+            raise ValueError("oversized unit exceeds room")
+        if free < sz:
+            rows.append([])
+            free = room_i
+        rows[-1].append(u)
+        free -= sz
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# Multi-language symbol & local-import arc extraction (Python, C/C++, Rust, TS)
+# ---------------------------------------------------------------------------
+
+_WORD_RE = re.compile(r"\b[A-Za-z_]\w*\b", re.ASCII)
+_CPP_TYPE_RE = re.compile(r"\b(?:enum(?:\s+class)?|class|struct|union)\s+([A-Za-z_]\w*)\b(?=\s*(?:$|[{:;]|final\b))")
+_CPP_ALIAS_RE = re.compile(r"\b(?:using|concept)\s+([A-Za-z_]\w*)\s*=")
+_TS_DEF_RE = re.compile(r"\b(?:class|function|interface|enum|const|let|var|type)\s+(\w+)")
+_TS_IMPORT_RE = re.compile(r'''(?:\bfrom|\bimport|\brequire\()\s*["']([^"']+)["']''')
+_RS_DEF_RE = re.compile(r"\b(?:struct|enum|trait|type|const|static|fn)\s+([A-Za-z_]\w*)")
+_RS_USE_RE = re.compile(r"(?m:^[ \t]*(?:pub(?:\([^)\r\n]*\))?[ \t]+)?use[ \t]+(?:crate|super|self)::([A-Za-z0-9_:]+))")
+_RS_MOD_RE = re.compile(r"(?m:^[ \t]*(?:pub(?:\([^)\r\n]*\))?[ \t]+)?mod[ \t]+([A-Za-z_]\w*)[ \t]*;)")
+_NON_DECL = frozenset({
+    "return", "co_return", "else", "if", "for", "while", "case", "throw", "new",
+    "delete", "switch", "static_assert", "sizeof", "using", "namespace", "catch",
+})
+
+
+def _is_ident_char(ch: str) -> bool:
+    return ("a" <= ch <= "z") or ("A" <= ch <= "Z") or ("0" <= ch <= "9") or ch == "_"
+
+
+def _is_ident_start(ch: str) -> bool:
+    return ("a" <= ch <= "z") or ("A" <= ch <= "Z") or ch == "_"
+
+
+def _find_trailing_ident_start(head: str) -> int | None:
+    """Return start index of the trailing ASCII identifier in ``head``, or ``None`` (O(ident))."""
+    end = len(head)
+    while end > 0 and head[end - 1].isspace():
+        end -= 1
+    if end == 0:
+        return None
+    start = end
+    while start > 0 and _is_ident_char(head[start - 1]):
+        start -= 1
+    if start == end or not _is_ident_start(head[start]):
+        return None
+    return start
+
+
+def _find_cpp_constexpr_defs(line: str) -> list[int]:
+    """Return start offsets of identifiers defined by ``constexpr`` in ``line`` (O(len(line)))."""
+    if "constexpr" not in line or ("=" not in line and "{" not in line):
+        return []
+    anchors: list[int] = []
+    n = len(line)
+    seg_start = 0
+    while seg_start < n:
+        semi = line.find(";", seg_start)
+        seg_end = n if semi == -1 else semi
+        pos = seg_start
+        while pos < seg_end:
+            idx = line.find("constexpr", pos, seg_end)
+            if idx == -1:
+                break
+            after = idx + 9
+            left_ok = idx == seg_start or not _is_ident_char(line[idx - 1])
+            right_ok = after >= seg_end or not _is_ident_char(line[after])
+            if not (left_ok and right_ok):
+                pos = after
+                continue
+            # Scan forward for the first '=' or '{' before any '(', ')', or ';'.
+            scan = after
+            eq_pos = -1
+            while scan < seg_end:
+                ch = line[scan]
+                if ch in ("(", ")"):
+                    break
+                if ch in ("=", "{"):
+                    eq_pos = scan
+                    break
+                scan += 1
+            if eq_pos != -1:
+                k = eq_pos - 1
+                while k >= after and line[k] in (" ", "\t"):
+                    k -= 1
+                ident_end = k + 1
+                while k >= after and _is_ident_char(line[k]):
+                    k -= 1
+                ident_start = k + 1
+                if ident_start < ident_end and _is_ident_start(line[ident_start]):
+                    anchors.append(ident_start)
+                pos = eq_pos + 1
+            else:
+                pos = scan + 1
+        if semi == -1:
+            break
+        seg_start = semi + 1
+    return anchors
+
+
+def _mask_c_family(text: str, on_include: Callable[[str, int], None]) -> str:
+    """Linear O(N) C-family comment/string/raw-string masker preserving physical newlines."""
+    n = len(text)
+    out: list[str] = []
+    pos = 0
+    line_no = 1
+    at_line_start = True
+
+    while pos < n:
+        ch = text[pos]
+        if ch == "\n":
+            out.append("\n")
+            line_no += 1
+            pos += 1
+            at_line_start = True
+            continue
+        if at_line_start and ch in (" ", "\t"):
+            out.append(ch)
+            pos += 1
+            continue
+        if at_line_start and ch == "#":
+            # Match `^[ \t]*#[ \t]*include[ \t]*[<"]([^>"\r\n]+)[>"]` linearly.
+            k = pos + 1
+            while k < n and text[k] in (" ", "\t"):
+                k += 1
+            if text.startswith("include", k):
+                m = k + 7
+                while m < n and text[m] in (" ", "\t"):
+                    m += 1
+                if m < n and text[m] in ("<", '"'):
+                    close = ">" if text[m] == "<" else '"'
+                    end_q = m + 1
+                    while end_q < n and text[end_q] not in (close, "\n", "\r"):
+                        end_q += 1
+                    if end_q < n and text[end_q] == close and end_q > m + 1:
+                        on_include(text[m + 1 : end_q], line_no)
+                        out.append(" ")
+                        pos = end_q + 1
+                        at_line_start = False
+                        continue
+            out.append(ch)
+            pos += 1
+            at_line_start = False
+            continue
+        if ch == "/" and pos + 1 < n:
+            nxt = text[pos + 1]
+            if nxt == "/":
+                nl = text.find("\n", pos + 2)
+                if nl == -1:
+                    out.append(" ")
+                    break
+                out.append(" ")
+                pos = nl
+                at_line_start = False
+                continue
+            if nxt == "*":
+                close_pos = text.find("*/", pos + 2)
+                if close_pos == -1:
+                    newlines = text.count("\n", pos + 2)
+                    out.append(" ")
+                    if newlines:
+                        out.append("\n" * newlines)
+                    break
+                newlines = text.count("\n", pos + 2, close_pos)
+                out.append(" ")
+                if newlines:
+                    out.append("\n" * newlines)
+                    line_no += newlines
+                pos = close_pos + 2
+                at_line_start = False
+                continue
+        if ch == "R" and pos + 1 < n and text[pos + 1] == '"':
+            # C++ raw string R"delim(...)delim" with max 16-char delimiter.
+            d_end = pos + 2
+            d_limit = min(n, pos + 18)
+            while d_end < d_limit and text[d_end] not in ("(", ")", "\\", " ", "\t", "\n", "\r"):
+                d_end += 1
+            if d_end < n and text[d_end] == "(":
+                delim = text[pos + 2 : d_end]
+                sentinel = ")" + delim + '"'
+                close_pos = text.find(sentinel, d_end + 1)
+                if close_pos == -1:
+                    newlines = text.count("\n", d_end + 1)
+                    out.append(" ")
+                    if newlines:
+                        out.append("\n" * newlines)
+                    break
+                newlines = text.count("\n", d_end + 1, close_pos)
+                out.append(" ")
+                if newlines:
+                    out.append("\n" * newlines)
+                    line_no += newlines
+                pos = close_pos + len(sentinel)
+                at_line_start = False
+                continue
+        if ch in ('"', "'"):
+            quote = ch
+            k = pos + 1
+            while k < n:
+                c = text[k]
+                if c == "\n":
+                    break
+                if c == "\\" and k + 1 < n and text[k + 1] != "\n":
+                    k += 2
+                    continue
+                if c == quote:
+                    k += 1
+                    break
+                k += 1
+            out.append(" ")
+            pos = k
+            at_line_start = False
+            continue
+        out.append(ch)
+        pos += 1
+        at_line_start = False
+    return "".join(out)
+
+
+def _validate_rel_posix_path(raw: str) -> str:
+    if not isinstance(raw, str) or not raw or "\x00" in raw or "\\" in raw:
+        raise ValueError(f"unsafe relative repository path: {raw!r}")
+    if raw.startswith("/") or (len(raw) >= 2 and raw[1] == ":"):
+        raise ValueError(f"unsafe absolute path / traversal rejected: {raw!r}")
+    norm = posixpath.normpath(raw)
+    if norm in ("", ".", "..") or norm.startswith("../") or "/../" in f"/{norm}":
+        raise ValueError(f"path traversal rejected: {raw!r}")
+    return norm
+
+
+def _make_token_counter(tokenizer: Any | None) -> tuple[Callable[[str], int], Callable[[str], list[tuple[int, int]]]]:
+    """Return ``(count_tokens, offsets_for_text)`` supporting HuggingFace ``tokenizers.Tokenizer`` or a fast fallback."""
+    if tokenizer is None:
+        # Deterministic stdlib proxy (~3.5 chars/token, zero external dependencies).
+        token_re = re.compile(r"\S+|\s+")
+
+        def _count(text: str) -> int:
+            return sum(max(1, (m.end() - m.start() + 3) // 4) for m in token_re.finditer(text))
+
+        def _offsets(text: str) -> list[tuple[int, int]]:
+            spans: list[tuple[int, int]] = []
+            for m in token_re.finditer(text):
+                s, e = m.start(), m.end()
+                for pos in range(s, e, 4):
+                    spans.append((pos, min(e, pos + 4)))
+            return spans
+
+        return _count, _offsets
+
+    if hasattr(tokenizer, "encode"):
+        def _count_tok(text: str) -> int:
+            enc = tokenizer.encode(text, add_special_tokens=False)
+            return len(enc.ids) if hasattr(enc, "ids") else len(enc)
+
+        def _offsets_tok(text: str) -> list[tuple[int, int]]:
+            enc = tokenizer.encode(text, add_special_tokens=False)
+            if hasattr(enc, "offsets") and enc.offsets:
+                return list(enc.offsets)
+            # Fallback if a PreTrainedTokenizerFast wrapper was passed directly
+            ids = enc.ids if hasattr(enc, "ids") else list(enc)
+            if not ids:
+                return []
+            step = max(1, len(text) // max(1, len(ids)))
+            return [(min(len(text), i * step), min(len(text), (i + 1) * step)) for i in range(len(ids))]
+
+        return _count_tok, _offsets_tok
+
+    raise TypeError("tokenizer must be None or provide an .encode(text, add_special_tokens=False) method")
+
+
+def split_text_fragments(
+    path: str,
+    text: str,
+    room: int,
+    *,
+    tokenizer: Any | None = None,
+    chunk_target: int = 3900,
+) -> tuple[list[int], list[int], list[str]]:
+    """Split a file into newline-delimited fragments so every fragment fits in ``room`` tokens."""
+    room_i = _integer(room, "room", minimum=2)
+    target = max(1, min(_integer(chunk_target, "chunk_target", minimum=1), room_i - 1))
+    count_fn, offsets_fn = _make_token_counter(tokenizer)
+    header = path + "\n"
+    full_text = header + text
+    full_len = count_fn(full_text)
+    if full_len + 1 <= room_i:
+        return [1], [full_len + 1], [text]
+
+    offsets = offsets_fn(full_text)
+    starts: list[int] = []
+    sizes: list[int] = []
+    chunks: list[str] = []
+    start, line, i = 0, 1, 0
+    header_len = len(header)
+    text_len = len(text)
+
+    while start < text_len:
+        cur_target = target
+        i = min(len(offsets), i + cur_target)
+        if i >= len(offsets):
+            stop = text_len
+        else:
+            char = offsets[i][0] - header_len
+            stop = text.rfind("\n", start, char) + 1
+            if stop <= start:
+                stop = text.find("\n", start) + 1 or text_len
+        part = text[start:stop]
+        size = 1 + count_fn(header + part)
+        # If a line boundary pushed slightly over room, shrink greedily by newline or char slice.
+        while size > room_i and stop > start + 1:
+            prev_nl = text.rfind("\n", start, stop - 1) + 1
+            if prev_nl > start:
+                stop = prev_nl
+            else:
+                stop = start + max(1, (stop - start) // 2)
+            part = text[start:stop]
+            size = 1 + count_fn(header + part)
+        if size <= 0 or size > room_i or start >= stop:
+            raise ValueError(f"cannot split {path} line {line} to fit window room={room_i}")
+        starts.append(line)
+        sizes.append(size)
+        chunks.append(part)
+        line += part.count("\n")
+        start = stop
+        i = bisect_right(offsets, (start + header_len, -1))
+    return starts, sizes, chunks
+
+
+def _python_facts(
+    path: str,
+    text: str,
+    package: str,
+    modules: dict[str, str],
+    define: Callable[..., None],
+    use: Callable[..., None],
+    include: Callable[..., None],
+) -> None:
+    try:
+        tree = ast.parse(text.removeprefix("\ufeff"), filename=path)
+    except SyntaxError:
+        return
+    pkg = [package, *path.split("/")[:-1]]
+    for node in tree.body:
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            # Match lane05: keep Python defs in references (not call_sites-only) so
+            # callbacks, decorators, and re-exports also form provider->consumer arcs.
+            define(node.name, node.lineno, False)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    define(target.id, node.lineno, False)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            use(node.id, node.lineno, False)
+        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
+            use(node.attr, node.lineno, False)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                include(modules.get(alias.name), node.lineno)
+        elif isinstance(node, ast.ImportFrom):
+            base_len = max(0, len(pkg) - node.level + 1)
+            parts = pkg[:base_len] if node.level else []
+            if node.module:
+                parts += node.module.split(".")
+            mod = ".".join(parts)
+            for alias in node.names:
+                include(modules.get(mod + "." + alias.name, modules.get(mod)), node.lineno)
+
+
+def _c_family_facts(
+    path: str,
+    text: str,
+    language: str,
+    paths: set[str],
+    suffixes: dict[str, str | None],
+    define: Callable[..., None],
+    use: Callable[..., None],
+    include: Callable[..., None],
+) -> None:
+    is_ts = language == "typescript"
+    is_rs = language == "rust"
+    is_header = Path(path).suffix.lower() in HEADERS
+
+    def resolve(spec: str) -> str | None:
+        local = posixpath.normpath(posixpath.join(posixpath.dirname(path), spec))
+        candidates = (
+            [local] + [local + ext for ext in (".ts", ".tsx", "/index.ts")]
+            if is_ts
+            else [local]
+        )
+        for name in candidates:
+            if name in paths:
+                return name
+        return suffixes.get(spec)
+
+    line_starts = [m.start() for m in re.finditer("\n", text)]
+
+    if is_ts:
+        for n, line in enumerate(text.split("\n"), 1):
+            for match in _TS_IMPORT_RE.finditer(line):
+                include(resolve(match.group(1)), n)
+    elif is_rs:
+        dir_prefix = posixpath.dirname(path)
+        for match in _RS_MOD_RE.finditer(text):
+            mod_name = match.group(1)
+            line_no = 1 + bisect_right(line_starts, match.start())
+            for cand in (
+                posixpath.normpath(posixpath.join(dir_prefix, f"{mod_name}.rs")),
+                posixpath.normpath(posixpath.join(dir_prefix, mod_name, "mod.rs")),
+            ):
+                if cand in paths:
+                    include(cand, line_no)
+                    break
+            else:
+                include(None, line_no)
+        for match in _RS_USE_RE.finditer(text):
+            segments = match.group(1).split("::")
+            line_no = 1 + bisect_right(line_starts, match.start())
+            resolved = None
+            for k in range(len(segments), 0, -1):
+                mod_path = "/".join(segments[:k])
+                for cand in (f"{mod_path}.rs", f"{mod_path}/mod.rs"):
+                    if cand in paths:
+                        resolved = cand
+                        break
+                    hit = suffixes.get(cand)
+                    if hit is not None:
+                        resolved = hit
+                        break
+                if resolved is not None:
+                    break
+            include(resolved, line_no)
+
+    def _on_include(inc_spec: str, inc_line: int) -> None:
+        include(resolve(inc_spec), inc_line)
+
+    masked_text = _mask_c_family(text, _on_include)
+    for number, line in enumerate(masked_text.split("\n"), 1):
+        if not line.strip() or (not is_rs and line.lstrip().startswith("#")):
+            continue
+        anchors: set[int] = set()
+        function_pos: int | None = None
+        if is_ts:
+            anchors = {m.start(1) for m in _TS_DEF_RE.finditer(line)}
+        elif is_rs:
+            for m in _RS_DEF_RE.finditer(line):
+                anchors.add(m.start(1))
+                if m.group(0).startswith("fn "):
+                    function_pos = m.start(1)
+        else:
+            for regex in (_CPP_TYPE_RE, _CPP_ALIAS_RE):
+                for m in regex.finditer(line):
+                    anchors.add(m.start(1))
+            anchors.update(_find_cpp_constexpr_defs(line))
+            head, paren, tail = line.partition("(")
+            if (
+                paren
+                and (is_header or "{" in tail.split(";")[0])
+                and not any(sym in head for sym in ("=", "->", ".", ";", "{", "}"))
+            ):
+                last_start = _find_trailing_ident_start(head)
+                words = _WORD_RE.findall(head)
+                if (
+                    last_start is not None
+                    and len(words) >= 2
+                    and not _NON_DECL.intersection(words)
+                    and not head[:last_start].rstrip().endswith("::")
+                ):
+                    function_pos = last_start
+        line_len = len(line)
+        for m in _WORD_RE.finditer(line):
+            pos = m.start()
+            if pos in anchors or pos == function_pos:
+                define(m.group(0), number, pos == function_pos)
+            else:
+                k = m.end()
+                while k < line_len and line[k] in (" ", "\t"):
+                    k += 1
+                use(m.group(0), number, k < line_len and line[k] == "(")
+
+
+def _scan_files_in_memory(
+    files: Sequence[tuple[str, str]],
+    *,
+    repo_name: str,
+    tokenizer: Any | None = None,
+    capacity: int = 8192,
+    chunk_target: int = 3900,
+    reserve: int | None = None,
+    raw_hashes: dict[str, bytes] | None = None,
+) -> dict[str, Any]:
+    count_fn, _ = _make_token_counter(tokenizer)
+    cap = _integer(capacity, "capacity", minimum=16)
+    eff_reserve = (3 + count_fn(repo_name + "\n")) if reserve is None else _integer(reserve, "reserve", minimum=0)
+    room = cap - eff_reserve
+    if room < 2:
+        raise ValueError(f"capacity ({cap}) minus reserve ({eff_reserve}) leaves nonpositive room")
+
+    validated: list[tuple[str, str]] = []
+    seen_paths: set[str] = set()
+    for raw_path, text in files:
+        norm = _validate_rel_posix_path(raw_path)
+        if norm in seen_paths:
+            raise ValueError(f"duplicate repository path: {norm!r}")
+        seen_paths.add(norm)
+        validated.append((norm, text))
+    validated.sort(key=lambda item: item[0])
+
+    paths = [p for p, _ in validated]
+    lookup = set(paths)
+    modules: dict[str, str] = {}
+    suffixes: dict[str, str | None] = {}
+    for p in paths:
+        if p.endswith(".py"):
+            mod_full = repo_name + "." + p[:-3].replace("/", ".")
+            modules[mod_full.removesuffix(".__init__")] = p
+            # Also register without leading repo prefix so `from defs import X` resolves cleanly
+            short_mod = p[:-3].replace("/", ".").removesuffix(".__init__")
+            modules.setdefault(short_mod, p)
+        parts = p.split("/")
+        for k in range(len(parts)):
+            key = "/".join(parts[k:])
+            suffixes[key] = None if key in suffixes else p
+
+    units: list[tuple[str, int]] = []
+    unit_texts: list[str] = []
+    sizes: list[int] = []
+    first: dict[str, int] = {}
+    ext_counts: Counter[str] = Counter()
+    definitions: dict[str, dict[str, int]] = defaultdict(dict)
+    references: dict[str, Counter[int]] = defaultdict(Counter)
+    call_sites: dict[str, Counter[int]] = defaultdict(Counter)
+    callable_names: set[str] = set()
+    other_names: set[str] = set()
+    import_sites: dict[tuple[str, str], int] = {}
+    all_df: Counter[str] = Counter()
+    raw_bytes = 0
+    oversized = 0
+    unresolved = 0
+    tree_hash = hashlib.sha256()
+
+    for path, text in validated:
+        raw_b = text.encode("utf-8")
+        digest = raw_hashes[path] if raw_hashes is not None and path in raw_hashes else hashlib.sha256(raw_b).digest()
+        tree_hash.update(path.encode("utf-8") + b"\0" + digest)
+        raw_bytes += len(raw_b)
+        ext = Path(path).suffix.lower()
+        language = LANGUAGE.get(ext, "text")
+        ext_counts[ext] += 1
+        starts, parts, chunks = split_text_fragments(
+            path, text, room, tokenizer=tokenizer, chunk_target=chunk_target
+        )
+        first[path] = base = len(units)
+        oversized += int(len(parts) > 1)
+        units.extend((path, line) for line in starts)
+        unit_texts.extend(chunks)
+        sizes.extend(parts)
+        seen_syms: set[str] = set()
+
+        def unit_idx(line_no: int, _base: int = base, _starts: list[int] = starts) -> int:
+            return _base + bisect_right(_starts, line_no) - 1
+
+        def define(symbol: str, line_no: int, is_fn: bool = False, _p: str = path) -> None:
+            if len(symbol) >= 4:
+                seen_syms.add(symbol)
+                (callable_names if is_fn else other_names).add(symbol)
+                per_file = definitions[symbol]
+                u = unit_idx(line_no)
+                if _p not in per_file or u < per_file[_p]:
+                    per_file[_p] = u
+
+        def use(symbol: str, line_no: int, is_call: bool = False) -> None:
+            if len(symbol) >= 4:
+                seen_syms.add(symbol)
+                u = unit_idx(line_no)
+                references[symbol][u] += 1
+                if is_call:
+                    call_sites[symbol][u] += 1
+
+        def include(provider: str | None, line_no: int, _p: str = path) -> None:
+            nonlocal unresolved
+            if provider is None:
+                unresolved += 1
+            elif provider != _p:
+                key = (provider, _p)
+                u = unit_idx(line_no)
+                if key not in import_sites or u < import_sites[key]:
+                    import_sites[key] = u
+
+        if language == "python":
+            _python_facts(path, text, repo_name, modules, define, use, include)
+        elif language in ("cpp", "rust", "typescript"):
+            _c_family_facts(path, text, language, lookup, suffixes, define, use, include)
+        all_df.update(seen_syms)
+
+    n = len(paths)
+    rare_limit = min(32, max(2, math.ceil(0.05 * n))) if n > 0 else 0
+    arcs: list[Arc] = []
+    occurrences: list[tuple[int, int, int, int, float]] = []
+    imports: list[tuple[int, int]] = []
+    symbols: set[str] = set()
+
+    for symbol, defs in sorted(definitions.items()):
+        if not (2 <= all_df[symbol] <= rare_limit) or symbol not in references:
+            continue
+        hdrs = [p for p in defs if Path(p).suffix.lower() in HEADERS]
+        if len(defs) > 1 and len(hdrs) != 1:
+            continue
+        provider = hdrs[0] if hdrs else next(iter(defs))
+        a = defs[provider]
+        evidence = call_sites if (symbol in callable_names and symbol not in other_names) else references
+        for b, count in sorted(evidence[symbol].items()):
+            if units[b][0] in defs:
+                continue
+            weight = idf(n, all_df[symbol]) * count
+            arcs.append(Arc(a, b, weight, ("name", symbol)))
+            occurrences.append((a, b, count, count * len(symbol.encode("utf-8")), weight))
+            symbols.add(symbol)
+
+    fanout = Counter(provider for provider, _ in import_sites)
+    for (provider, _consumer), b in sorted(import_sites.items()):
+        a = first[provider]
+        imports.append((a, b))
+        arcs.append(Arc(a, b, 4.0 * idf(n, fanout[provider] + 1), ("import", provider)))
+
+    info: dict[str, Any] = {
+        "files": n,
+        "source_bytes": raw_bytes,
+        "extensions": dict(sorted(ext_counts.items())),
+        "language_files": {k: sum(ext_counts[ext] for ext in exts) for k, exts in EXTENSIONS.items()},
+        "source_tree_sha256": tree_hash.hexdigest(),
+        "oversize_files": oversized,
+        "units": len(units),
+        "max_unit_tokens": max(sizes, default=0),
+        "unit_tokens": sum(sizes),
+        "reserved_per_window": eff_reserve,
+        "capacity": cap,
+        "rare_max_df": rare_limit,
+        "rare_symbols": len(symbols),
+        "name_arcs": len(occurrences),
+        "local_import_edges": len(imports),
+        "unresolved_or_external_import_items": unresolved,
+        "feasible_import_edges": sum(sizes[a] + sizes[b] <= room for a, b in imports),
+        "feasible_references": sum(c for a, b, c, _, _ in occurrences if sizes[a] + sizes[b] <= room),
+    }
+    return {
+        "units": units,
+        "unit_texts": unit_texts,
+        "sizes": sizes,
+        "arcs": arcs,
+        "occurrences": occurrences,
+        "imports": imports,
+        "info": info,
+    }
+
+
+def extract_repo_arcs(
+    root: str | Path,
+    *,
+    repo_name: str | None = None,
+    tokenizer: Any | None = None,
+    capacity: int = 8192,
+    chunk_target: int = 3900,
+    reserve: int | None = None,
+    max_file_bytes: int = 8_000_000,
+    max_files: int = 10_000,
+    include_extensions: Iterable[str] | None = None,
+    timeout_seconds: float = 180.0,
+) -> dict[str, Any]:
+    """Walk ``root`` safely (rejecting symlinks/junctions/traversal) and extract causal repo arcs."""
+    root_path = Path(root)
+    if not root_path.is_dir():
+        raise FileNotFoundError(f"Repository root does not exist or is not a directory: {root_path}")
+    max_files_i = _integer(max_files, "max_files", minimum=1)
+    max_bytes_i = _integer(max_file_bytes, "max_file_bytes", minimum=1)
+    root_real = os.path.normcase(os.path.realpath(str(root_path)))
+    root_prefix = root_real if root_real.endswith(os.sep) else root_real + os.sep
+    allowed_exts = {e.lower() for e in include_extensions} if include_extensions is not None else set(LANGUAGE)
+    eff_name = repo_name or root_path.name or "repo"
+    deadline = time.monotonic() + float(timeout_seconds)
+    is_junction = getattr(os.path, "isjunction", lambda _p: False)
+
+    files: list[tuple[str, str]] = []
+    raw_hashes: dict[str, bytes] = {}
+
+    def _on_walk_error(err: OSError) -> None:
+        raise err
+
+    for directory, subdirs, names in os.walk(root_real, onerror=_on_walk_error, followlinks=False):
+        if time.monotonic() > deadline:
+            raise TimeoutError("repository scan deadline exceeded")
+        kept_subdirs: list[str] = []
+        for d in sorted(subdirs):
+            if d in {".git", "__pycache__", "node_modules", ".pytest_cache"}:
+                continue
+            full_d = os.path.join(directory, d)
+            if os.path.islink(full_d) or is_junction(full_d):
+                continue
+            kept_subdirs.append(d)
+        subdirs[:] = kept_subdirs
+        for name in sorted(names):
+            if time.monotonic() > deadline:
+                raise TimeoutError("repository scan deadline exceeded")
+            full_f = os.path.join(directory, name)
+            if os.path.islink(full_f) or is_junction(full_f):
+                continue
+            ext = os.path.splitext(name)[1].lower()
+            if ext not in allowed_exts:
+                continue
+            if len(files) >= max_files_i:
+                raise ValueError(f"repository exceeds max_files limit ({max_files_i})")
+            resolved_f = os.path.normcase(os.path.realpath(full_f))
+            if not resolved_f.startswith(root_prefix):
+                raise ValueError(f"path traversal detected outside repository root: {full_f!r}")
+            with open(resolved_f, "rb") as fh:
+                st = os.fstat(fh.fileno())
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError(f"source path is not a regular file: {full_f!r}")
+                raw = fh.read(max_bytes_i + 1)
+            if len(raw) > max_bytes_i:
+                raise ValueError(f"source file exceeds scan limit ({max_bytes_i} bytes): {full_f}")
+            rel = os.path.relpath(resolved_f, root_real).replace(os.sep, "/")
+            rel = _validate_rel_posix_path(rel)
+            text = raw.decode("utf-8", errors="replace")
+            files.append((rel, text))
+            raw_hashes[rel] = hashlib.sha256(raw).digest()
+
+    if not files:
+        raise ValueError(f"no supported source files found under {root_path}")
+    return _scan_files_in_memory(
+        files,
+        repo_name=eff_name,
+        tokenizer=tokenizer,
+        capacity=capacity,
+        chunk_target=chunk_target,
+        reserve=reserve,
+        raw_hashes=raw_hashes,
+    )
+
+
+def evaluate_packing(
+    rows: Sequence[Sequence[int]],
+    sizes: Sequence[int],
+    arcs: Sequence[Arc],
+    occurrences: Sequence[tuple[int, int, int, int, float]],
+    imports: Sequence[tuple[int, int]],
+    info: dict[str, Any],
+) -> dict[str, Any]:
+    """Evaluate window fill, overflow count, rare-identifier recall, and import satisfaction."""
+    cap = int(info["capacity"])
+    reserve = int(info["reserved_per_window"])
+    if sorted(chain.from_iterable(rows)) != list(range(len(sizes))):
+        raise ValueError("packing does not cover every unit exactly once")
+    loads = [sum(sizes[u] for u in row) + reserve for row in rows]
+    overflows = sum(x > cap for x in loads)
+    loc = {v: (i, j) for i, row in enumerate(rows) for j, v in enumerate(row)}
+
+    def before(a: int, b: int) -> bool:
+        return loc[a][0] == loc[b][0] and loc[a][1] < loc[b][1]
+
+    def same(a: int, b: int) -> bool:
+        return loc[a][0] == loc[b][0]
+
+    total_refs = sum(x[2] for x in occurrences)
+    causal_refs = sum(c for a, b, c, _, _ in occurrences if before(a, b))
+    total_idf = math.fsum(w for _, _, _, _, w in occurrences)
+    causal_idf = math.fsum(w for a, b, _, _, w in occurrences if before(a, b))
+    total_imp = len(imports)
+    causal_imp = sum(before(a, b) for a, b in imports)
+    src_bytes = max(1, int(info["source_bytes"]))
+    causal_bytes = sum(k for a, b, _, k, _ in occurrences if before(a, b))
+    pct = lambda num, den: round(100.0 * num / den, 6) if den else 0.0
+
+    return {
+        "windows": len(rows),
+        "source_bytes": int(info["source_bytes"]),
+        "unit_tokens": sum(sizes),
+        "occupied_tokens": sum(loads),
+        "max_load": max(loads, default=0),
+        "overflows": overflows,
+        "references": total_refs,
+        "feasible_references": int(info["feasible_references"]),
+        "colocated_references": sum(c for a, b, c, _, _ in occurrences if same(a, b)),
+        "causal_references": causal_refs,
+        "causal_identifier_bytes": causal_bytes,
+        "idf_reference_weight": total_idf,
+        "causal_idf_weight": causal_idf,
+        "import_edges": total_imp,
+        "feasible_import_edges": int(info["feasible_import_edges"]),
+        "colocated_imports": sum(same(a, b) for a, b in imports),
+        "causal_imports": causal_imp,
+        "colocated_weight": math.fsum(e.weight for e in arcs if same(e.source, e.target)),
+        "forward_weight": math.fsum(e.weight for e in arcs if before(e.source, e.target)),
+        "rare_identifier_recall_pct": pct(causal_refs, total_refs),
+        "idf_weighted_recall_pct": pct(causal_idf, total_idf),
+        "import_satisfaction_pct": pct(causal_imp, total_imp),
+        "feasible_recall_pct": pct(causal_refs, int(info["feasible_references"])),
+        "feasible_import_satisfaction_pct": pct(causal_imp, int(info["feasible_import_edges"])),
+        "fill_pct": pct(sum(loads), cap * len(rows)) if rows else 0.0,
+        "estimated_bpb_saved_vs_no_cross_file": round((2.10 / src_bytes) * causal_bytes, 9),
+    }
+
+
+def order_repo_files(
+    files: Sequence[tuple[str, str]],
+    *,
+    repo_name: str = "repo",
+    tokenizer: Any | None = None,
+    capacity: int = 8192,
+    chunk_target: int = 3900,
+    reserve: int | None = None,
+    passes: int = 2,
+    radius: int = 8,
+) -> list[list[tuple[str, str]]]:
+    """Pack in-memory ``(rel_posix_path, text)`` files into causally ordered windows."""
+    if not files:
+        return []
+    scanned = _scan_files_in_memory(
+        files,
+        repo_name=repo_name,
+        tokenizer=tokenizer,
+        capacity=capacity,
+        chunk_target=chunk_target,
+        reserve=reserve,
+    )
+    windows = pack_repo(
+        scanned["sizes"],
+        scanned["arcs"],
+        capacity=capacity,
+        reserve=scanned["info"]["reserved_per_window"],
+        passes=passes,
+        radius=radius,
+    )
+    units = scanned["units"]
+    unit_texts = scanned["unit_texts"]
+    return [[(units[u][0], unit_texts[u]) for u in row] for row in windows]

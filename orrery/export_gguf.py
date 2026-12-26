@@ -1398,13 +1398,40 @@ def export_orrery_to_gguf(
             use_support_tilt_cfg = bool(cfg.get("cplm_use_support_tilt", False))
             use_novel_lex_cfg = bool(cfg.get("cplm_use_novel_lexical_mem", False))
             use_dirichlet_backoff_cfg = bool(cfg.get("cplm_use_dirichlet_backoff", False))
+            use_induction_cfg = bool(cfg.get("cplm_use_induction", True))
+            use_uncertainty_gate_cfg = bool(cfg.get("cplm_use_uncertainty_gate", False))
             lex_top_k_cfg = int(cfg.get("cplm_lexical_top_k", 32))
+            dirichlet_keys = ("cplm_head.raw_dirichlet_tau", "cplm_head.raw_count_gamma")
             if use_dirichlet_backoff_cfg:
-                raise ValueError(
-                    "export_gguf: cplm_use_dirichlet_backoff=True sidecar export is not yet supported by "
-                    "Sonder-Inference CplmSidecar (expects 14-feature novel_lex_gate_proj and no Dirichlet tensors); "
-                    "export with cplm_use_dirichlet_backoff=False until C++ Dirichlet schema parity lands."
-                )
+                if not use_novel_lex_cfg or not use_uncertainty_gate_cfg or not use_induction_cfg:
+                    raise ValueError(
+                        "export_gguf: cplm_use_dirichlet_backoff=True requires "
+                        "cplm_use_novel_lexical_mem=True, cplm_use_uncertainty_gate=True, "
+                        "and cplm_use_induction=True."
+                    )
+                for req_k in dirichlet_keys:
+                    if req_k not in cplm_dict:
+                        raise ValueError(
+                            f"Checkpoint has cplm_use_dirichlet_backoff=True, missing required sidecar tensor {req_k!r}."
+                        )
+                    dt = cplm_dict[req_k]
+                    if not dt.is_floating_point():
+                        raise ValueError(
+                            f"Checkpoint Dirichlet tensor {req_k!r} must be floating-point, got dtype={dt.dtype}."
+                        )
+                    if tuple(dt.shape) not in ((), (1,)):
+                        raise ValueError(
+                            f"Checkpoint has invalid Dirichlet tensor {req_k!r} shape {tuple(dt.shape)}; expected () or (1,)."
+                        )
+                    if not torch.isfinite(dt.float()).all():
+                        raise ValueError(f"CPLM Dirichlet tensor {req_k!r} contains non-finite values.")
+                    cplm_dict[req_k] = dt.detach().cpu().to(dtype=torch.float32).contiguous()
+            else:
+                for stray_k in dirichlet_keys:
+                    if stray_k in cplm_dict:
+                        raise ValueError(
+                            f"Checkpoint has cplm_use_dirichlet_backoff=False, but unexpected Dirichlet tensor {stray_k!r} is present."
+                        )
             if use_support_tilt_cfg:
                 for req_k in ("cplm_head.support_tilt_proj.weight", "cplm_head.support_tilt_proj.bias"):
                     if req_k not in cplm_dict:
@@ -1428,6 +1455,7 @@ def export_orrery_to_gguf(
                 "orrery_cplm_use_uncertainty_gate": "1" if bool(cfg.get("cplm_use_uncertainty_gate", False)) else "0",
                 "orrery_cplm_use_support_tilt": "1" if use_support_tilt_cfg else "0",
                 "orrery_cplm_use_novel_lexical_mem": "1" if use_novel_lex_cfg else "0",
+                "orrery_cplm_use_dirichlet_backoff": "1" if use_dirichlet_backoff_cfg else "0",
                 "orrery_cplm_lexical_top_k": str(lex_top_k_cfg),
                 "orrery_rope_theta": str(float(rope_theta)),
                 "orrery_rms_norm_eps": str(float(rms_eps)),
@@ -1447,10 +1475,11 @@ def export_orrery_to_gguf(
                 for req_k in req_lex:
                     if req_k not in cplm_dict:
                         raise ValueError(f"Checkpoint has cplm_use_novel_lexical_mem=True, missing required sidecar tensor {req_k!r}.")
-                if tuple(cplm_dict["cplm_head.novel_lex_gate_proj.weight"].shape) != (1, 14):
+                expected_gate_in = 16 if use_dirichlet_backoff_cfg else 14
+                if tuple(cplm_dict["cplm_head.novel_lex_gate_proj.weight"].shape) != (1, expected_gate_in):
                     raise ValueError(
                         "Checkpoint has invalid novel_lex_gate_proj.weight shape "
-                        f"{tuple(cplm_dict['cplm_head.novel_lex_gate_proj.weight'].shape)}; expected (1, 14)."
+                        f"{tuple(cplm_dict['cplm_head.novel_lex_gate_proj.weight'].shape)}; expected (1, {expected_gate_in})."
                     )
                 if tuple(cplm_dict["cplm_head.novel_lex_gate_proj.bias"].shape) != (1,):
                     raise ValueError(

@@ -29,6 +29,7 @@ from orrery.checkpointing import (
     restore_rng_state,
 )
 from orrery.configuration_orrery import OrreryConfig
+from orrery.dpo_batch_planner import PLANNER_MODES as DPO_PLANNER_MODES, plan_pairs_for_mode
 from orrery.modeling_orrery import OrreryForCausalLM, set_attention_backend, unwrap_compiled_model
 from orrery.posttrain_code import (
     _atomic_torch_save,
@@ -342,6 +343,42 @@ def score_pairs(
     return result
 
 
+def plan_update_pair_groups(
+    groups: list[list[dict]],
+    planner_mode: str,
+    token_cap: int,
+    *,
+    max_pairs: int = 16,
+    max_length: int = 8192,
+    pad_multiple: int = 8,
+) -> list[tuple[list[dict], bool]]:
+    """Partition one logical optimizer update's pairs using ``planner_mode``.
+
+    Returns ``(sub_batch_rows, split_sides)`` tuples preserving 100% of the exact
+    pair membership inside the optimizer step. When ``planner_mode == 'legacy'``,
+    returns ``[(g, False) for g in groups]`` unchanged.
+    """
+    mode_norm = str(planner_mode).strip().lower()
+    if mode_norm == "legacy":
+        return [(g, False) for g in groups]
+    if mode_norm not in DPO_PLANNER_MODES:
+        raise ValueError(f"Unsupported --dpo-batch-planner={planner_mode!r}; expected one of {DPO_PLANNER_MODES}")
+    flat_rows = [row for g in groups for row in g]
+    if not flat_rows:
+        return []
+    pair_lens = [(len(row["chosen"]["input_ids"]), len(row["rejected"]["input_ids"])) for row in flat_rows]
+    batches = plan_pairs_for_mode(
+        pair_lens,
+        mode_norm,
+        token_cap,
+        max_pairs=max_pairs,
+        max_length=max_length,
+        pad_multiple=pad_multiple,
+        allow_split_fallback=True,
+    )
+    return [([flat_rows[i] for i in batch.indices], batch.split_sides) for batch in batches]
+
+
 @torch.no_grad()
 def _score_pairs_no_grad_sorted(
     model,
@@ -353,12 +390,58 @@ def _score_pairs_no_grad_sorted(
     max_batch_tokens: int,
     max_batch_seqs: int = 16,
     return_lengths: bool = False,
+    planner_mode: str = "legacy",
 ):
-    """Score (chosen, rejected) pairs under no_grad by length-sorting sequences to minimize padding & weight sweeps."""
+    """Score (chosen, rejected) pairs under no_grad by length-sorting sequences or exact DP pair fusion."""
     n_pairs = len(rows)
     if n_pairs == 0:
         empty = torch.empty((0,), dtype=torch.float32, device=device)
         return (empty, empty, empty, empty) if return_lengths else (empty, empty)
+
+    eff_token_cap = max(8, int(max_batch_tokens))
+    eff_seq_cap = max(1, int(max_batch_seqs))
+    eval_chunk = max(int(chunk_size), 512)
+    mode_norm = str(planner_mode).strip().lower()
+    if mode_norm != "legacy":
+        pair_lens = [(len(r["chosen"]["input_ids"]), len(r["rejected"]["input_ids"])) for r in rows]
+        max_len = max(math.ceil(max(c, r) / 8) * 8 for c, r in pair_lens)
+        planned = plan_pairs_for_mode(
+            pair_lens,
+            mode_norm,
+            eff_token_cap,
+            max_pairs=max(1, eff_seq_cap // 2),
+            max_length=max_len,
+            pad_multiple=8,
+            allow_split_fallback=True,
+        )
+        all_scores = torch.empty((2 * n_pairs,), dtype=torch.float32, device=device)
+        all_lengths = torch.empty((2 * n_pairs,), dtype=torch.float32, device=device) if return_lengths else None
+        for batch in planned:
+            sub_rows = [rows[i] for i in batch.indices]
+            idx_c = torch.tensor([2 * i for i in batch.indices], dtype=torch.long, device=device)
+            idx_r = torch.tensor([2 * i + 1 for i in batch.indices], dtype=torch.long, device=device)
+            pack_cap = 0 if batch.split_sides else eff_token_cap
+            if return_lengths:
+                sc_c, sc_r, ln_c, ln_r = score_pairs(
+                    model, tokenizer, sub_rows, device, eval_chunk, return_lengths=True, pair_pack_max_tokens=pack_cap
+                )
+                all_scores.index_copy_(0, idx_c, sc_c)
+                all_scores.index_copy_(0, idx_r, sc_r)
+                assert all_lengths is not None
+                all_lengths.index_copy_(0, idx_c, ln_c)
+                all_lengths.index_copy_(0, idx_r, ln_r)
+            else:
+                sc_c, sc_r = score_pairs(
+                    model, tokenizer, sub_rows, device, eval_chunk, pair_pack_max_tokens=pack_cap
+                )
+                all_scores.index_copy_(0, idx_c, sc_c)
+                all_scores.index_copy_(0, idx_r, sc_r)
+        pairs_sc = all_scores.view(n_pairs, 2)
+        if return_lengths:
+            assert all_lengths is not None
+            pairs_ln = all_lengths.view(n_pairs, 2)
+            return pairs_sc[:, 0], pairs_sc[:, 1], pairs_ln[:, 0], pairs_ln[:, 1]
+        return pairs_sc[:, 0], pairs_sc[:, 1]
 
     flat_items = []
     for idx, row in enumerate(rows):
@@ -369,9 +452,6 @@ def _score_pairs_no_grad_sorted(
             flat_items.append((pad_w, seq_len, 2 * idx + side_off, ex))
     flat_items.sort(key=lambda item: (item[0], item[1], item[2]))
 
-    eff_token_cap = max(8, int(max_batch_tokens))
-    eff_seq_cap = max(1, int(max_batch_seqs))
-    eval_chunk = max(int(chunk_size), 512)
     all_scores = torch.empty((2 * n_pairs,), dtype=torch.float32, device=device)
     all_lengths = torch.empty((2 * n_pairs,), dtype=torch.float32, device=device) if return_lengths else None
 
@@ -587,6 +667,10 @@ def build_parser():
     p.add_argument("--grad-checkpoint", action="store_true")
     p.add_argument("--fused-projections", action="store_true",
                    help="Pack GQA q/k/v into qkv_proj and SwiGLU gate/up into gate_up_proj during reference scoring and training, unfusing cleanly on export.")
+    p.add_argument("--dpo-batch-planner", choices=DPO_PLANNER_MODES, default="legacy",
+                   help="Update-preserving DPO pair-fusion batch planner: 'legacy' (default) or exact monotone-queue DP ('exact_passes', 'exact_padding', 'exact_attention').")
+    p.add_argument("--dpo-batch-token-cap", type=int, default=16384,
+                   help="Per-call fused token cap (2 * pairs * aligned_width) for --dpo-batch-planner (default 16384).")
     p.add_argument("--use-aux-loss-free-router", action="store_true",
                    help="Enable DeepSeek-V3 / GLM-4.5 aux-loss-free router bias balancing (`exp_probs_b`)")
     p.add_argument("--router-bias-update-speed", type=float, default=None,
@@ -611,6 +695,8 @@ def main(argv=None):
         raise ValueError("--simpo-gamma must be finite and non-negative")
     if not math.isfinite(args.sft_nll_coef) or args.sft_nll_coef < 0.0:
         raise ValueError("--sft-nll-coef must be finite and non-negative")
+    if args.dpo_batch_token_cap < 8:
+        raise ValueError("--dpo-batch-token-cap must be >= 8")
     if args.router_bias_update_speed is not None and (
         not math.isfinite(args.router_bias_update_speed) or args.router_bias_update_speed < 0.0
     ):
@@ -659,8 +745,12 @@ def main(argv=None):
             "loss_type", "simpo_gamma", "sft_nll_coef", "compile",
             "fused_projections", "use_aux_loss_free_router", "router_bias_update_speed",
             "router_bias_mode", "router_aux_loss_coef", "use_cplm_uncertainty_gate", "use_cplm_support_tilt",
+            "dpo_batch_planner", "dpo_batch_token_cap",
         )
     }
+    if args.dpo_batch_planner != "legacy":  # absent at the default so older checkpoints still resume
+        config["dpo_batch_planner"] = args.dpo_batch_planner
+        config["dpo_batch_token_cap"] = args.dpo_batch_token_cap
     if args.use_cplm_uncertainty_gate:
         config["use_cplm_uncertainty_gate"] = True
     if getattr(args, "use_cplm_support_tilt", False):
@@ -787,7 +877,11 @@ def main(argv=None):
             set_attention_backend(reference, args.attn_backend)
             if args.compile:
                 compile_posttrain_blocks(reference)
-            ref_token_budget = max(int(args.max_length), int(args.batch_size) * int(args.max_length))
+            ref_token_budget = (
+                int(args.dpo_batch_token_cap)
+                if args.dpo_batch_planner != "legacy"
+                else max(int(args.max_length), int(args.batch_size) * int(args.max_length))
+            )
             ref_seq_cap = max(int(args.batch_size) * 2, 16)
             def precompute(rows):
                 c_all, r_all = _score_pairs_no_grad_sorted(
@@ -798,6 +892,7 @@ def main(argv=None):
                     args.head_chunk_size,
                     max_batch_tokens=ref_token_budget,
                     max_batch_seqs=ref_seq_cap,
+                    planner_mode=args.dpo_batch_planner,
                 )
                 values = torch.stack([c_all, r_all], dim=1).cpu().tolist()
                 if not all(math.isfinite(value) for pair in values for value in pair):
@@ -896,8 +991,16 @@ def main(argv=None):
         with (args.out / "metrics.jsonl").open("a", encoding="utf8") as handle:
             handle.write(json.dumps(record) + "\n")
         print(json.dumps(record), flush=True)
-    eval_token_budget = max(int(args.max_length), int(args.batch_size) * int(args.max_length))
-    train_pair_pack_tokens = int(args.batch_size) * int(args.max_length)
+    eval_token_budget = (
+        int(args.dpo_batch_token_cap)
+        if args.dpo_batch_planner != "legacy"
+        else max(int(args.max_length), int(args.batch_size) * int(args.max_length))
+    )
+    train_pair_pack_tokens = (
+        int(args.dpo_batch_token_cap)
+        if args.dpo_batch_planner != "legacy"
+        else int(args.batch_size) * int(args.max_length)
+    )
     def validate():
         nonlocal best_loss, best_step, best_reference, best_path, best_pi_integrals
         result = evaluate_preferences(
@@ -1009,7 +1112,16 @@ def main(argv=None):
         total_sft = torch.zeros((), device=device)
         total_aux = torch.zeros((), device=device)
         total_margin = torch.zeros((), device=device)
-        for selected in groups:
+        planned_groups = plan_update_pair_groups(
+            groups,
+            args.dpo_batch_planner,
+            train_pair_pack_tokens,
+            max_pairs=max(1, args.batch_size * args.grad_accum, 16),
+            max_length=int(math.ceil(args.max_length / 8) * 8),
+            pad_multiple=8,
+        )
+        for selected, split_sides in planned_groups:
+            eff_pack_cap = 0 if (split_sides or use_router_aux_loss) else train_pair_pack_tokens
             if use_router_aux_loss and need_lengths:
                 chosen, rejected, chosen_len, rejected_len, aux_loss = score_pairs(
                     policy,
@@ -1033,7 +1145,7 @@ def main(argv=None):
                     device,
                     args.head_chunk_size,
                     return_lengths=True,
-                    pair_pack_max_tokens=train_pair_pack_tokens,
+                    pair_pack_max_tokens=eff_pack_cap,
                 )
                 aux_loss = None
             else:
@@ -1043,7 +1155,7 @@ def main(argv=None):
                     selected,
                     device,
                     args.head_chunk_size,
-                    pair_pack_max_tokens=train_pair_pack_tokens,
+                    pair_pack_max_tokens=eff_pack_cap,
                 )
                 chosen_len = rejected_len = None
                 aux_loss = None

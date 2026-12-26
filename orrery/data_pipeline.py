@@ -3374,6 +3374,87 @@ def load_val_tokens(
     return [chunk.contiguous() for chunk in torch.split(seqs, batch_size, dim=0)]
 
 
+def order_repo_documents_topologically(
+    documents: Sequence[dict[str, Any]],
+    *,
+    repo_order: str = "preserve",
+    capacity: int = 8192,
+    tokenizer: Any | None = None,
+    chunk_target: int = 3900,
+    reserve: int | None = None,
+    file_sep: str = "<|file_sep|>",
+    repo_marker: str = "<|repo_name|>",
+    include_repo_header: bool = False,
+    passes: int = 2,
+    radius: int = 8,
+) -> list[dict[str, Any]]:
+    """Opt-in topological causal repository packing for document sequences.
+
+    Args:
+        documents: Sequence of dicts containing ``path`` and ``text`` (plus optional
+            ``repo_name`` / ``repo`` grouping key).
+        repo_order: ``"preserve"`` (default, untouched copy), ``"alphabetical"``,
+            or ``"topological_idf"`` (uses ``orrery.repo_topopack.order_repo_files``).
+        capacity: Maximum context window capacity in tokens.
+        file_sep: Boundary marker inserted between packed files (default ``<|file_sep|>``).
+        repo_marker: Optional marker prefixed before ``repo_name`` when ``include_repo_header=True``.
+    """
+    mode = str(repo_order).strip().lower()
+    if mode not in ("preserve", "alphabetical", "topological_idf"):
+        raise ValueError(
+            f"Unsupported repo_order={repo_order!r}; expected 'preserve', 'alphabetical', or 'topological_idf'"
+        )
+    if mode == "preserve":
+        return [dict(doc) for doc in documents]
+    if not documents:
+        return []
+
+    by_repo: dict[str, list[tuple[str, str]]] = {}
+    repo_sequence: list[str] = []
+    for doc in documents:
+        repo_name = str(doc.get("repo_name") or doc.get("repo") or "repo")
+        if repo_name not in by_repo:
+            by_repo[repo_name] = []
+            repo_sequence.append(repo_name)
+        by_repo[repo_name].append((str(doc["path"]), str(doc["text"])))
+
+    if mode == "alphabetical":
+        out_docs: list[dict[str, Any]] = []
+        for repo_name in repo_sequence:
+            for path, text in sorted(by_repo[repo_name], key=lambda item: item[0]):
+                out_docs.append({"repo_name": repo_name, "path": path, "text": text, "repo_order": mode})
+        return out_docs
+
+    from orrery.repo_topopack import order_repo_files
+
+    packed_docs: list[dict[str, Any]] = []
+    for repo_name in repo_sequence:
+        windows = order_repo_files(
+            by_repo[repo_name],
+            repo_name=repo_name,
+            tokenizer=tokenizer,
+            capacity=capacity,
+            chunk_target=chunk_target,
+            reserve=reserve,
+            passes=passes,
+            radius=radius,
+        )
+        for win_idx, entries in enumerate(windows):
+            parts = [f"{file_sep}{rel_path}\n{body}" for rel_path, body in entries]
+            prefix = f"{repo_marker}{repo_name}\n" if include_repo_header else ""
+            packed_docs.append(
+                {
+                    "repo_name": repo_name,
+                    "window_index": win_idx,
+                    "num_files": len(entries),
+                    "paths": [rel_path for rel_path, _ in entries],
+                    "text": prefix + "".join(parts),
+                    "repo_order": mode,
+                }
+            )
+    return packed_docs
+
+
 def _build_arg_parser() -> argparse.ArgumentParser:
     pkg_dir = Path(__file__).resolve().parent
     parser = argparse.ArgumentParser(description="Prepare document-disjoint pretokenized uint16 shards for Orrery.")
