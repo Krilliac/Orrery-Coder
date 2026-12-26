@@ -1808,11 +1808,19 @@ def _rocm_varlen_attn_available() -> bool:
 def build_varlen_cu_seqlens_from_ids(input_ids_cpu: Any, bos_id: int) -> tuple[torch.Tensor, int]:
     """Compute CPU int32 ``(cu_seqlens, max_seqlen)`` from CPU ``[B, T]`` token IDs with zero GPU->CPU sync."""
     ids_t = input_ids_cpu if isinstance(input_ids_cpu, torch.Tensor) else torch.as_tensor(input_ids_cpu)
+    if ids_t.device.type != "cpu":
+        raise ValueError(f"build_varlen_cu_seqlens_from_ids requires a CPU tensor, got device={ids_t.device}")
+    if ids_t.ndim != 2:
+        raise ValueError(f"build_varlen_cu_seqlens_from_ids requires a rank-2 [B, T] input, got shape={tuple(ids_t.shape)}")
     b, t = int(ids_t.shape[0]), int(ids_t.shape[1])
+    if b == 0 or t == 0:
+        return torch.tensor([0], dtype=torch.int32), 0
+    total = b * t
+    if total > 0x7FFFFFFF:
+        raise ValueError(f"build_varlen_cu_seqlens_from_ids batch size B*T={total} exceeds int32 range")
     flags = ids_t == int(bos_id)
-    if t > 0:
-        flags[:, 0] = True
-    bounds = flags.reshape(-1).nonzero(as_tuple=False).flatten().tolist() + [b * t]
+    flags[:, 0] = True
+    bounds = flags.reshape(-1).nonzero(as_tuple=False).flatten().tolist() + [total]
     max_len = max((z - a for a, z in zip(bounds, bounds[1:])), default=0)
     cu = torch.tensor(bounds, dtype=torch.int32)
     return cu, int(max_len)
@@ -1841,31 +1849,44 @@ def _pack_rocm_varlen_tensor(x: torch.Tensor, dtype: torch.dtype) -> torch.Tenso
 
 _ACTIVE_ROCM_VARLEN_META: tuple[torch.Tensor, int] | None = None
 _ROCM_VARLEN_LSE_META: dict[int, tuple[torch.Tensor, int]] = {}
-_PRECOMPUTED_ROCM_VARLEN: tuple[int, tuple[int, int], torch.Tensor, int] | None = None
+_PRECOMPUTED_ROCM_VARLEN_MAX = 4
+_PRECOMPUTED_ROCM_VARLEN: dict[tuple[int, tuple[int, int]], tuple[torch.Tensor, int]] = {}
 _HAS_ROCM_VARLEN_CUSTOM_OP: bool = hasattr(torch.library, "custom_op")
 
 
 def set_precomputed_rocm_varlen_meta(
     input_ids_gpu: torch.Tensor, cu_seqlens_gpu: torch.Tensor, max_seqlen: int
 ) -> None:
-    """Register async H2D ``(cu_seqlens, max_seqlen)`` for ``input_ids_gpu`` to avoid GPU->CPU sync in prepare_ctx."""
-    global _PRECOMPUTED_ROCM_VARLEN
-    _PRECOMPUTED_ROCM_VARLEN = (
-        int(input_ids_gpu.data_ptr()),
-        (int(input_ids_gpu.shape[0]), int(input_ids_gpu.shape[1])),
-        cu_seqlens_gpu,
-        int(max_seqlen),
-    )
+    """Register precomputed ``(cu_seqlens, max_seqlen)`` for ``input_ids_gpu`` to avoid GPU->CPU sync in prepare_ctx.
+
+    Callers transfer the small ``int32`` metadata with ``non_blocking=True`` only when pinned (otherwise synchronously).
+    A bounded 4-entry FIFO preserves metadata across back-to-back ``next_batch()`` prefetches.
+    """
+    key = (int(input_ids_gpu.data_ptr()), (int(input_ids_gpu.shape[0]), int(input_ids_gpu.shape[1])))
+    if key in _PRECOMPUTED_ROCM_VARLEN:
+        del _PRECOMPUTED_ROCM_VARLEN[key]
+    elif len(_PRECOMPUTED_ROCM_VARLEN) >= _PRECOMPUTED_ROCM_VARLEN_MAX:
+        _PRECOMPUTED_ROCM_VARLEN.pop(next(iter(_PRECOMPUTED_ROCM_VARLEN)))
+    _PRECOMPUTED_ROCM_VARLEN[key] = (cu_seqlens_gpu, int(max_seqlen))
 
 
 def _consume_precomputed_rocm_varlen_meta(input_ids_gpu: torch.Tensor | None) -> tuple[torch.Tensor, int] | None:
-    global _PRECOMPUTED_ROCM_VARLEN
-    rec = _PRECOMPUTED_ROCM_VARLEN
-    if rec is None or input_ids_gpu is None:
+    if not _PRECOMPUTED_ROCM_VARLEN or input_ids_gpu is None or input_ids_gpu.ndim != 2:
         return None
-    ptr, shape, cu, max_len = rec
-    if int(input_ids_gpu.data_ptr()) == ptr and (int(input_ids_gpu.shape[0]), int(input_ids_gpu.shape[1])) == shape:
-        _PRECOMPUTED_ROCM_VARLEN = None
+    key = (int(input_ids_gpu.data_ptr()), (int(input_ids_gpu.shape[0]), int(input_ids_gpu.shape[1])))
+    rec = _PRECOMPUTED_ROCM_VARLEN.get(key)
+    if rec is None:
+        return None
+    cu, max_len = rec
+    if (
+        isinstance(cu, torch.Tensor)
+        and cu.device == input_ids_gpu.device
+        and cu.ndim == 1
+        and cu.dtype == torch.int32
+        and cu.numel() >= 1
+        and max_len >= 0
+    ):
+        del _PRECOMPUTED_ROCM_VARLEN[key]
         return cu, max_len
     return None
 
@@ -4233,23 +4254,343 @@ def fuse_projection_state_dict(
     return out
 
 
+def _extract_pickle_keys_safe(pkl_bytes: bytes) -> list[str]:
+    """Extract ONLY root state-dict string keys via a bounded, non-executing pickletools stack parser.
+
+    Supports root ``dict`` and ``collections.OrderedDict`` containers (including memoized string keys)
+    across pickle protocols 0-5. Dict values and nested containers are ignored so a fused-looking
+    string stored solely as a value or nested key cannot false-positive. Fails closed on malformed,
+    truncated, oversized, or unsupported root structures. Never executes pickle callables.
+    """
+    import pickletools as _pickletools
+
+    _max_ops = 1_500_000
+    _max_memo = 500_000
+    _max_stack = 250_000
+    _max_dict_keys = 250_000
+
+    _opaque = object()
+    _mark = object()
+    _global_dict = object()
+    _global_ordered_dict = object()
+
+    class _DictBox:
+        __slots__ = ("keys", "is_ordered_dict")
+
+        def __init__(self, *, is_ordered_dict: bool = False) -> None:
+            self.keys: list[str] = []
+            self.is_ordered_dict = bool(is_ordered_dict)
+
+    class _SeqBox:
+        __slots__ = ("items",)
+
+        def __init__(self, items: list[Any] | None = None) -> None:
+            self.items: list[Any] = [] if items is None else items
+
+    stack: list[Any] = []
+    memo: dict[int, Any] = {}
+    total_entries_scanned = 0
+    saw_stop = False
+
+    def _check_stack_cap() -> None:
+        if len(stack) > _max_stack:
+            raise ValueError("Pickle metadata exceeds stack bound")
+
+    def _pop() -> Any:
+        if not stack:
+            raise ValueError("Malformed pickle metadata: stack underflow")
+        val = stack.pop()
+        if val is _mark:
+            raise ValueError("Malformed pickle metadata: unexpected MARK")
+        return val
+
+    def _pop_to_mark() -> list[Any]:
+        for idx in range(len(stack) - 1, -1, -1):
+            if stack[idx] is _mark:
+                items = stack[idx + 1 :]
+                del stack[idx:]
+                return items
+        raise ValueError("Malformed pickle metadata: missing MARK")
+
+    def _add_dict_key(box: _DictBox, key: Any) -> None:
+        nonlocal total_entries_scanned
+        total_entries_scanned += 1
+        if total_entries_scanned > _max_dict_keys:
+            raise ValueError("Pickle metadata exceeds dict entry bound")
+        if isinstance(key, str):
+            box.keys.append(key)
+
+    def _build_dict_from_ctor_args(args_obj: Any, *, is_ordered_dict: bool = False) -> _DictBox:
+        if not isinstance(args_obj, _SeqBox):
+            raise ValueError("Unsupported pickle dict/OrderedDict constructor args")
+        if len(args_obj.items) == 0:
+            return _DictBox(is_ordered_dict=is_ordered_dict)
+        if len(args_obj.items) == 1:
+            first = args_obj.items[0]
+            if isinstance(first, _DictBox):
+                box = _DictBox(is_ordered_dict=is_ordered_dict)
+                for k in first.keys:
+                    _add_dict_key(box, k)
+                return box
+            if isinstance(first, _SeqBox):
+                box = _DictBox(is_ordered_dict=is_ordered_dict)
+                for pair in first.items:
+                    if not isinstance(pair, _SeqBox) or len(pair.items) != 2:
+                        raise ValueError("Unsupported pickle dict/OrderedDict item pair")
+                    _add_dict_key(box, pair.items[0])
+                return box
+        raise ValueError("Unsupported pickle dict/OrderedDict constructor argument shape")
+
+    def _is_dict_ctor(obj: Any) -> bool:
+        return obj is _global_dict or obj is _global_ordered_dict
+
+    def _classify_global(module: str, name: str) -> Any:
+        if module == "collections" and name == "OrderedDict":
+            return _global_ordered_dict
+        if module == "builtins" and name == "dict":
+            return _global_dict
+        return _opaque
+
+    def _memo_index(raw_arg: Any) -> int:
+        if isinstance(raw_arg, bool):
+            raise ValueError("Malformed pickle memo index")
+        if isinstance(raw_arg, int):
+            idx = raw_arg
+        elif isinstance(raw_arg, str) and raw_arg.isascii() and raw_arg.isdigit():
+            idx = int(raw_arg)
+        else:
+            raise ValueError(f"Malformed pickle memo index: {raw_arg!r}")
+        if idx < 0:
+            raise ValueError("Malformed pickle negative memo index")
+        return idx
+
+    def _memo_store(idx: int, val: Any) -> None:
+        if idx not in memo and len(memo) >= _max_memo:
+            raise ValueError("Pickle metadata exceeds memo bound")
+        memo[idx] = val
+
+    op_count = 0
+    for opcode, arg, _pos in _pickletools.genops(pkl_bytes):
+        op_count += 1
+        if op_count > _max_ops:
+            raise ValueError("Pickle metadata exceeds opcode bound")
+        name = opcode.name
+        if name in ("PROTO", "FRAME"):
+            continue
+        if name == "STOP":
+            saw_stop = True
+            break
+        if name == "MARK":
+            stack.append(_mark)
+            _check_stack_cap()
+        elif name in ("SHORT_BINUNICODE", "BINUNICODE", "BINUNICODE8", "UNICODE"):
+            if not isinstance(arg, str):
+                raise ValueError(f"Malformed pickle unicode literal for {name}")
+            stack.append(arg)
+            _check_stack_cap()
+        elif name in (
+            "NONE", "NEWTRUE", "NEWFALSE",
+            "INT", "BININT", "BININT1", "BININT2",
+            "LONG", "LONG1", "LONG4",
+            "FLOAT", "BINFLOAT",
+            "STRING", "BINSTRING", "SHORT_BINSTRING",
+            "BINBYTES", "SHORT_BINBYTES", "BINBYTES8", "BYTEARRAY8",
+            "EMPTY_SET", "PERSID", "NEXT_BUFFER",
+        ):
+            stack.append(_opaque)
+            _check_stack_cap()
+        elif name == "BINPERSID":
+            _pop()
+            stack.append(_opaque)
+        elif name == "READONLY_BUFFER":
+            if not stack or stack[-1] is _mark:
+                raise ValueError("Malformed pickle metadata: READONLY_BUFFER underflow")
+        elif name == "POP":
+            if not stack:
+                raise ValueError("Malformed pickle metadata: POP underflow")
+            stack.pop()
+        elif name == "POP_MARK":
+            _pop_to_mark()
+        elif name == "DUP":
+            if not stack or stack[-1] is _mark:
+                raise ValueError("Malformed pickle metadata: DUP underflow")
+            stack.append(stack[-1])
+            _check_stack_cap()
+        elif name == "MEMOIZE":
+            if not stack or stack[-1] is _mark:
+                raise ValueError("Malformed pickle metadata: MEMOIZE underflow")
+            _memo_store(len(memo), stack[-1])
+        elif name in ("PUT", "BINPUT", "LONG_BINPUT"):
+            if not stack or stack[-1] is _mark:
+                raise ValueError(f"Malformed pickle metadata: {name} underflow")
+            _memo_store(_memo_index(arg), stack[-1])
+        elif name in ("GET", "BINGET", "LONG_BINGET"):
+            idx = _memo_index(arg)
+            if idx not in memo:
+                raise ValueError(f"Malformed pickle metadata: missing memo entry {idx}")
+            stack.append(memo[idx])
+            _check_stack_cap()
+        elif name == "GLOBAL":
+            if not isinstance(arg, str):
+                raise ValueError("Malformed pickle GLOBAL arg")
+            parts = arg.split()
+            if len(parts) != 2:
+                raise ValueError("Malformed pickle GLOBAL target")
+            stack.append(_classify_global(parts[0], parts[1]))
+            _check_stack_cap()
+        elif name == "STACK_GLOBAL":
+            gname = _pop()
+            gmod = _pop()
+            if not isinstance(gmod, str) or not isinstance(gname, str):
+                raise ValueError("Malformed pickle STACK_GLOBAL target")
+            stack.append(_classify_global(gmod, gname))
+            _check_stack_cap()
+        elif name == "EMPTY_DICT":
+            stack.append(_DictBox())
+            _check_stack_cap()
+        elif name == "DICT":
+            items = _pop_to_mark()
+            if len(items) % 2 != 0:
+                raise ValueError("Malformed pickle DICT: odd item count")
+            box = _DictBox()
+            for i in range(0, len(items), 2):
+                _add_dict_key(box, items[i])
+            stack.append(box)
+            _check_stack_cap()
+        elif name == "SETITEM":
+            _val = _pop()
+            key = _pop()
+            if not stack or stack[-1] is _mark:
+                raise ValueError("Malformed pickle SETITEM: missing target")
+            if isinstance(stack[-1], _DictBox):
+                _add_dict_key(stack[-1], key)
+        elif name == "SETITEMS":
+            items = _pop_to_mark()
+            if len(items) % 2 != 0:
+                raise ValueError("Malformed pickle SETITEMS: odd item count")
+            if not stack or stack[-1] is _mark:
+                raise ValueError("Malformed pickle SETITEMS: missing target")
+            if isinstance(stack[-1], _DictBox):
+                target = stack[-1]
+                for i in range(0, len(items), 2):
+                    _add_dict_key(target, items[i])
+        elif name == "EMPTY_TUPLE" or name == "EMPTY_LIST":
+            stack.append(_SeqBox())
+            _check_stack_cap()
+        elif name == "TUPLE1":
+            stack.append(_SeqBox([_pop()]))
+        elif name == "TUPLE2":
+            b = _pop()
+            a = _pop()
+            stack.append(_SeqBox([a, b]))
+        elif name == "TUPLE3":
+            c = _pop()
+            b = _pop()
+            a = _pop()
+            stack.append(_SeqBox([a, b, c]))
+        elif name in ("TUPLE", "LIST"):
+            stack.append(_SeqBox(_pop_to_mark()))
+            _check_stack_cap()
+        elif name == "APPEND":
+            item = _pop()
+            if not stack or stack[-1] is _mark:
+                raise ValueError("Malformed pickle APPEND: missing target")
+            if isinstance(stack[-1], _SeqBox):
+                stack[-1].items.append(item)
+        elif name == "APPENDS":
+            items = _pop_to_mark()
+            if not stack or stack[-1] is _mark:
+                raise ValueError("Malformed pickle APPENDS: missing target")
+            if isinstance(stack[-1], _SeqBox):
+                stack[-1].items.extend(items)
+        elif name == "FROZENSET":
+            _pop_to_mark()
+            stack.append(_opaque)
+            _check_stack_cap()
+        elif name == "ADDITEMS":
+            _pop_to_mark()
+            if not stack or stack[-1] is _mark:
+                raise ValueError("Malformed pickle ADDITEMS: missing target")
+        elif name == "REDUCE":
+            args_obj = _pop()
+            ctor = _pop()
+            if _is_dict_ctor(ctor):
+                stack.append(_build_dict_from_ctor_args(args_obj, is_ordered_dict=(ctor is _global_ordered_dict)))
+            else:
+                stack.append(_opaque)
+        elif name == "NEWOBJ":
+            args_obj = _pop()
+            cls_obj = _pop()
+            if _is_dict_ctor(cls_obj):
+                stack.append(_build_dict_from_ctor_args(args_obj, is_ordered_dict=(cls_obj is _global_ordered_dict)))
+            else:
+                stack.append(_opaque)
+        elif name == "NEWOBJ_EX":
+            _kwargs = _pop()
+            _args = _pop()
+            cls_obj = _pop()
+            if _is_dict_ctor(cls_obj):
+                raise ValueError("Unsupported pickle NEWOBJ_EX dict/OrderedDict construction")
+            stack.append(_opaque)
+        elif name == "OBJ":
+            items = _pop_to_mark()
+            if not items:
+                raise ValueError("Malformed pickle OBJ: missing class")
+            if _is_dict_ctor(items[0]):
+                if len(items) != 1:
+                    raise ValueError("Unsupported pickle OBJ dict/OrderedDict constructor args")
+                stack.append(_DictBox(is_ordered_dict=(items[0] is _global_ordered_dict)))
+            else:
+                stack.append(_opaque)
+        elif name == "INST":
+            items = _pop_to_mark()
+            if not isinstance(arg, str):
+                raise ValueError("Malformed pickle INST arg")
+            parts = arg.split()
+            if len(parts) != 2:
+                raise ValueError("Malformed pickle INST target")
+            cls_obj = _classify_global(parts[0], parts[1])
+            if _is_dict_ctor(cls_obj):
+                if items:
+                    raise ValueError("Unsupported pickle INST dict/OrderedDict constructor args")
+                stack.append(_DictBox(is_ordered_dict=(cls_obj is _global_ordered_dict)))
+            else:
+                stack.append(_opaque)
+        elif name == "BUILD":
+            state = _pop()
+            if not stack or stack[-1] is _mark:
+                raise ValueError("Malformed pickle BUILD: missing target")
+            if isinstance(stack[-1], _DictBox):
+                if not stack[-1].is_ordered_dict:
+                    raise ValueError("Unsupported pickle BUILD on root dict")
+                valid_state = isinstance(state, _DictBox) or (
+                    isinstance(state, _SeqBox)
+                    and len(state.items) == 2
+                    and state.items[0] is _opaque
+                    and isinstance(state.items[1], _DictBox)
+                )
+                if not valid_state:
+                    raise ValueError("Unsupported pickle BUILD state on root OrderedDict")
+        else:
+            raise ValueError(f"Unsupported pickle opcode in metadata: {name}")
+
+    if not saw_stop:
+        raise ValueError("Malformed pickle metadata: missing STOP opcode")
+    if len(stack) != 1 or stack[0] is _mark:
+        raise ValueError("Malformed pickle metadata: invalid final stack state")
+    if not isinstance(stack[0], _DictBox):
+        raise ValueError("Unsupported pickle root structure: expected dict or collections.OrderedDict")
+    return list(stack[0].keys)
+
+
 def _checkpoint_dir_has_fused_keys(ckpt_dir: Path) -> bool:
     """Cheap header-only, zero-mmap check: True iff a local checkpoint dir holds fused qkv_proj or gate_up_proj."""
-    import pickletools as _pickletools
     import stat as _stat
     import zipfile as _zipfile
     from orrery.cplm_lexical import _assert_no_symlink_or_reparse_chain
 
     _max_header_bytes = 16 * 1024 * 1024
     _rd_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-
-    def _extract_pickle_keys_safe(pkl_bytes: bytes) -> list[str]:
-        """Extract string literals from PyTorch pickle opcodes without executing pickle code."""
-        extracted: list[str] = []
-        for opcode, arg, _pos in _pickletools.genops(pkl_bytes):
-            if opcode.name in ("SHORT_BINUNICODE", "BINUNICODE", "BINUNICODE8", "UNICODE") and isinstance(arg, str):
-                extracted.append(arg)
-        return extracted
 
     if not os.path.lexists(ckpt_dir):
         return False
@@ -11225,9 +11566,61 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         surprise_targets: torch.Tensor | None = None,
         mental_compiler_targets: torch.Tensor | None = None,
         delta_aux_weights: dict[str, float] | None = None,
+        *,
+        split_block_at: int | None = None,
         **kwargs,
     ) -> CausalLMOutputWithPast:
+        """Run the LM, optionally splitting a labeled token batch at an interior block index.
+
+        The two stages share one autograd graph and the tied embedding. The split route
+        uses the uncached linear stack and returns the loss components from head_loss.
+        """
         _check_logits_to_keep(logits_to_keep)
+        if split_block_at is not None:
+            inner = self.model
+            n_blocks = len(inner.prelude) + len(inner.trunk) + len(inner.coda)
+            if type(split_block_at) is not int or not 0 < split_block_at < n_blocks:
+                raise ValueError(f"split_block_at must be an integer between 1 and {n_blocks - 1}")
+            blockers = self.head_split_blockers() + inner.split_blockers(num_recursions)
+            if blockers:
+                raise ValueError(f"split_block_at is incompatible with: {', '.join(blockers)}")
+            if (
+                input_ids is None
+                or input_ids.ndim != 2
+                or labels is None
+                or labels.shape != input_ids.shape
+                or inputs_embeds is not None
+            ):
+                raise ValueError("split_block_at requires [batch, seq] input_ids and matching labels")
+            if use_cache or past_key_values is not None or kwargs.get("cache") is not None:
+                raise ValueError("split_block_at requires an uncached batch")
+            if kwargs.get("capture_recursion") is not None:
+                raise ValueError("split_block_at does not support recursion capture")
+
+            ctx = inner.prepare_ctx(
+                input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                num_recursions=num_recursions,
+                force_recurrent=force_recurrent,
+                packed_doc_mask=kwargs.get("packed_doc_mask"),
+                causal_right_padding=kwargs.get("causal_right_padding", False),
+            )
+            first = inner.run_blocks(inner.embed(ctx), ctx, (0, split_block_at))
+            second = inner.run_blocks(first.hidden, ctx, (split_block_at, n_blocks), v_first=first.v_first)
+            aux_sum = first.aux_sum
+            if second.aux_sum is not None:
+                aux_sum = second.aux_sum if aux_sum is None else aux_sum + second.aux_sum
+            aux_loss = aux_sum / (first.aux_layers + second.aux_layers) if aux_sum is not None else None
+            return self.head_loss(
+                second.hidden,
+                labels,
+                input_ids=input_ids,
+                aux_loss=aux_loss,
+                return_pure_ce=return_pure_ce,
+                return_logits=return_logits,
+                logits_to_keep=logits_to_keep,
+            )
 
         in_cache = (
             past_key_values

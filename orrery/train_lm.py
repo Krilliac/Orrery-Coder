@@ -117,6 +117,7 @@ from orrery.data_pipeline import (  # noqa: E402
     resolve_doc_start,
     resolve_manifest_tokenizer_dir,
     row_group_stride_order,
+    sidecar_specs_from_ast_report,
     sidecar_specs_from_manifest,
     verify_manifest,
 )
@@ -4170,6 +4171,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--export-gguf", choices=["f32", "f16", "bf16"], default=None, help="Automatically export a GGUF file after training")
     parser.add_argument("--grad-checkpoint", action="store_true")
     parser.add_argument(
+        "--split-block-at",
+        type=int,
+        default=None,
+        metavar="BLOCK_IDX",
+        help="Optional 2-stage split-block training boundary (1 <= BLOCK_IDX < n_blocks); runs run_blocks in two ranges over one autograd graph into head_loss.",
+    )
+    parser.add_argument(
         "--grad-checkpoint-mode",
         choices=list(GRAD_CHECKPOINT_MODES),
         default="full",
@@ -4235,6 +4243,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fim-mode", choices=list(FIM_MODES), default="random", help="FIM cut points: random, or ast (cuts on AST spans; needs the --fim-ast-sidecar sidecar)")
     parser.add_argument("--fim-ast-fraction", type=float, default=0.9, help="With --fim-mode ast: fraction of FIM rewrites that try an AST span (the rest cut randomly)")
     parser.add_argument("--fim-ast-sidecar", default="ast", help="With --fim-mode ast: name of the AST-span sidecar in the manifest")
+    parser.add_argument("--fim-ast-report", default=None, metavar="RELATIVE_PATH", help="Standalone AST report inside each data directory; per-family fim_ast_report overrides this path (empty string disables it)")
     parser.add_argument("--fim-ast-max-span", type=int, default=512, help="With --fim-mode ast: longest span (tokens) used as the FIM middle")
     parser.add_argument(
         "--pack-mode",
@@ -5045,6 +5054,7 @@ def _loader_feature_problems(args: argparse.Namespace) -> list[str]:
             ("--sidecars", getattr(args, "sidecars", None) is not None),
             ("--loss-mask-sidecar", getattr(args, "loss_mask_sidecar", None) is not None),
             ("--fim-mode", getattr(args, "fim_mode", "random") != "random"),
+            ("--fim-ast-report", bool(getattr(args, "fim_ast_report", None))),
         ):
             if given:
                 problems.append(f"{flag} acts on shards; pass --data-dir or --data-families")
@@ -5872,7 +5882,7 @@ def _wanted_sidecar_names(args: argparse.Namespace) -> list[str]:
         if part.strip():
             names.append(part.strip())
     extra = [getattr(args, "loss_mask_sidecar", None)]
-    if getattr(args, "fim_rate", 0.0) > 0.0 and getattr(args, "fim_mode", "random") == "ast":
+    if getattr(args, "fim_ast_report", None) or (getattr(args, "fim_rate", 0.0) > 0.0 and getattr(args, "fim_mode", "random") == "ast"):
         extra.append(getattr(args, "fim_ast_sidecar", "ast"))
     for name in extra:
         if name is not None and name not in names:
@@ -5883,11 +5893,25 @@ def _wanted_sidecar_names(args: argparse.Namespace) -> list[str]:
 def _manifest_sidecar_specs(
     args: argparse.Namespace, manifest: dict[str, Any], shard_dir: Path, label: str
 ) -> dict[str, Any]:
-    """``SidecarSpec`` per wanted sidecar from the manifest's table (digests verified); empty when none is wanted."""
+    """Verified wanted sidecars from the manifest and optional per-family standalone AST report."""
     wanted = _wanted_sidecar_names(args)
     if not wanted:
         return {}
+    report = getattr(args, "fim_ast_report", None)
+    if report is not None and report != "" and not str(report).strip():
+        raise ValueError(f"{label}: --fim-ast-report must not be whitespace-only")
+    ast_name = getattr(args, "fim_ast_sidecar", "ast")
+    if report and getattr(args, "fim_mode", "random") != "ast":
+        raise ValueError(f"{label}: --fim-ast-report requires --fim-mode ast")
+    if report and ast_name in (manifest.get("sidecars") or {}):
+        raise ValueError(f"{label}: duplicate sidecar name {ast_name!r} in manifest and standalone AST report")
     table = sidecar_specs_from_manifest(manifest, shard_dir)
+    if report:
+        # Validate before filesystem access, including on Windows where UNC names can contact a server.
+        text = str(report).strip()
+        if not text or text.startswith(("/", "\\")) or ":" in text or "\x00" in text or ".." in text.replace("\\", "/").split("/"):
+            raise ValueError(f"{label}: --fim-ast-report must be a relative path inside the data directory")
+        table.update(sidecar_specs_from_ast_report(text, manifest, name=ast_name, report_root=shard_dir))
     missing = [n for n in wanted if n not in table]
     if missing:
         raise ValueError(f"{label}: manifest has no sidecar(s) {missing} (it lists {sorted(table)})")
@@ -6118,6 +6142,8 @@ def _data_order_config(args: argparse.Namespace) -> dict[str, Any]:
             fim_ast_sidecar=str(args.fim_ast_sidecar),
             fim_ast_max_span=int(args.fim_ast_max_span),
         )
+    if getattr(args, "fim_ast_report", None):
+        cfg["fim_ast_report"] = str(args.fim_ast_report)
     if getattr(args, "pack_mode", "concat") != "concat":
         cfg.update(pack_mode=str(args.pack_mode), pack_buffer_docs=int(args.pack_buffer_docs), pad_id=int(args.pad_id))
     if getattr(args, "loss_mask_sidecar", None) is not None:
@@ -7594,6 +7620,18 @@ def _main_body(
     base_wds = [g["weight_decay"] for g in optimizer.param_groups]
 
     train_model: torch.nn.Module = model
+    _split_block_at = getattr(args, "split_block_at", None)
+    if _split_block_at is not None:
+        _raw_lm = unwrap_model(model)
+        _inner_lm = _raw_lm.model
+        _n_blocks = len(_inner_lm.prelude) + len(_inner_lm.trunk) + len(_inner_lm.coda)
+        if type(_split_block_at) is not int or not 0 < _split_block_at < _n_blocks:
+            raise ValueError(f"--split-block-at must be an integer between 1 and {_n_blocks - 1}")
+        _split_blockers = _raw_lm.head_split_blockers() + _inner_lm.split_blockers(
+            getattr(_raw_lm.config, "num_recursions", None)
+        )
+        if _split_blockers:
+            raise ValueError(f"--split-block-at is incompatible with: {', '.join(_split_blockers)}")
     if ddp_active:
         ddp_device_ids = [device.index] if device.type == "cuda" else None
         train_model = torch.nn.parallel.DistributedDataParallel(
@@ -9256,7 +9294,10 @@ def _main_body(
                             cache_enabled=not args.grad_checkpoint,
                             cpu_bf16=bool(lowprec_opts["sr_bf16_weights"] and device.type == "cpu"),
                         ):
-                            out = train_model(input_ids=x, labels=y)
+                            if _split_block_at is not None:
+                                out = train_model(input_ids=x, labels=y, split_block_at=_split_block_at)
+                            else:
+                                out = train_model(input_ids=x, labels=y)
                             if token_weighted:
                                 # A micro-batch's loss is a mean over its supervised targets, so weigh it by that count
                                 # (relative to a fully supervised batch, which keeps the factor <= 1); the step then

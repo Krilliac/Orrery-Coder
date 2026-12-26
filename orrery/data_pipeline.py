@@ -31,6 +31,7 @@ import hashlib
 import json
 import math
 import os
+import stat
 import sys
 import tempfile
 import time
@@ -2066,33 +2067,201 @@ def sidecar_specs_from_manifest(
     return out
 
 
-def sidecar_specs_from_ast_report(
-    report_path: str | Path, manifest: Mapping[str, Any], *, name: str = "ast", verify: bool = True
-) -> dict[str, SidecarSpec]:
-    """``{name: SidecarSpec}`` for the AST-span sidecars ``build_ast_spans`` wrote next to ``ast_spans.json``.
+def _open_ast_report_file(path: Path, root: Path) -> tuple[Any, Path]:
+    """Return an owned confined regular-file stream and its canonical path; caller closes it.
 
-    The report's ``sidecars`` list (one record per train shard: ``filename``, ``shard``, ``sha256``) is checked
-    against ``manifest``'s train shard list (same count, same file names in order) and turned into the table
-    ``sidecar_specs_from_manifest`` reads; the ``.astb`` files live next to the report. ``fill_inserted`` and
-    ``fill_pad`` are 0 (an inserted FIM sentinel or a pad position carries no span mark).
+    POSIX opens each directory component relative to an owned descriptor with O_NOFOLLOW.
+    Windows validates the actual opened handle's final path. Identity checks reject leaf
+    symlinks and reparse points before reading. No shared state or thread affinity.
+    """
+    local_paths: list[Path] = []
+    for value in (path, root):
+        text = os.fspath(value)
+        if text[:8].upper() == "\\\\?\\UNC\\":
+            raise ValueError("AST report paths must be local paths")
+        text = text.removeprefix("\\\\?\\")
+        if text.startswith(("\\\\", "//")):
+            raise ValueError("AST report paths must be local paths")
+        local_paths.append(Path(text))
+    path, root = local_paths
+    root_abs = os.path.normcase(os.path.abspath(root))
+    root_abs_pfx = root_abs if root_abs.endswith(os.sep) else root_abs + os.sep
+    path_abs = os.path.normcase(os.path.abspath(path))
+    if not path_abs.startswith(root_abs_pfx):
+        raise ValueError(f"AST file {path} is outside {root}")
+    if os.name == "nt":
+        current_abs = root_abs
+        for component in Path(os.path.relpath(path_abs, root_abs)).parts:
+            current_abs = os.path.normcase(os.path.abspath(os.path.join(current_abs, component)))
+            if not current_abs.startswith(root_abs_pfx):
+                raise ValueError(f"AST path {current_abs} is outside {root}")
+            entry = os.lstat(current_abs)
+            if stat.S_ISLNK(entry.st_mode) or getattr(entry, "st_file_attributes", 0) & 0x400:
+                raise ValueError(f"AST path {current_abs} contains a symlink or reparse point")
+    root_real = os.path.normcase(os.path.realpath(root))
+    root_pfx = root_real if root_real.endswith(os.sep) else root_real + os.sep
+    path_real = os.path.normcase(os.path.realpath(path))
+    if not path_real.startswith(root_pfx):
+        raise ValueError(f"AST file {path} resolves outside {root}")
+    if not path_abs.startswith(root_abs_pfx):
+        raise ValueError(f"AST file {path} is outside {root}")
+    before = os.lstat(path_abs)
+    if not stat.S_ISREG(before.st_mode) or getattr(before, "st_file_attributes", 0) & 0x400:
+        raise ValueError(f"AST file {path} must be a regular file without a symlink or reparse point")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    if os.name == "posix":
+        directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        directory_fd = os.open(root_real, directory_flags)
+        try:
+            components = Path(os.path.relpath(path_real, root_real)).parts
+            if not components or any(c in ("", ".", "..") for c in components):
+                raise ValueError(f"AST file {path} resolves outside {root}")
+            walk_real = root_real
+            for component in components[:-1]:
+                candidate = os.path.normcase(os.path.realpath(os.path.join(walk_real, component)))
+                if not candidate.startswith(root_pfx) or os.path.dirname(candidate) != walk_real:
+                    raise ValueError(f"AST file {path} traverses outside {root}")
+                next_fd = os.open(os.path.basename(candidate), directory_flags, dir_fd=directory_fd)
+                prev_fd = directory_fd
+                directory_fd = next_fd
+                os.close(prev_fd)
+                walk_real = candidate
+            leaf_candidate = os.path.normcase(os.path.realpath(os.path.join(walk_real, components[-1])))
+            if not leaf_candidate.startswith(root_pfx) or os.path.dirname(leaf_candidate) != walk_real:
+                raise ValueError(f"AST file {path} resolves outside {root}")
+            fd = os.open(os.path.basename(leaf_candidate), flags, dir_fd=directory_fd)
+        finally:
+            os.close(directory_fd)
+    else:
+        if not path_real.startswith(root_pfx):
+            raise ValueError(f"AST file {path} resolves outside {root}")
+        fd = os.open(path_real, flags)
+    fd_owned = True
+    try:
+        opened = os.fstat(fd)
+        if not path_abs.startswith(root_abs_pfx):
+            raise ValueError(f"AST file {path} moved outside {root}")
+        after = os.lstat(path_abs)
+        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(before, opened) or not os.path.samestat(after, opened):
+            raise ValueError(f"AST file {path} changed while opening")
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            import msvcrt
+
+            final_path = ctypes.WinDLL("kernel32", use_last_error=True).GetFinalPathNameByHandleW
+            final_path.argtypes = (wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD)
+            final_path.restype = wintypes.DWORD
+            handle = msvcrt.get_osfhandle(fd)
+            length = final_path(handle, None, 0, 0)
+            if not length:
+                raise ctypes.WinError(ctypes.get_last_error())
+            buffer = ctypes.create_unicode_buffer(length + 1)
+            copied = final_path(handle, buffer, length + 1, 0)
+            if not copied or copied > length:
+                raise ValueError(f"AST file {path} changed while resolving its opened handle")
+            handle_real = buffer.value
+            if handle_real.startswith("\\\\?\\UNC\\"):
+                handle_real = "\\\\" + handle_real[8:]
+            elif handle_real.startswith("\\\\?\\"):
+                handle_real = handle_real[4:]
+            handle_real_nc = os.path.normcase(handle_real)
+            if not handle_real_nc.startswith(root_pfx):
+                raise ValueError(f"AST file {path} opened outside {root}")
+            path_real_out = handle_real
+        else:
+            path_real_out = path_real
+        recheck_real = os.path.normcase(os.path.realpath(path_abs))
+        if not recheck_real.startswith(root_pfx):
+            raise ValueError(f"AST file {path} moved outside {root} while opening")
+        fd_owned = False
+        stream = os.fdopen(fd, "rb")
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+    return stream, Path(path_real_out)
+
+
+def sidecar_specs_from_ast_report(
+    report_path: str | Path, manifest: Mapping[str, Any], *, name: str = "ast", verify: bool = True,
+    report_root: str | Path | None = None,
+) -> dict[str, SidecarSpec]:
+    """Load a confined, at most 16 MiB AST report and its ordered per-shard sidecars.
+
+    Relative report paths resolve under report_root (default the supplied path's parent).
+    Sidecar names are plain filenames next to the report. All files are regular and confined
+    to report_root. Digest verification streams sidecars without mapping them. Returned
+    immutable specs own canonical paths and digests only, with no retained handles or thread
+    affinity. Keep the dataset stable after constructing these path-only specs.
     """
     report_path = Path(report_path)
-    report = json.loads(report_path.read_text(encoding="utf-8"))
+    if report_root is not None:
+        raw_root = os.fspath(report_root)
+        if raw_root[:8].upper() == "\\\\?\\UNC\\" or raw_root.removeprefix("\\\\?\\").startswith(("\\\\", "//")):
+            raise ValueError("AST report root must be a local path")
+        root = Path(raw_root.removeprefix("\\\\?\\"))
+        root_real_chk = os.path.normcase(os.path.realpath(root))
+        root_pfx_chk = root_real_chk if root_real_chk.endswith(os.sep) else root_real_chk + os.sep
+        if not report_path.is_absolute():
+            joined_rp = os.path.join(root_real_chk, str(report_path))
+            candidate_rp = os.path.normcase(os.path.realpath(joined_rp))
+            if not candidate_rp.startswith(root_pfx_chk):
+                raise ValueError(f"AST report {report_path} resolves outside {root}")
+            report_path = Path(joined_rp)
+    else:
+        root = report_path.parent
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("AST sidecar name must be a non-empty string")
+    if name in (manifest.get("sidecars") or {}):
+        raise ValueError(f"duplicate sidecar name {name!r} in manifest and standalone AST report")
+    stream, report_path = _open_ast_report_file(report_path, root)
+    with stream:
+        limit = 16 * 1024 * 1024
+        size = os.fstat(stream.fileno()).st_size
+        if size > limit:
+            raise ValueError(f"AST report {report_path} exceeds 16 MiB")
+        raw = stream.read(size + 1)
+        if len(raw) != size:
+            raise ValueError(f"AST report {report_path} changed size while reading")
+    report = json.loads(raw)
+    if not isinstance(report, dict):
+        raise ValueError(f"AST report {report_path} must be a JSON object")
     recs = report.get("sidecars")
     shards = manifest_train_shards(dict(manifest))
     if not isinstance(recs, list) or len(recs) != len(shards):
-        raise ValueError(f"{report_path} lists {None if recs is None else len(recs)} sidecars for {len(shards)} train shards")
+        count = len(recs) if isinstance(recs, list) else None
+        raise ValueError(f"{report_path} lists {count} sidecars for {len(shards)} train shards")
+    paths: list[Path] = []
+    digests: list[str] = []
+    filenames: set[str] = set()
     for rec, shard in zip(recs, shards):
+        if not isinstance(rec, Mapping):
+            raise ValueError(f"{report_path}: each sidecar record must be an object")
+        filename = rec.get("filename")
+        require_plain_shard_name(filename, report_path)
+        normalized = os.path.normcase(filename)
+        if normalized in filenames:
+            raise ValueError(f"{report_path}: duplicate sidecar filename {filename!r}")
+        filenames.add(normalized)
         if rec.get("shard") != shard.get("filename"):
-            raise ValueError(f"{report_path}: sidecar {rec.get('filename')!r} was built for shard {rec.get('shard')!r}, manifest has {shard.get('filename')!r}")
+            raise ValueError(f"{report_path}: sidecar {filename!r} was built for shard {rec.get('shard')!r}, manifest has {shard.get('filename')!r}")
         if rec.get("shard_sha256") is not None and shard.get("sha256") is not None and rec["shard_sha256"] != shard["sha256"]:
-            raise ValueError(f"{report_path}: sidecar {rec.get('filename')!r} was built from a different shard than the manifest's {shard.get('filename')!r}")
-    table = {"sidecars": {name: {
-        "train_shards": [{"filename": r["filename"], "sha256": r["sha256"]} for r in recs],
-        "fill_inserted": 0,
-        "fill_pad": 0,
-    }}}
-    return sidecar_specs_from_manifest({**dict(manifest), **table}, report_path.parent, verify=verify)
+            raise ValueError(f"{report_path}: sidecar {filename!r} was built from a different shard than the manifest's {shard.get('filename')!r}")
+        digest = rec.get("sha256")
+        if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            raise ValueError(f"{report_path}: sidecar {filename!r} needs a SHA-256 hex digest")
+        path = report_path.parent / filename
+        stream, canonical_path = _open_ast_report_file(path, root)
+        with stream:
+            if verify and hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                raise ValueError(f"{report_path}: sidecar {filename!r} sha256 differs from the report")
+        paths.append(canonical_path)
+        digests.append(digest)
+    return {name: SidecarSpec(paths, sha256=digests, fill_inserted=0, fill_pad=0, verified=bool(verify))}
 
 
 @dataclass(frozen=True)
@@ -3084,8 +3253,29 @@ class PinnedShardLoader:
         if self.fim_mode == "ast":
             self._warn_ast_fallbacks()
 
+        varlen_bos = getattr(self, "_rocm_varlen_bos_id", None)
+        force_varlen = bool(getattr(self, "_force_varlen_meta", False))
+        want_varlen = force_varlen or (
+            getattr(torch.version, "hip", None) is not None
+            and dev.type != "cpu"
+            and (varlen_bos is not None or self.bos_id is not None)
+        )
+        cu_cpu: torch.Tensor | None = None
+        varlen_max_len = 0
+        if want_varlen and real is None:
+            bos_for_varlen = self.bos_id if varlen_bos is None else varlen_bos
+            if bos_for_varlen is not None:
+                from orrery.modeling_orrery import (
+                    build_varlen_cu_seqlens_from_ids,
+                    set_precomputed_rocm_varlen_meta,
+                )
+
+                cu_cpu, varlen_max_len = build_varlen_cu_seqlens_from_ids(host_buf, int(bos_for_varlen))
+
         if dev.type == "cpu":
             x = host_buf.clone()
+            if cu_cpu is not None:
+                set_precomputed_rocm_varlen_meta(x, cu_cpu, varlen_max_len)
         else:
             x = host_buf.to(dev, non_blocking=use_pinned)
             if use_pinned:
@@ -3093,23 +3283,9 @@ class PinnedShardLoader:
                     slot_event = torch.cuda.Event()
                     self._ring_events[slot] = slot_event
                 slot_event.record(torch.cuda.current_stream(dev))
-            if getattr(torch.version, "hip", None) is not None:
-                varlen_bos = getattr(self, "_rocm_varlen_bos_id", None)
-                if varlen_bos is None:
-                    varlen_bos = self.bos_id
-                if varlen_bos is not None and real is None:
-                    flags = host_np.reshape(self.batch_size, self.seq_len) == int(varlen_bos)
-                    if self.seq_len > 0:
-                        flags[:, 0] = True
-                    starts = np.flatnonzero(flags.reshape(-1))
-                    bounds = np.empty(starts.size + 1, dtype=np.int32)
-                    bounds[:-1] = starts
-                    bounds[-1] = self.batch_size * self.seq_len
-                    max_len = int(np.diff(bounds).max()) if bounds.size > 1 else 0
-                    cu_dev = torch.from_numpy(bounds).to(dev, non_blocking=True)
-                    from orrery.modeling_orrery import set_precomputed_rocm_varlen_meta
-
-                    set_precomputed_rocm_varlen_meta(x, cu_dev, max_len)
+            if cu_cpu is not None:
+                cu_dev = cu_cpu.to(dev, non_blocking=(use_pinned and cu_cpu.is_pinned()))
+                set_precomputed_rocm_varlen_meta(x, cu_dev, varlen_max_len)
         side: dict[str, torch.Tensor] = {}
         for name, buf in self._side_bufs.items():
             t = torch.from_numpy(buf.reshape(self.batch_size, self.seq_len).copy())
