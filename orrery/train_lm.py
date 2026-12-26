@@ -3371,6 +3371,7 @@ def _build_config_from_args(
         or getattr(args, "use_cplm_uncertainty_gate", False)
         or getattr(args, "use_cplm_support_tilt", False)
         or getattr(args, "use_cplm_novel_lexical_mem", False)
+        or getattr(args, "use_cplm_dirichlet_backoff", False)
     ):
         preset_cfg["use_cplm_head"] = True
         preset_cfg["cplm_dim"] = int(getattr(args, "cplm_dim", 64))
@@ -3380,9 +3381,11 @@ def _build_config_from_args(
             getattr(args, "use_cplm_uncertainty_gate", False)
             or getattr(args, "use_cplm_support_tilt", False)
             or getattr(args, "use_cplm_novel_lexical_mem", False)
+            or getattr(args, "use_cplm_dirichlet_backoff", False)
         )
         preset_cfg["cplm_use_support_tilt"] = bool(getattr(args, "use_cplm_support_tilt", False))
         preset_cfg["cplm_use_novel_lexical_mem"] = bool(getattr(args, "use_cplm_novel_lexical_mem", False))
+        preset_cfg["cplm_use_dirichlet_backoff"] = bool(getattr(args, "use_cplm_dirichlet_backoff", False))
         if getattr(args, "cplm_lexical_top_k", None) is not None:
             preset_cfg["cplm_lexical_top_k"] = int(args.cplm_lexical_top_k)
     if getattr(args, "resid_dropout", None) is not None:
@@ -3866,6 +3869,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--use-cplm-novel-lexical-mem",
         action="store_true",
         help="Enable exclusive novel-token 1/2-gram train-only lexical memory branch inside CPLM head",
+    )
+    parser.add_argument(
+        "--use-cplm-dirichlet-backoff",
+        action="store_true",
+        help="Enable Wave-11 A/B #13 H1 smooth Bayesian Dirichlet bi+uni backoff + sub-linear count power inside CPLM novel lexical memory",
     )
     parser.add_argument(
         "--cplm-lexical-data-dir",
@@ -4785,11 +4793,17 @@ def _validate_run_args(args: argparse.Namespace) -> None:
             )
     elif getattr(args, "cplm_lexical_data_dir", None) is not None:
         problems.append("--cplm-lexical-data-dir requires --use-cplm-novel-lexical-mem")
+    if getattr(args, "use_cplm_dirichlet_backoff", False):
+        if bool(getattr(args, "no_cplm_induction", False)):
+            problems.append("--use-cplm-dirichlet-backoff cannot be combined with --no-cplm-induction")
+        if not getattr(args, "use_cplm_novel_lexical_mem", False) and getattr(args, "resume", None) is None:
+            problems.append("--use-cplm-dirichlet-backoff on a fresh model requires --use-cplm-novel-lexical-mem")
     if getattr(args, "tune", "full") == "cplm-head" and not (
         getattr(args, "use_cplm_head", False)
         or getattr(args, "use_cplm_uncertainty_gate", False)
         or getattr(args, "use_cplm_support_tilt", False)
         or getattr(args, "use_cplm_novel_lexical_mem", False)
+        or getattr(args, "use_cplm_dirichlet_backoff", False)
     ) and getattr(args, "resume", None) is None:
         problems.append("--tune cplm-head on a fresh model requires --use-cplm-head")
     opts = optim_opts_from_args(args)
@@ -6111,8 +6125,19 @@ def _main_body(
         or getattr(args, "use_cplm_uncertainty_gate", False)
         or getattr(args, "use_cplm_support_tilt", False)
         or getattr(args, "use_cplm_novel_lexical_mem", False)
+        or getattr(args, "use_cplm_dirichlet_backoff", False)
         or getattr(args, "use_cplm_pmi_prior", False)
     ):
+        if (
+            args.resume is not None
+            and getattr(args, "use_cplm_dirichlet_backoff", False)
+            and not getattr(args, "use_cplm_novel_lexical_mem", False)
+            and not bool(getattr(model.config, "cplm_use_novel_lexical_mem", False))
+        ):
+            raise ValueError(
+                "--use-cplm-dirichlet-backoff on --resume requires a checkpoint with "
+                "cplm_use_novel_lexical_mem=True or passing --use-cplm-novel-lexical-mem"
+            )
         had_existing_cplm = model.cplm_head is not None
         cli_args = sys.argv[1:] if argv is None else argv
         explicit_cplm_dim = any(a == "--cplm-dim" or a.startswith("--cplm-dim=") for a in cli_args)
@@ -6130,11 +6155,13 @@ def _main_body(
                     getattr(args, "use_cplm_uncertainty_gate", False)
                     or getattr(args, "use_cplm_support_tilt", False)
                     or getattr(args, "use_cplm_novel_lexical_mem", False)
+                    or getattr(args, "use_cplm_dirichlet_backoff", False)
                 )
                 else None
             ),
             use_support_tilt=True if getattr(args, "use_cplm_support_tilt", False) else None,
             use_novel_lexical_mem=True if getattr(args, "use_cplm_novel_lexical_mem", False) else None,
+            use_dirichlet_backoff=True if getattr(args, "use_cplm_dirichlet_backoff", False) else None,
             lexical_top_k=(
                 int(getattr(args, "cplm_lexical_top_k", 32))
                 if (
@@ -6148,7 +6175,8 @@ def _main_body(
             f"CPLM pointer head active: copy_dim={cplm_mod.copy_dim}, "
             f"induction={cplm_mod.use_induction}, pmi_prior={cplm_mod.use_pmi_prior}, "
             f"uncertainty_gate={cplm_mod.use_uncertainty_gate}, support_tilt={cplm_mod.use_support_tilt}, "
-            f"novel_lexical_mem={cplm_mod.use_novel_lexical_mem}, lexical_top_k={cplm_mod.lexical_top_k}",
+            f"novel_lexical_mem={cplm_mod.use_novel_lexical_mem}, dirichlet_backoff={cplm_mod.use_dirichlet_backoff}, "
+            f"lexical_top_k={cplm_mod.lexical_top_k}",
             flush=True,
         )
 

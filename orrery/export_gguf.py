@@ -1397,11 +1397,28 @@ def export_orrery_to_gguf(
                 cplm_dict[ck] = ct
             use_support_tilt_cfg = bool(cfg.get("cplm_use_support_tilt", False))
             use_novel_lex_cfg = bool(cfg.get("cplm_use_novel_lexical_mem", False))
+            use_dirichlet_backoff_cfg = bool(cfg.get("cplm_use_dirichlet_backoff", False))
             lex_top_k_cfg = int(cfg.get("cplm_lexical_top_k", 32))
+            if use_dirichlet_backoff_cfg:
+                raise ValueError(
+                    "export_gguf: cplm_use_dirichlet_backoff=True sidecar export is not yet supported by "
+                    "Sonder-Inference CplmSidecar (expects 14-feature novel_lex_gate_proj and no Dirichlet tensors); "
+                    "export with cplm_use_dirichlet_backoff=False until C++ Dirichlet schema parity lands."
+                )
             if use_support_tilt_cfg:
                 for req_k in ("cplm_head.support_tilt_proj.weight", "cplm_head.support_tilt_proj.bias"):
                     if req_k not in cplm_dict:
                         raise ValueError(f"Checkpoint has cplm_use_support_tilt=True, missing required sidecar tensor {req_k!r}.")
+                if tuple(cplm_dict["cplm_head.support_tilt_proj.weight"].shape) != (1, 12):
+                    raise ValueError(
+                        "Checkpoint has invalid support_tilt_proj.weight shape "
+                        f"{tuple(cplm_dict['cplm_head.support_tilt_proj.weight'].shape)}; expected (1, 12)."
+                    )
+                if tuple(cplm_dict["cplm_head.support_tilt_proj.bias"].shape) != (1,):
+                    raise ValueError(
+                        "Checkpoint has invalid support_tilt_proj.bias shape "
+                        f"{tuple(cplm_dict['cplm_head.support_tilt_proj.bias'].shape)}; expected (1,)."
+                    )
             cplm_sidecar_path = out_path.with_suffix(out_path.suffix + ".cplm.safetensors")
             cplm_meta = {
                 "format": "pt",
@@ -1430,6 +1447,16 @@ def export_orrery_to_gguf(
                 for req_k in req_lex:
                     if req_k not in cplm_dict:
                         raise ValueError(f"Checkpoint has cplm_use_novel_lexical_mem=True, missing required sidecar tensor {req_k!r}.")
+                if tuple(cplm_dict["cplm_head.novel_lex_gate_proj.weight"].shape) != (1, 14):
+                    raise ValueError(
+                        "Checkpoint has invalid novel_lex_gate_proj.weight shape "
+                        f"{tuple(cplm_dict['cplm_head.novel_lex_gate_proj.weight'].shape)}; expected (1, 14)."
+                    )
+                if tuple(cplm_dict["cplm_head.novel_lex_gate_proj.bias"].shape) != (1,):
+                    raise ValueError(
+                        "Checkpoint has invalid novel_lex_gate_proj.bias shape "
+                        f"{tuple(cplm_dict['cplm_head.novel_lex_gate_proj.bias'].shape)}; expected (1,)."
+                    )
                 for grp in ("uni", "bi"):
                     gk = cplm_dict[f"cplm_head.lex_{grp}_keys"]
                     gi = cplm_dict[f"cplm_head.lex_{grp}_ids"]

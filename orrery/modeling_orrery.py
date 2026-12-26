@@ -6129,6 +6129,7 @@ class CPLMPointerHead(nn.Module):
         self.use_uncertainty_gate = bool(getattr(config, "cplm_use_uncertainty_gate", False))
         self.use_support_tilt = bool(getattr(config, "cplm_use_support_tilt", False))
         self.use_novel_lexical_mem = bool(getattr(config, "cplm_use_novel_lexical_mem", False))
+        self.use_dirichlet_backoff = bool(getattr(config, "cplm_use_dirichlet_backoff", False))
         self.lexical_top_k = int(getattr(config, "cplm_lexical_top_k", 32))
         if self.use_uncertainty_gate and not self.use_induction:
             raise ValueError("cplm_use_uncertainty_gate=True requires cplm_use_induction=True.")
@@ -6136,6 +6137,11 @@ class CPLMPointerHead(nn.Module):
             raise ValueError("cplm_use_support_tilt=True requires cplm_use_uncertainty_gate=True and cplm_use_induction=True.")
         if self.use_novel_lexical_mem and not (self.use_uncertainty_gate and self.use_induction):
             raise ValueError("cplm_use_novel_lexical_mem=True requires cplm_use_uncertainty_gate=True and cplm_use_induction=True.")
+        if self.use_dirichlet_backoff and not (self.use_novel_lexical_mem and self.use_uncertainty_gate and self.use_induction):
+            raise ValueError(
+                "cplm_use_dirichlet_backoff=True requires cplm_use_novel_lexical_mem=True, "
+                "cplm_use_uncertainty_gate=True, and cplm_use_induction=True."
+            )
         self.query_tile_size = int(getattr(config, "cplm_query_tile_size", 256))
         self.vocab_chunk_size = int(getattr(config, "cplm_vocab_chunk_size", 4096))
         self.copy_bias_offset = float(getattr(config, "cplm_copy_bias_offset", -2.2))
@@ -6227,10 +6233,19 @@ class CPLMPointerHead(nn.Module):
             self.support_tilt_proj = None
 
         if self.use_novel_lexical_mem:
-            self.novel_lex_gate_proj: _ZeroInitLinear | None = _ZeroInitLinear(self.NUM_GATE_FEATURES + 4, 1, bias=True)
+            lex_gate_in = self.NUM_GATE_FEATURES + (6 if self.use_dirichlet_backoff else 4)
+            self.novel_lex_gate_proj: _ZeroInitLinear | None = _ZeroInitLinear(lex_gate_in, 1, bias=True)
             self.novel_lex_gate_proj.weight._no_weight_decay = True
             if self.novel_lex_gate_proj.bias is not None:
                 self.novel_lex_gate_proj.bias._no_weight_decay = True
+            if self.use_dirichlet_backoff:
+                self.raw_dirichlet_tau: nn.Parameter | None = nn.Parameter(torch.tensor(math.log(math.expm1(6.0))))
+                self.raw_count_gamma: nn.Parameter | None = nn.Parameter(torch.tensor(2.5))
+                self.raw_dirichlet_tau._no_weight_decay = True
+                self.raw_count_gamma._no_weight_decay = True
+            else:
+                self.raw_dirichlet_tau = None
+                self.raw_count_gamma = None
             self.register_buffer("lex_uni_keys", torch.empty(0, dtype=torch.int64), persistent=True)
             self.register_buffer("lex_uni_ids", torch.empty((0, self.lexical_top_k), dtype=torch.int32), persistent=True)
             self.register_buffer("lex_uni_cnts", torch.empty((0, self.lexical_top_k), dtype=torch.float32), persistent=True)
@@ -6239,6 +6254,8 @@ class CPLMPointerHead(nn.Module):
             self.register_buffer("lex_bi_cnts", torch.empty((0, self.lexical_top_k), dtype=torch.float32), persistent=True)
         else:
             self.novel_lex_gate_proj = None
+            self.raw_dirichlet_tau = None
+            self.raw_count_gamma = None
 
         self.reset_cplm_parameters()
 
@@ -6293,6 +6310,10 @@ class CPLMPointerHead(nn.Module):
                 self.support_tilt_proj.reset_parameters()
             if self.novel_lex_gate_proj is not None:
                 self.novel_lex_gate_proj.reset_parameters()
+            if self.raw_dirichlet_tau is not None:
+                self.raw_dirichlet_tau.fill_(math.log(math.expm1(6.0)))
+            if self.raw_count_gamma is not None:
+                self.raw_count_gamma.fill_(2.5)
 
     @staticmethod
     def smoothed_log_prior_from_counts(
@@ -7150,17 +7171,61 @@ class CPLMPointerHead(nn.Module):
             )
             hit = seen_pad.gather(-1, rid.flatten(-2)).view_as(rid)
             c_masked = cnt.masked_fill(hit, 0.0)
-            use2 = c_masked[:, :, 0, :].sum(dim=-1, keepdim=True) > 0.0
-            k_sel = torch.where(use2, rid[:, :, 0, :], rid[:, :, 1, :])
-            w_raw = torch.where(use2, c_masked[:, :, 0, :], c_masked[:, :, 1, :])
-            count_tot = w_raw.sum(dim=-1, keepdim=True)
-            has_cand = (count_tot > 0.0) & has_outside.unsqueeze(-1)
-            w_norm = w_raw / count_tot.clamp_min(1.0)
-
-            lex_feats = torch.cat(
-                [phi_det, top1_det, u_det, count_tot.detach().log1p() / 8.0, w_norm.detach().amax(dim=-1, keepdim=True)],
-                dim=-1,
-            )
+            if self.use_dirichlet_backoff and self.raw_dirichlet_tau is not None and self.raw_count_gamma is not None:
+                # Wave-11 A/B #13 H1 champion (6/6 cross-domain + 450-step 10x horizon win over B3, zero new tables):
+                # Smooth Bayesian Dirichlet interpolation of novel 2-gram (bi) + 1-gram (uni) distributions
+                # with learnable precision tau and sub-linear count power gamma in (0.5, 1.0).
+                tau = F.softplus(self.raw_dirichlet_tau.float()).clamp_min(0.25)
+                gamma = 0.5 + 0.5 * torch.sigmoid(self.raw_count_gamma.float())
+                c_bi = c_masked[:, :, 0, :]
+                c_uni = c_masked[:, :, 1, :]
+                s_bi = c_bi.sum(dim=-1, keepdim=True)
+                s_uni = c_uni.sum(dim=-1, keepdim=True)
+                p_bi_num = torch.where(c_bi > 0.0, torch.pow(torch.where(c_bi > 0.0, c_bi, torch.ones_like(c_bi)), gamma), torch.zeros_like(c_bi))
+                p_uni_num = torch.where(c_uni > 0.0, torch.pow(torch.where(c_uni > 0.0, c_uni, torch.ones_like(c_uni)), gamma), torch.zeros_like(c_uni))
+                p_bi = p_bi_num / p_bi_num.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+                p_uni = p_uni_num / p_uni_num.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+                has_bi = s_bi > 0.0
+                has_uni = s_uni > 0.0
+                lam_bi = torch.where(
+                    has_bi & has_uni,
+                    s_bi / (s_bi + tau),
+                    torch.where(has_bi, torch.ones_like(s_bi), torch.zeros_like(s_bi)),
+                )
+                w_bi_sc = lam_bi * p_bi
+                w_uni_sc = (1.0 - lam_bi) * p_uni
+                k_bi = rid[:, :, 0, :]
+                k_uni = rid[:, :, 1, :]
+                match_bu = (k_bi.unsqueeze(-1) == k_uni.unsqueeze(-2)) & (w_bi_sc.unsqueeze(-1) > 0.0) & (w_uni_sc.unsqueeze(-2) > 0.0)
+                w_bi_merged = w_bi_sc + (match_bu.float() * w_uni_sc.unsqueeze(-2)).sum(dim=-1)
+                w_uni_merged = w_uni_sc.masked_fill(match_bu.any(dim=-2), 0.0)
+                k_sel = torch.cat([k_bi, k_uni], dim=-1)
+                w_norm = torch.cat([w_bi_merged, w_uni_merged], dim=-1)
+                count_tot = s_bi + s_uni
+                has_cand = (count_tot > 0.0) & has_outside.unsqueeze(-1)
+                lex_feats = torch.cat(
+                    [
+                        phi_det,
+                        top1_det,
+                        u_det,
+                        s_bi.detach().log1p() / 8.0,
+                        s_uni.detach().log1p() / 8.0,
+                        lam_bi.detach(),
+                        w_norm.detach().amax(dim=-1, keepdim=True),
+                    ],
+                    dim=-1,
+                )
+            else:
+                use2 = c_masked[:, :, 0, :].sum(dim=-1, keepdim=True) > 0.0
+                k_sel = torch.where(use2, rid[:, :, 0, :], rid[:, :, 1, :])
+                w_raw = torch.where(use2, c_masked[:, :, 0, :], c_masked[:, :, 1, :])
+                count_tot = w_raw.sum(dim=-1, keepdim=True)
+                has_cand = (count_tot > 0.0) & has_outside.unsqueeze(-1)
+                w_norm = w_raw / count_tot.clamp_min(1.0)
+                lex_feats = torch.cat(
+                    [phi_det, top1_det, u_det, count_tot.detach().log1p() / 8.0, w_norm.detach().amax(dim=-1, keepdim=True)],
+                    dim=-1,
+                )
             ac_on = torch.is_autocast_enabled(lex_feats.device.type)
             lf_in = (
                 lex_feats
@@ -8215,6 +8280,7 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         use_uncertainty_gate: bool | None = None,
         use_support_tilt: bool | None = None,
         use_novel_lexical_mem: bool | None = None,
+        use_dirichlet_backoff: bool | None = None,
         lexical_top_k: int | None = None,
         query_tile_size: int | None = None,
     ) -> CPLMPointerHead:
@@ -8233,6 +8299,8 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
             self.config.cplm_use_support_tilt = bool(use_support_tilt)
         if use_novel_lexical_mem is not None:
             self.config.cplm_use_novel_lexical_mem = bool(use_novel_lexical_mem)
+        if use_dirichlet_backoff is not None:
+            self.config.cplm_use_dirichlet_backoff = bool(use_dirichlet_backoff)
         if lexical_top_k is not None:
             self.config.cplm_lexical_top_k = int(lexical_top_k)
         if query_tile_size is not None:
@@ -8247,6 +8315,7 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                 "cplm_use_uncertainty_gate",
                 "cplm_use_support_tilt",
                 "cplm_use_novel_lexical_mem",
+                "cplm_use_dirichlet_backoff",
                 "cplm_lexical_top_k",
                 "cplm_query_tile_size",
             ):
@@ -8266,6 +8335,7 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                 or self.cplm_head.use_uncertainty_gate != bool(self.config.cplm_use_uncertainty_gate)
                 or self.cplm_head.use_support_tilt != bool(self.config.cplm_use_support_tilt)
                 or self.cplm_head.use_novel_lexical_mem != bool(self.config.cplm_use_novel_lexical_mem)
+                or self.cplm_head.use_dirichlet_backoff != bool(getattr(self.config, "cplm_use_dirichlet_backoff", False))
                 or self.cplm_head.lexical_top_k != int(getattr(self.config, "cplm_lexical_top_k", 32))
             )
             if needs_rebuild:
@@ -8297,11 +8367,17 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                             bi_ids=old_head.lex_bi_ids,
                             bi_cnts=old_head.lex_bi_cnts,
                         )
-                    # Ensure small zero-init support/lexical control gates remain FP32 master precision.
+                    # Ensure small zero-init support/lexical control gates and Dirichlet scalars remain FP32 master precision.
                     if new_head.support_tilt_proj is not None:
                         new_head.support_tilt_proj.float()
                     if new_head.novel_lex_gate_proj is not None:
                         new_head.novel_lex_gate_proj.float()
+                    if new_head.raw_dirichlet_tau is not None:
+                        new_head.raw_dirichlet_tau = nn.Parameter(new_head.raw_dirichlet_tau.detach().float())
+                        new_head.raw_dirichlet_tau._no_weight_decay = True
+                    if new_head.raw_count_gamma is not None:
+                        new_head.raw_count_gamma = nn.Parameter(new_head.raw_count_gamma.detach().float())
+                        new_head.raw_count_gamma._no_weight_decay = True
                 self.cplm_head = new_head
         return self.cplm_head
 
