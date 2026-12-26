@@ -133,7 +133,8 @@ def generate_responses(
     model, tokenizer, prompts: list, device, max_new_tokens=256, temperature=0.0,
     assistant_prefixes=None, tool_mode=None, *, loop_contrastive=False,
     loop_alpha=0.5, loop_plausibility_tau=0.1, loop_early_recursion=1,
-    loop_num_recursions=None,
+    loop_num_recursions=None, mtp_speculative=False, health_repair=False,
+    max_backtracks=3,
 ):
     """Answer strings or message histories, using left padding and greedy decoding by default."""
     device = torch.device(device)
@@ -143,6 +144,12 @@ def generate_responses(
         raise ValueError("Generation length or temperature is invalid")
     if loop_contrastive and temperature != 0:
         raise ValueError("LoopCD evaluation requires temperature=0")
+    if mtp_speculative and temperature != 0:
+        raise ValueError("--mtp-speculative requires temperature=0")
+    if sum(bool(f) for f in (loop_contrastive, mtp_speculative, health_repair)) > 1:
+        raise ValueError("Choose at most one of --loop-contrastive, --mtp-speculative, or --health-repair")
+    if (mtp_speculative or health_repair) and len(prompts) != 1:
+        raise ValueError("--mtp-speculative and --health-repair require a single prompt (batch size 1)")
     configure_chat_tokenizer(tokenizer, tool_mode)
     tool_mode = is_tool_tokenizer(tokenizer)
     histories = [validate_messages([{"role": "user", "content": p}] if isinstance(p, str) else p, tool_mode, tokenizer) for p in prompts]
@@ -185,6 +192,30 @@ def generate_responses(
                 alpha=loop_alpha, plausibility_tau=loop_plausibility_tau,
                 early_recursion=loop_early_recursion, num_recursions=loop_num_recursions,
             )
+        elif mtp_speculative:
+            if hasattr(model, "generate_mtp"):
+                generated = model.generate_mtp(
+                    ids, max_new_tokens=max_new_tokens, eos_token_id=options["eos_token_id"],
+                )
+            else:
+                from orrery.v3_core import generate_mtp_speculative
+
+                generated = generate_mtp_speculative(
+                    model, ids, max_new_tokens=max_new_tokens, eos_token_id=options["eos_token_id"],
+                )
+        elif health_repair:
+            from orrery.residual_health_gate import generate_with_health_repair
+
+            res = generate_with_health_repair(
+                model,
+                ids,
+                graft=getattr(model, "_residual_health_graft", None),
+                max_new_tokens=max_new_tokens,
+                eos_token_id=options["eos_token_id"],
+                temperature=temperature,
+                max_backtracks=max_backtracks,
+            )
+            generated = res.input_ids
         elif device.type == "cuda" and not has_fast:
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 generated = model.generate(input_ids=ids, attention_mask=mask, **options)
@@ -268,6 +299,9 @@ def main(argv=None):
     p.add_argument("--loop-plausibility-tau", type=float, default=0.1)
     p.add_argument("--loop-early-recursion", type=int, default=1)
     p.add_argument("--loop-num-recursions", type=int, default=None)
+    p.add_argument("--mtp-speculative", action="store_true", help="Use lossless greedy MTP speculative decoding")
+    p.add_argument("--health-repair", action="store_true", help="Use self-repairing decode with latent backtracking")
+    p.add_argument("--max-backtracks", type=int, default=3, help="Max latent backtracks for --health-repair")
     p.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     p.add_argument("--dtype", choices=("native", "bf16", "fp8", "mxfp8", "int4", "nvfp4"), default="bf16")
     p.add_argument("--quantize-lm-head", action="store_true")
@@ -277,9 +311,15 @@ def main(argv=None):
         loop_contrastive=args.loop_contrastive, loop_alpha=args.loop_alpha,
         loop_plausibility_tau=args.loop_plausibility_tau,
         loop_early_recursion=args.loop_early_recursion, loop_num_recursions=args.loop_num_recursions,
+        mtp_speculative=args.mtp_speculative, health_repair=args.health_repair,
+        max_backtracks=args.max_backtracks,
     )
     if args.loop_contrastive and args.temperature != 0:
         p.error("--loop-contrastive requires --temperature 0")
+    if args.mtp_speculative and args.temperature != 0:
+        p.error("--mtp-speculative requires --temperature 0")
+    if sum(bool(f) for f in (args.loop_contrastive, args.mtp_speculative, args.health_repair)) > 1:
+        p.error("Choose at most one of --loop-contrastive, --mtp-speculative, or --health-repair")
     if args.system is not None and (not args.interactive or not args.system.strip()):
         p.error("--system needs nonempty text and --interactive")
     if args.interactive and args.assistant_prefix is not None:

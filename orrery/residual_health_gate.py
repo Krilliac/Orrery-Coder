@@ -948,7 +948,7 @@ def generate_with_health_repair(
     *,
     graft: ResidualHealthGraft | None = None,
     max_new_tokens: int = 64,
-    eos_token_id: int | None = None,
+    eos_token_id: int | list[int] | tuple[int, ...] | set[int] | None = None,
     temperature: float = 0.0,
     max_period: int = 16,
     min_loop_repeats: int = 3,
@@ -1001,6 +1001,15 @@ def generate_with_health_repair(
     penalized_tokens: set[int] = set()
     recovery_remaining = 0
     low_entropy_streak = 0
+
+    eos_set: set[int] = set()
+    if eos_token_id is not None:
+        if isinstance(eos_token_id, int) and not isinstance(eos_token_id, bool):
+            eos_set.add(int(eos_token_id))
+        else:
+            for tid in eos_token_id:
+                if tid is not None and not isinstance(tid, bool):
+                    eos_set.add(int(tid))
 
     prev_streaming = graft._streaming if graft is not None else False
     if graft is not None:
@@ -1055,7 +1064,7 @@ def generate_with_health_repair(
             seq = torch.cat([seq, torch.tensor([[next_id]], device=device, dtype=seq.dtype)], dim=1)
             gen_list = seq[0, prompt_len:].tolist()
 
-            if eos_token_id is not None and next_id == int(eos_token_id):
+            if eos_set and next_id in eos_set:
                 break
 
             # Check whether to trigger latent backtracking (allow recovery window to finish before hidden_loop re-fires)

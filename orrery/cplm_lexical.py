@@ -3564,3 +3564,58 @@ def decode_lexical_tables_rans(
         **counts,
     }
     return dense_and_morph, info
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Bounded CLI inspector for OCSR14 blobs and `.cplm.safetensors` sidecars (zero mmap)."""
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Inspect OCSR14 or CPLM lexical sidecar metadata (zero mmap).")
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--inspect-ocsr14", type=Path, help="Path to an OCSR14 binary file")
+    group.add_argument("--inspect-sidecar", type=Path, help="Path to a .cplm.safetensors sidecar")
+    parser.add_argument("--root", type=Path, required=True, help="Allowed root directory for path confinement")
+    args = parser.parse_args(argv)
+
+    root_base = os.path.realpath(str(args.root))
+    root_prefix = root_base if root_base.endswith(os.sep) else (root_base + os.sep)
+    if args.inspect_ocsr14 is not None:
+        target_path = Path(args.inspect_ocsr14)
+        _assert_no_symlink_or_reparse_chain(target_path, label="OCSR14 file")
+        target_real = os.path.realpath(str(target_path))
+        if (
+            not target_real.startswith(root_prefix)
+            or not os.path.normcase(target_real).startswith(os.path.normcase(root_prefix))
+        ):
+            raise ValueError(f"OCSR14 path resolves outside {root_base}: {target_path}")
+        blob = read_ocsr14_file(target_real, allowed_root=root_base)
+        _arrays, info = decode_ocsr14_rans(blob)
+        receipt = {
+            "kind": "ocsr14",
+            "path": target_real,
+            "byte_size": len(blob),
+            **{k: v for k, v in info.items() if not isinstance(v, (bytes, bytearray))},
+        }
+    else:
+        target_path = Path(args.inspect_sidecar)
+        _assert_no_symlink_or_reparse_chain(target_path, label="CPLM sidecar")
+        target_real = os.path.realpath(str(target_path))
+        if (
+            not target_real.startswith(root_prefix)
+            or not os.path.normcase(target_real).startswith(os.path.normcase(root_prefix))
+        ):
+            raise ValueError(f"CPLM sidecar resolves outside {root_base}: {target_path}")
+        tensors, metadata, lex_info = load_cplm_lexical_sidecar(Path(target_real), allowed_root=root_base)
+        receipt = {
+            "kind": "cplm_sidecar",
+            "path": target_real,
+            "tensor_count": len(tensors),
+            "metadata_keys": sorted(metadata.keys()),
+            "lex_info": lex_info,
+        }
+    print(json.dumps(receipt, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1038,6 +1038,32 @@ class GatedDeltaNetAttention(nn.Module):
             if self.beta_proj.bias is not None and self.beta_proj.bias.device.type != "meta":
                 nn.init.constant_(self.beta_proj.bias, -1.0)
 
+    def check_deltanet_index_bounds(self, batch_size: int, seq_len: int) -> dict[str, int | bool | str]:
+        """Preflight DeltaNet state-tensor indexing bounds using `compute_state_index_stats`."""
+        b = int(batch_size)
+        t = int(seq_len)
+        if b <= 0 or t <= 0:
+            raise ValueError(f"DeltaNet index preflight requires batch_size > 0 and seq_len > 0, got {(b, t)}")
+        c = int(getattr(self, "chunk_size", 64))
+        n_chunks = (t + c - 1) // c
+        fdn = self._fused_deltanet_mod
+        if fdn is not None and hasattr(fdn, "compute_state_index_stats"):
+            stats = fdn.compute_state_index_stats(b, self.num_heads, n_chunks, c, self.head_dim)
+        else:
+            max_s = b * self.num_heads * n_chunks * self.head_dim * self.head_dim
+            max_cd = b * self.num_heads * n_chunks * c * self.head_dim
+            i32 = (1 << 31) - 1
+            stats = {
+                "max_s_all_elems": max_s,
+                "max_cd_elems": max_cd,
+                "int32_max": i32,
+                "exceeds_int32": bool(max_s > i32 or max_cd > i32),
+                "index_dtype": "int64",
+            }
+        if stats["exceeds_int32"] and stats.get("index_dtype") != "int64":
+            raise OverflowError(f"DeltaNet state tensor exceeds int32 indexing without int64 support: {stats}")
+        return stats
+
     @staticmethod
     def _get_chunk_masks(C: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # Pure functional creation (constant-folded by torch.compile, safe under activation checkpointing)
@@ -1180,6 +1206,7 @@ class GatedDeltaNetAttention(nn.Module):
         attention_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         bsz, seq_len, _ = hidden_states.shape
+        self.check_deltanet_index_bounds(bsz, seq_len)
 
         qkv = self.qkv_proj(hidden_states)
         if attention_mask is not None:
@@ -4775,14 +4802,14 @@ def _load_local_checkpoint_state_dict(ckpt_dir: Path) -> dict[str, torch.Tensor]
             shard_path = os.path.normpath(os.path.join(ckpt_root, shard))
             if not shard_path.startswith(ckpt_prefix):
                 raise ValueError(f"Shard path escapes checkpoint directory: {shard!r}")
-            with safe_open(shard_path, framework="pt", device="cpu") as h:
+            with safe_open(shard_path, framework="pt", device="cpu", backend="pread") as h:
                 for k in shard_keys:
                     clean = ".".join(part for part in k.split(".") if part != "_orig_mod")
                     raw_sd[clean] = h.get_tensor(k)
     elif single_st.is_file():
         from safetensors import safe_open
 
-        with safe_open(str(single_st), framework="pt", device="cpu") as h:
+        with safe_open(str(single_st), framework="pt", device="cpu", backend="pread") as h:
             for k in h.keys():
                 clean = ".".join(part for part in k.split(".") if part != "_orig_mod")
                 raw_sd[clean] = h.get_tensor(k)
@@ -10783,6 +10810,25 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
 
     def query_episodic_vault(self, hidden_key: torch.Tensor, top_k: int = 3) -> list[dict[str, Any]]:
         return self.model.query_episodic_vault(hidden_key, top_k=top_k)
+
+    def generate_mtp(
+        self,
+        input_ids: torch.LongTensor,
+        *,
+        max_new_tokens: int,
+        eos_token_id: int | list[int] | tuple[int, ...] | set[int] | None = None,
+        return_stats: bool = False,
+    ):
+        """Lossless greedy MTP speculative decode delegating to `orrery.v3_core.generate_mtp_speculative`."""
+        from orrery.v3_core import generate_mtp_speculative
+
+        return generate_mtp_speculative(
+            self,
+            input_ids,
+            max_new_tokens=max_new_tokens,
+            eos_token_id=eos_token_id,
+            return_stats=return_stats,
+        )
 
     def generate_with_mental_compiler(
         self,

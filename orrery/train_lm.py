@@ -1119,24 +1119,42 @@ def split_growth_router_rows(model, growth_indices):
     return rows
 
 
-def rehearsal_expert(step: int, base: int, width: int, every: int) -> int:
-    """Round-robin domains, reserving every Nth visit per domain for its original."""
+def rehearsal_expert(
+    step: int,
+    base: int,
+    width: int,
+    every: int,
+    *,
+    phase1_every: int = 0,
+    switch_step: int = 0,
+) -> int:
+    """Round-robin domains, reserving every Nth visit per domain for its original.
+
+    Optional two-phase annealing (proven by the 24-trial J3 A/B): use ``phase1_every``
+    (e.g. 2 = 50%) while ``step < switch_step``, then ``every`` (e.g. 5 = 20%) thereafter.
+    """
+    eff_every = phase1_every if (phase1_every > 0 and switch_step > 0 and step < switch_step) else every
     visit, domain = divmod(step, base)
-    if (visit + 1) % every == 0:
+    if (visit + 1) % eff_every == 0:
         return domain
     branches = range(base + domain, width, base)
-    return branches[(visit - visit // every) % len(branches)]
+    return branches[(visit - visit // eff_every) % len(branches)]
 
 
 class SpecialistRehearsal:
     """One extra supervised sequence per microbatch, with no extra loader cursor."""
 
-    def __init__(self, model, weight, every):
+    def __init__(self, model, weight, every, *, phase1_every: int = 0, switch_step: int = 0):
         self.blocks = [m for m in unwrap_model(model).modules()
                        if isinstance(m, FlexOlmoMoEFFN) and m.num_experts > 1]
         if not self.blocks or every < 2 or not math.isfinite(weight) or weight <= 0:
             raise ValueError("Invalid specialist rehearsal configuration")
+        if phase1_every != 0 and phase1_every < 2:
+            raise ValueError("phase1_every must be 0 (disabled) or >= 2")
+        if switch_step < 0:
+            raise ValueError("switch_step must be >= 0")
         self.weight, self.every = weight, every
+        self.phase1_every, self.switch_step = int(phase1_every), int(switch_step)
         self.base, self.width = self.blocks[0].append_base, self.blocks[0].num_experts
         if not (0 < self.base <= self.width // 2) or any(
             not m.append_mode or m.top_k != 1 or (m.append_base, m.num_experts) != (self.base, self.width)
@@ -1146,7 +1164,14 @@ class SpecialistRehearsal:
             raise ValueError("Rehearsal needs ordinary top-1 warm append with a new expert per original domain")
 
     def mixed_forward(self, model, x, y, step, *, split_block_at: int | None = None):
-        expert = rehearsal_expert(step, self.base, self.width, self.every)
+        expert = rehearsal_expert(
+            step,
+            self.base,
+            self.width,
+            self.every,
+            phase1_every=self.phase1_every,
+            switch_step=self.switch_step,
+        )
         domain = expert % self.base
         valid = y[:, 1:] != -100
         # For plain donors prefer domain-interleaved rows. For C3 use the
@@ -1669,7 +1694,7 @@ def _load_moe_branch_preserve_inactive_dtype(
         confined_shard = os.path.normcase(os.path.realpath(shard_real))
         if not confined_shard.startswith(rpfx) or os.path.dirname(confined_shard) != rbase:
             raise ValueError(f"Selective resume shard {shard_name!r} resolves outside {rbase}")
-        with safe_open(confined_shard, framework="pt", device="cpu") as f:
+        with safe_open(confined_shard, framework="pt", device="cpu", backend="pread") as f:
             for raw_key in f.keys():
                 if wm is not None:
                     if raw_key not in wm:
@@ -4601,6 +4626,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Rehearse the original specialist on every Nth visit to each domain, N >= 2.",
     )
     parser.add_argument(
+        "--orig-rehearsal-every-phase1", type=int, default=0,
+        help="Optional two-phase annealed rehearsal: phase-1 cadence N >= 2 (e.g. 2 = 50%%) before switch step (0 disables).",
+    )
+    parser.add_argument(
+        "--orig-rehearsal-switch-step", type=int, default=0,
+        help="Step at which annealed rehearsal switches from --orig-rehearsal-every-phase1 to --orig-rehearsal-every.",
+    )
+    parser.add_argument(
         "--append-ramp-steps",
         type=int,
         default=0,
@@ -5298,6 +5331,12 @@ def _validate_run_args(args: argparse.Namespace) -> None:
         problems.append("--forced-rehearsal-weight must be finite and nonnegative")
     if getattr(args, "orig_rehearsal_every", 5) < 2:
         problems.append("--orig-rehearsal-every must be >= 2")
+    p1_every = int(getattr(args, "orig_rehearsal_every_phase1", 0) or 0)
+    sw_step = int(getattr(args, "orig_rehearsal_switch_step", 0) or 0)
+    if p1_every != 0 and p1_every < 2:
+        problems.append("--orig-rehearsal-every-phase1 must be 0 or >= 2")
+    if sw_step < 0:
+        problems.append("--orig-rehearsal-switch-step must be >= 0")
     if rehearsal_weight and (
         args.train_expert is not None or getattr(args, "train_layers", None) is not None
         or getattr(args, "tune", "full") != "full" or int(getattr(args, "world_size", 1) or 1) > 1
@@ -7681,7 +7720,13 @@ def _main_body(
     if getattr(args, "forced_rehearsal_weight", 0.0):
         if ddp_active:
             raise ValueError("Forced rehearsal requires a single process")
-        rehearsal = SpecialistRehearsal(model, args.forced_rehearsal_weight, args.orig_rehearsal_every)
+        rehearsal = SpecialistRehearsal(
+            model,
+            args.forced_rehearsal_weight,
+            args.orig_rehearsal_every,
+            phase1_every=int(getattr(args, "orig_rehearsal_every_phase1", 0) or 0),
+            switch_step=int(getattr(args, "orig_rehearsal_switch_step", 0) or 0),
+        )
     if donor_lr_mult < 1.0 or growth_warmup_steps > 0:
         s3_growth_indices = resolve_growth_layer_indices(
             model,
@@ -10637,6 +10682,7 @@ def _main_body(
             "val_split_blob": bool(getattr(args, "val_split_blob", True)),
             "val_split_blob_unavailable": (val_blob_split.unavailable if val_blob_split is not None else _blob_reason),
             "optimizer_state_mb": round(optimizer.optimizer_state_bytes() / (1024 ** 2), 2),
+            "optimizer_ns_flops": int(optimizer.newton_schulz_step_flops()) if hasattr(optimizer, "newton_schulz_step_flops") else 0,
             "gpu_optimizer_state_mb": round(optimizer.optimizer_state_bytes(device.type) / (1024 ** 2), 2) if device.type != "cpu" else 0.0,
             "cpu_optimizer_state_mb": round(optimizer.optimizer_state_bytes("cpu") / (1024 ** 2), 2),
             "engram_stats": engram_telemetry,

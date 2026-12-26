@@ -343,14 +343,33 @@ class _CheckpointTensorStore:
             shard_handles: dict[str, Any] = {}
             for raw_key, shard_name in weight_map.items():
                 if shard_name not in shard_handles:
-                    shard_file = _resolve_contained_shard_path(ckpt_dir, ckpt_root, shard_name)
-                    h = safe_open(str(shard_file), framework="pt", device="cpu")
+                    import stat as _stat
+
+                    if not isinstance(shard_name, str) or shard_name in ("", ".", "..") or any(
+                        ch in shard_name for ch in ("/", "\\", ":", "\x00")
+                    ):
+                        raise ValueError(f"Unsafe shard name: {shard_name!r}")
+                    _root_base = os.path.realpath(str(ckpt_root))
+                    _root_prefix = _root_base if _root_base.endswith(os.sep) else (_root_base + os.sep)
+                    _raw_shard = os.path.join(_root_base, shard_name)
+                    _st = os.lstat(_raw_shard)
+                    _reparse = getattr(_stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+                    if _stat.S_ISLNK(_st.st_mode) or bool(getattr(_st, "st_file_attributes", 0) & _reparse):
+                        raise ValueError(f"Refusing symlink/reparse shard: {shard_name!r}")
+                    _shard_str = os.path.realpath(_raw_shard)
+                    if (
+                        not _shard_str.startswith(_root_prefix)
+                        or not os.path.normcase(_shard_str).startswith(os.path.normcase(_root_prefix))
+                        or os.path.normcase(os.path.dirname(_shard_str)) != os.path.normcase(_root_base)
+                    ):
+                        raise ValueError(f"Shard resolves outside {_root_base}: {shard_name!r}")
+                    h = safe_open(_shard_str, framework="pt", device="cpu", backend="pread")
                     shard_handles[shard_name] = h
                     self._handles.append(h)
                 clean = raw_key.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
                 self._key_map[clean] = (shard_handles[shard_name], raw_key)
         elif single_st.is_file():
-            h = safe_open(str(single_st), framework="pt", device="cpu")
+            h = safe_open(str(single_st), framework="pt", device="cpu", backend="pread")
             self._handles.append(h)
             for raw_key in h.keys():  # noqa: SIM118
                 clean = raw_key.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
@@ -2085,12 +2104,44 @@ def export_orrery_to_gguf(
                 except OSError:
                     os.replace(base_gguf, backup_base_gguf)
 
+            # Verify written temp sidecar BEFORE replacing the GGUF so corrupt exports never swap outputs.
+            _verified_tmp_sidecar: str | None = None
+            if has_sidecar and tmp_sidecar is not None and cplm_sidecar_path is not None:
+                import stat as _stat
+                from orrery.cplm_lexical import load_cplm_lexical_sidecar
+
+                _sc_root_base = os.path.realpath(str(tmp_sidecar.parent))
+                _sc_root_prefix = _sc_root_base if _sc_root_base.endswith(os.sep) else (_sc_root_base + os.sep)
+                _sc_raw = os.path.join(_sc_root_base, tmp_sidecar.name)
+                if tmp_sidecar.name in ("", ".", "..") or any(
+                    ch in tmp_sidecar.name for ch in ("/", "\\", ":", "\x00")
+                ):
+                    raise ValueError(f"Unsafe temp CPLM sidecar name: {tmp_sidecar.name!r}")
+                _sc_st = os.lstat(_sc_raw)
+                _reparse = getattr(_stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+                if _stat.S_ISLNK(_sc_st.st_mode) or bool(getattr(_sc_st, "st_file_attributes", 0) & _reparse):
+                    raise ValueError(f"Refusing symlink/reparse temp CPLM sidecar: {tmp_sidecar.name!r}")
+                _sc_real = os.path.realpath(_sc_raw)
+                if (
+                    not _sc_real.startswith(_sc_root_prefix)
+                    or not os.path.normcase(_sc_real).startswith(os.path.normcase(_sc_root_prefix))
+                    or os.path.normcase(os.path.dirname(_sc_real)) != os.path.normcase(_sc_root_base)
+                ):
+                    raise ValueError(f"Temp CPLM sidecar resolves outside {_sc_root_base}: {tmp_sidecar}")
+                load_cplm_lexical_sidecar(
+                    Path(_sc_real),
+                    expected_vocab_size=vocab_size,
+                    expected_top_k=lex_top_k_cfg,
+                    allowed_root=_sc_root_base,
+                )
+                _verified_tmp_sidecar = _sc_real
+
             os.replace(final_gguf_src, out_path)
             published_gguf = True
             if final_gguf_src in created_tmps:
                 created_tmps.remove(final_gguf_src)
-            if has_sidecar and tmp_sidecar is not None and cplm_sidecar_path is not None:
-                os.replace(tmp_sidecar, cplm_sidecar_path)
+            if _verified_tmp_sidecar is not None and tmp_sidecar is not None and cplm_sidecar_path is not None:
+                os.replace(_verified_tmp_sidecar, cplm_sidecar_path)
                 published_sidecar = True
                 if tmp_sidecar in created_tmps:
                     created_tmps.remove(tmp_sidecar)

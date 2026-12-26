@@ -226,7 +226,7 @@ def _read_json(path: Path) -> Any:
 
 def _tensor_table(path: Path) -> dict[str, tuple[tuple[int, ...], str]]:
     table: dict[str, tuple[tuple[int, ...], str]] = {}
-    with safe_open(str(path), framework="pt", device="cpu") as fh:
+    with safe_open(str(path), framework="pt", device="cpu", backend="pread") as fh:
         for key in fh.keys():
             sl = fh.get_slice(key)
             table[key] = (tuple(int(d) for d in sl.get_shape()), str(sl.get_dtype()))
@@ -294,7 +294,7 @@ def average_checkpoints(
 
     averaged: dict[str, torch.Tensor] = {}
     with contextlib.ExitStack() as stack:
-        handles = [stack.enter_context(safe_open(str(f), framework="pt", device="cpu")) for f in files]
+        handles = [stack.enter_context(safe_open(str(f), framework="pt", device="cpu", backend="pread")) for f in files]
         for key in sorted(table):
             first = handles[0].get_tensor(key)
             if not first.dtype.is_floating_point:

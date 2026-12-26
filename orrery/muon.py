@@ -2306,6 +2306,32 @@ class HybridMuonAdamW(Optimizer):
         self._total_unique_rows = int(tel.get("total_unique_rows", 0))
         self._last_unique_rows = int(tel.get("last_unique_rows", 0))
 
+    def state_bytes(self, device_type: str | None = None) -> int:
+        """Alias for `optimizer_state_bytes(device_type)` matching `SNOOOuterOptimizer.state_bytes`."""
+        return self.optimizer_state_bytes(device_type)
+
+    def newton_schulz_step_flops(self, *, steps: int | None = None, assume_syrk: bool = True) -> int:
+        """Estimate total per-step Newton-Schulz FLOPs across Muon param groups using `self.ns_mode`."""
+        total = 0
+        ns_mode = self.ns_mode if self.ns_mode in ALL_NS_MODES else "standard"
+        for grp in self.param_groups:
+            if not grp.get("use_muon", False):
+                continue
+            ns_steps = int(steps if steps is not None else grp.get("ns_steps", 5))
+            grp_mode = str(grp.get("ns_mode", ns_mode))
+            if grp_mode not in ALL_NS_MODES:
+                grp_mode = ns_mode
+            for p in grp.get("params", ()):
+                if p.ndim >= 2:
+                    total += newton_schulz_flops(
+                        int(p.shape[0]),
+                        int(p.numel() // max(1, p.shape[0])),
+                        steps=ns_steps,
+                        mode=grp_mode,
+                        assume_syrk=assume_syrk,
+                    )
+        return total
+
     def optimizer_state_bytes(self, device_type: str | None = None) -> int:
         total = 0
         for st in self.state.values():
@@ -3397,6 +3423,41 @@ class DualOptimizer:
         self._total_engram_step_ms = float(tel.get("total_engram_step_ms", 0.0))
         self._core_steps = int(tel.get("core_steps", 0))
         self._engram_steps = int(tel.get("engram_steps", 0))
+
+    def state_bytes(self, device_type: str | None = None) -> int:
+        """Alias for `optimizer_state_bytes(device_type)` matching `SNOOOuterOptimizer.state_bytes`."""
+        return self.optimizer_state_bytes(device_type)
+
+    def newton_schulz_step_flops(self, *, steps: int | None = None, assume_syrk: bool = True) -> int:
+        """Estimate total per-step Newton-Schulz FLOPs across Muon param groups in `core_optimizer`."""
+        core = self.core_optimizer
+        if core is None:
+            return 0
+        if hasattr(core, "newton_schulz_step_flops"):
+            return int(core.newton_schulz_step_flops(steps=steps, assume_syrk=assume_syrk))
+        if not hasattr(core, "param_groups"):
+            return 0
+        fallback_mode = str(getattr(core, "ns_mode", "standard"))
+        if fallback_mode not in ALL_NS_MODES:
+            fallback_mode = "standard"
+        total = 0
+        for grp in core.param_groups:
+            if not grp.get("use_muon", False):
+                continue
+            ns_steps = int(steps if steps is not None else grp.get("ns_steps", 5))
+            ns_mode = str(grp.get("ns_mode", fallback_mode))
+            if ns_mode not in ALL_NS_MODES:
+                ns_mode = fallback_mode
+            for p in grp.get("params", ()):
+                if p.ndim >= 2:
+                    total += newton_schulz_flops(
+                        int(p.shape[0]),
+                        int(p.numel() // max(1, p.shape[0])),
+                        steps=ns_steps,
+                        mode=ns_mode,
+                        assume_syrk=assume_syrk,
+                    )
+        return total
 
     def optimizer_state_bytes(self, device_type: str | None = None) -> int:
         total = 0

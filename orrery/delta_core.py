@@ -1480,3 +1480,163 @@ def upgrade_checkpoint_to_orrery_delta(
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _delta_is_reparse_or_symlink(path: str | Path) -> bool:
+    import os as _os
+    import stat as _stat
+
+    try:
+        st = _os.lstat(path)
+    except FileNotFoundError:
+        return False
+    if _stat.S_ISLNK(st.st_mode):
+        return True
+    reparse_flag = getattr(_stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    return bool(getattr(st, "st_file_attributes", 0) & reparse_flag)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Staged zero-mmap CLI operator migration wrapping `upgrade_checkpoint_to_orrery_delta`."""
+    import argparse
+    import json as _json
+    import os as _os
+    import shutil as _shutil
+
+    parser = argparse.ArgumentParser(description="Migrate an Orrery checkpoint to Orrery-Delta (staged, zero mmap).")
+    parser.add_argument("--migrate-checkpoint", type=Path, required=True, help="Source Orrery HF checkpoint directory")
+    parser.add_argument("--out", type=Path, required=True, help="New destination directory (must not overlap --migrate-checkpoint)")
+    parser.add_argument("--delta-kwargs-json", type=str, default=None, help="Optional JSON object of upgrade_model_to_orrery_delta kwargs")
+    args = parser.parse_args(argv)
+
+    src_raw = args.migrate_checkpoint
+    dst_raw = args.out
+    if _delta_is_reparse_or_symlink(src_raw):
+        raise ValueError(f"Refusing symlink/reparse source checkpoint: {src_raw}")
+    if _delta_is_reparse_or_symlink(dst_raw):
+        raise ValueError(f"Refusing symlink/reparse destination path: {dst_raw}")
+    src_res = _os.path.realpath(str(src_raw))
+    dst_res = _os.path.realpath(str(dst_raw))
+    if not _os.path.isdir(src_res):
+        raise FileNotFoundError(f"Source checkpoint directory not found: {src_raw}")
+    src_cmp = _os.path.normcase(src_res)
+    dst_cmp = _os.path.normcase(dst_res)
+    src_pref = src_cmp if src_cmp.endswith(_os.sep) else (src_cmp + _os.sep)
+    dst_pref = dst_cmp if dst_cmp.endswith(_os.sep) else (dst_cmp + _os.sep)
+    if dst_cmp == src_cmp or dst_cmp.startswith(src_pref) or src_cmp.startswith(dst_pref):
+        raise ValueError(f"Refusing in-place or overlapping migration: src={src_res}, out={dst_res}")
+    if _os.path.exists(dst_res):
+        raise FileExistsError(f"Destination already exists (refusing overwrite): {dst_res}")
+    dst_parent_base = _os.path.realpath(str(Path(dst_res).parent))
+    dst_parent_pref = dst_parent_base if dst_parent_base.endswith(_os.sep) else (dst_parent_base + _os.sep)
+    dst_name = Path(dst_res).name
+    if dst_name in ("", ".", "..") or any(ch in dst_name for ch in ("/", "\\", ":", "\x00")):
+        raise ValueError(f"Unsafe destination directory name: {dst_name!r}")
+    delta_kwargs: dict[str, Any] = {}
+    if args.delta_kwargs_json is not None:
+        parsed_kw = _json.loads(args.delta_kwargs_json)
+        if not isinstance(parsed_kw, dict):
+            raise ValueError("--delta-kwargs-json must be a JSON object")
+        delta_kwargs = parsed_kw
+
+    _os.makedirs(dst_parent_base, exist_ok=True)
+    stage_name = f".{dst_name}.tmp_delta_{_os.getpid()}"
+    stage_raw = _os.path.join(dst_parent_base, stage_name)
+    if _delta_is_reparse_or_symlink(stage_raw):
+        raise ValueError(f"Refusing symlink/reparse staging path: {stage_name!r}")
+    stage_res = _os.path.realpath(stage_raw)
+    if (
+        not stage_res.startswith(dst_parent_pref)
+        or not _os.path.normcase(stage_res).startswith(_os.path.normcase(dst_parent_pref))
+        or _os.path.normcase(_os.path.dirname(stage_res)) != _os.path.normcase(dst_parent_base)
+    ):
+        raise ValueError(f"Staging directory resolves outside {dst_parent_base}")
+    if _os.path.exists(stage_res):
+        raise FileExistsError(f"Staging directory already exists: {stage_res}")
+
+    try:
+        import importlib
+
+        model_cls = (
+            importlib.import_module(".modeling_orrery", __package__).OrreryForCausalLM
+            if __package__
+            else importlib.import_module("modeling_orrery").OrreryForCausalLM
+        )
+
+        class _NoMmapModelLoader:
+            @staticmethod
+            def from_pretrained(p, **kw):
+                kw.setdefault("disable_mmap", True)
+                return model_cls.from_pretrained(p, **kw)
+
+        _upgraded, info = upgrade_checkpoint_to_orrery_delta(
+            Path(src_res), Path(stage_res), model_cls=_NoMmapModelLoader, **delta_kwargs
+        )
+        file_hashes: dict[str, str] = {}
+        stage_pref = stage_res if stage_res.endswith(_os.sep) else (stage_res + _os.sep)
+        for entry in sorted(_os.listdir(stage_res)):
+            if entry in (".", "..") or any(ch in entry for ch in ("/", "\\", ":", "\x00")):
+                continue
+            ep_raw = _os.path.join(stage_res, entry)
+            if _delta_is_reparse_or_symlink(ep_raw):
+                raise ValueError(f"Refusing symlink/reparse staged artifact: {entry!r}")
+            ep_res = _os.path.realpath(ep_raw)
+            if (
+                not ep_res.startswith(stage_pref)
+                or not _os.path.normcase(ep_res).startswith(_os.path.normcase(stage_pref))
+                or not _os.path.isfile(ep_res)
+            ):
+                continue
+            h = hashlib.sha256()
+            flags = _os.O_RDONLY | getattr(_os, "O_BINARY", 0) | getattr(_os, "O_NOFOLLOW", 0)
+            fd = _os.open(ep_res, flags)
+            try:
+                with _os.fdopen(fd, "rb") as fh:
+                    fd = -1
+                    for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                        h.update(chunk)
+            finally:
+                if fd >= 0:
+                    _os.close(fd)
+            file_hashes[entry] = h.hexdigest()
+
+        manifest = {
+            "schema": "orrery-delta-migration-v1",
+            "src_dir": src_res,
+            "dst_dir": dst_res,
+            "src_params": info["src_params"],
+            "dst_params": info["dst_params"],
+            "files_sha256": file_hashes,
+        }
+        m_raw = _os.path.join(stage_res, "delta_migration_manifest.json")
+        if _delta_is_reparse_or_symlink(m_raw):
+            raise ValueError("Refusing symlink/reparse migration manifest")
+        m_res = _os.path.realpath(m_raw)
+        if (
+            not m_res.startswith(stage_pref)
+            or not _os.path.normcase(m_res).startswith(_os.path.normcase(stage_pref))
+            or _os.path.normcase(_os.path.dirname(m_res)) != _os.path.normcase(stage_res)
+        ):
+            raise ValueError(f"Migration manifest resolves outside {stage_res}")
+        wflags = _os.O_WRONLY | _os.O_CREAT | _os.O_EXCL | getattr(_os, "O_BINARY", 0) | getattr(_os, "O_NOFOLLOW", 0)
+        wfd = _os.open(m_res, wflags, 0o600)
+        try:
+            with _os.fdopen(wfd, "w", encoding="utf-8", newline="\n") as mfh:
+                wfd = -1
+                mfh.write(_json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+                mfh.flush()
+                _os.fsync(mfh.fileno())
+        finally:
+            if wfd >= 0:
+                _os.close(wfd)
+        _os.replace(stage_res, dst_res)
+        print(_json.dumps(manifest, indent=2, sort_keys=True))
+        return 0
+    except BaseException:
+        if _os.path.exists(stage_res):
+            _shutil.rmtree(stage_res, ignore_errors=True)
+        raise
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
