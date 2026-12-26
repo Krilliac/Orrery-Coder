@@ -903,7 +903,7 @@ def _validate_export_receipt_files(receipt: object, directory: Path) -> dict[str
 def _verify_exported_weights_match_model(directory: Path, model: object, receipt_files: dict[str, str]) -> None:
     """Authenticate on-disk safetensors weights against the live model (zero-``mmap``, streaming)."""
     from orrery.cplm_lexical import _assert_no_symlink_or_reparse_chain
-    from orrery.modeling_orrery import _ST_DTYPE_TO_TORCH_MAP
+    from orrery.modeling_orrery import _ST_DTYPE_TO_TORCH_MAP, unfuse_projection_state_dict
 
     if model is None or not hasattr(model, "state_dict"):
         raise ValueError(f"Cannot authenticate existing export weights without live model state: {directory}")
@@ -949,6 +949,12 @@ def _verify_exported_weights_match_model(directory: Path, model: object, receipt
 
     raw_model = unwrap_compiled_model(model)
     live_state = extract_clean_model_state_dict(model, to_cpu=False)
+    raw_cfg = getattr(raw_model, "config", None)
+    if raw_cfg is not None and any(
+        k.endswith(".mixer.qkv_proj.weight") or k.endswith(".gate_up_proj.weight")
+        for k in live_state
+    ):
+        live_state = unfuse_projection_state_dict(live_state, raw_cfg)
     tied_lm_head = False
     if (
         getattr(getattr(raw_model, "config", None), "tie_word_embeddings", True)

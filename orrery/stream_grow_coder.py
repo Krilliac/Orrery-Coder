@@ -698,7 +698,7 @@ def stream_grow(src: Path, dst: Path, *, num_experts=5, top_k=2, engram_buckets=
 
 def stream_append_experts(src: Path, dst: Path, *, num_experts: int,
                           chunk_bytes=8*1024**2, shard_bytes=256*1024**2,
-                          seed=17, expert_init_noise=1e-3):
+                          seed=17, expert_init_noise=1e-3, warm_append=None):
     """Stream-append zero-down-proj experts onto an existing MoE (N -> M, M > N) in bounded RAM."""
     src, dst = Path(src).resolve(strict=True), Path(dst).absolute()
     if dst.exists() or src == dst.resolve():
@@ -716,6 +716,16 @@ def stream_append_experts(src: Path, dst: Path, *, num_experts: int,
     for key in ("num_hidden_layers", "transformers_version", "_name_or_path"):
         config.pop(key, None)
     config["num_experts"] = num_experts
+    if config.get("warm_append_mode") is not None:
+        if config.get("warm_append_progress", 0.0) != 1.0:
+            raise ValueError("Finish the previous append first")
+        for key in ("warm_append_mode", "warm_append_base", "warm_append_progress"):
+            config.pop(key, None)
+    if warm_append is not None:
+        if warm_append not in ("A1", "A2") or config.get("moe_use_domain_posterior_router", False):
+            raise ValueError("Warm append supports A1/A2 on pre-C3 MoEs")
+        expert_init_noise = 0.0
+        config.update(warm_append_mode=warm_append, warm_append_base=old.num_experts, warm_append_progress=0.0)
     new = OrreryConfig(**config)
     return _execute_stream_write(
         src, dst, old, new,
@@ -987,7 +997,10 @@ def main(argv=None):
     parser.add_argument("--shard-mib", type=int, default=256)
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--expert-init-noise", type=float, default=1e-3)
+    parser.add_argument("--warm-append", choices=("A1", "A2"), help="Zero-noise append with donor-width initial routing")
     args = parser.parse_args(argv)
+    if args.warm_append and not args.append_experts:
+        parser.error("--warm-append requires --append-experts")
     selected_modes = (
         int(bool(args.append_experts))
         + int(args.grow_depth is not None)
@@ -1034,7 +1047,7 @@ def main(argv=None):
         result = stream_append_experts(
             args.src, args.dst, num_experts=args.num_experts,
             chunk_bytes=args.chunk_mib*1024**2, shard_bytes=args.shard_mib*1024**2,
-            seed=args.seed, expert_init_noise=args.expert_init_noise,
+            seed=args.seed, warm_append=args.warm_append, expert_init_noise=args.expert_init_noise,
         )
     else:
         dt_map = {"preserve": None, "bf16": "BF16", "f16": "F16", "f32": "F32"}

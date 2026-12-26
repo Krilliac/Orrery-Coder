@@ -1219,6 +1219,61 @@ def peek_s3_resume_unfrozen(
     return saved_step > int(growth_warmup_steps)
 
 
+def validate_warm_append_ramp(
+    ramp_steps: int,
+    *,
+    warm_append_mode: str | None,
+    warm_append_progress: float,
+    train_expert: int | None,
+) -> None:
+    """Validate ``--append-ramp-steps`` against the model's warm-append state and routing mode."""
+    if ramp_steps < 0 or (ramp_steps and (not warm_append_mode or train_expert is not None)):
+        raise ValueError("--append-ramp-steps needs a warm append and ordinary routing")
+    if warm_append_mode and warm_append_progress < 1.0 and not ramp_steps and train_expert is None:
+        raise ValueError("Set --append-ramp-steps to open appended experts")
+
+
+def resolve_warm_append_origin(
+    *,
+    start_step: int,
+    ramp_steps: int,
+    saved_progress: float,
+    resumed_extra: dict[str, Any] | None = None,
+) -> tuple[int, float, int]:
+    """Return ``(origin_step, origin_progress, denom_steps)`` without double-counting on resume."""
+    if (
+        isinstance(resumed_extra, dict)
+        and "warm_append_origin_step" in resumed_extra
+        and "warm_append_origin_progress" in resumed_extra
+    ):
+        origin_step = int(resumed_extra["warm_append_origin_step"])
+        origin_progress = float(resumed_extra["warm_append_origin_progress"])
+        denom = max(1, int(ramp_steps))
+        return origin_step, origin_progress, denom
+    if start_step > 0:
+        # Legacy .pt state without origin metadata: continue smoothly from start_step / saved_progress.
+        denom = max(1, int(ramp_steps) - int(start_step)) if int(ramp_steps) > int(start_step) else 1
+        return int(start_step), float(saved_progress), denom
+    return 0, float(saved_progress), max(1, int(ramp_steps))
+
+
+def compute_warm_append_progress(
+    completed_steps: int,
+    *,
+    ramp_steps: int,
+    origin_step: int = 0,
+    origin_progress: float = 0.0,
+) -> float:
+    """Compute bounded warm-append progress ``p in [0.0, 1.0]`` from ``origin_step``/``origin_progress``."""
+    if ramp_steps <= 0:
+        raise ValueError(f"ramp_steps must be > 0, got {ramp_steps}")
+    if not (math.isfinite(origin_progress) and 0.0 <= origin_progress <= 1.0):
+        raise ValueError(f"origin_progress must be finite and in [0, 1], got {origin_progress!r}")
+    elapsed = max(0, int(completed_steps) - int(origin_step))
+    frac = min(1.0, elapsed / float(ramp_steps))
+    return min(1.0, origin_progress + (1.0 - origin_progress) * frac)
+
+
 def unfreeze_donor_and_rebuild_optimizer(
     model: torch.nn.Module,
     optimizer: Any,
@@ -4396,6 +4451,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "by M (0 < M <= 1.0; e.g. 0.35) while keeping growth layers at 1.0x.",
     )
     parser.add_argument(
+        "--append-ramp-steps",
+        type=int,
+        default=0,
+        help="Steps to open a warm append during ordinary router training",
+    )
+    parser.add_argument(
         "--growth-warmup-steps",
         type=int,
         default=0,
@@ -7048,6 +7109,34 @@ def _main_body(
     resolved_train_layers: list[int] | None = None
     donor_lr_mult = float(getattr(args, "donor_lr_mult", 1.0))
     growth_warmup_steps = int(getattr(args, "growth_warmup_steps", 0) or 0)
+    ramp = int(getattr(args, "append_ramp_steps", 0) or 0)
+    ramp_mode = getattr(cfg, "warm_append_mode", None)
+    ramp_start = float(getattr(cfg, "warm_append_progress", 0.0) or 0.0)
+    validate_warm_append_ramp(
+        ramp,
+        warm_append_mode=ramp_mode,
+        warm_append_progress=ramp_start,
+        train_expert=args.train_expert,
+    )
+    ramp_blocks = [m for m in model.modules() if getattr(m, "append_mode", None)] if ramp else []
+    ramp_origin_step, ramp_origin_progress, ramp_denom = (
+        resolve_warm_append_origin(start_step=0, ramp_steps=ramp, saved_progress=ramp_start)
+        if ramp
+        else (0, ramp_start, 1)
+    )
+
+    def set_append_progress(completed: int) -> None:
+        p = compute_warm_append_progress(
+            completed,
+            ramp_steps=ramp_denom,
+            origin_step=ramp_origin_step,
+            origin_progress=ramp_origin_progress,
+        )
+        cfg.warm_append_progress = p
+        for block in ramp_blocks:
+            if block.append_progress != p:
+                block.append_progress = p
+
     s3_growth_indices: list[int] | None = None
     s3_donor_param_ids: set[int] = set()
     s3_frozen_donor_params: list[torch.nn.Parameter] = []
@@ -7117,6 +7206,11 @@ def _main_body(
         elif args.tune == "solo-safe-c3":
             from orrery.sparse_adapters import configure_solo_safe_c3
 
+            if not (
+                getattr(cfg, "moe_use_domain_posterior_router", False)
+                or getattr(cfg, "moe_ordinary_shared_adapter_rank", 0)
+            ):
+                raise ValueError("Run python -m orrery.retrofit_solo_safe_c3 before --resume --tune solo-safe-c3")
             sparse_counts = configure_solo_safe_c3(model)
             mode_label = "Solo-safe C3 ordinary-dispatch calibration mode"
             # Note: SR-BF16 is applied once after device placement (avoids double-calling apply_sr_bf16_weights).
@@ -7757,6 +7851,16 @@ def _main_body(
         "train_layers": resolved_train_layers,
         "donor_lr_mult": donor_lr_mult,
         "growth_warmup_steps": growth_warmup_steps,
+        **(
+            {
+                "append_ramp_steps": ramp,
+                "append_mode": ramp_mode,
+                "append_base": cfg.warm_append_base,
+                "append_start": ramp_start,
+            }
+            if ramp_mode
+            else {}
+        ),
         **({"tune": args.tune} if getattr(args, "tune", "full") != "full" else {}),
         "seed": args.seed,
         "architecture": {
@@ -8060,6 +8164,13 @@ def _main_body(
                 run_config["end_step"] = args.steps
             extra = resumed.get("extra") or {}
             resumed_extra = dict(extra)
+            if ramp:
+                ramp_origin_step, ramp_origin_progress, ramp_denom = resolve_warm_append_origin(
+                    start_step=start_step,
+                    ramp_steps=ramp,
+                    saved_progress=ramp_start,
+                    resumed_extra=resumed_extra,
+                )
             non_pad_tokens = int(extra.get("non_pad_tokens", tokens_seen))
             resumed_nonfinite_skipped = int(extra.get("nonfinite_skipped_total", 0))
             if isinstance(extra.get("resume_global_tokens"), dict):
@@ -8638,6 +8749,8 @@ def _main_body(
         last_eval_train_s = 0.0
         last_eval_step = start_step
         seq_warmup_steps = int(round(planned_steps * args.seq_warmup_frac))
+        if ramp:
+            set_append_progress(start_step)
         model.train()
 
         # Cold compile vs warm throughput tracking
@@ -8804,6 +8917,14 @@ def _main_body(
                                 **(
                                     {"s3_donor_unfrozen": bool(not s3_warmup_active)}
                                     if (donor_lr_mult < 1.0 or growth_warmup_steps > 0)
+                                    else {}
+                                ),
+                                **(
+                                    {
+                                        "warm_append_origin_step": int(ramp_origin_step),
+                                        "warm_append_origin_progress": float(ramp_origin_progress),
+                                    }
+                                    if (ramp_mode and ramp > 0)
                                     else {}
                                 ),
                                 **({"resume_global_tokens": resume_gt_record} if resume_gt_record is not None else {}),
@@ -9426,6 +9547,8 @@ def _main_body(
                 # published, so an interrupt in between saves nothing rather than new weights under the old label.
                 new_loader_state = shard_loader.state_dict() if shard_loader is not None else None
                 steps_completed = step + 1
+                if ramp:
+                    set_append_progress(steps_completed)
                 worker_loader_step = steps_completed
                 boundary_tokens = tokens_seen
                 boundary_non_pad = non_pad_tokens

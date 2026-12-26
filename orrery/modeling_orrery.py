@@ -2781,6 +2781,59 @@ def _expert_fp8_pad_align(expert: nn.Module, device_type: str) -> int:
     return align
 
 
+def warm_router_logits(router: nn.Module, x: torch.Tensor, base: int, progress: float) -> torch.Tensor:
+    """Keep the donor GEMM dimensions at the exact endpoint, including its reduction order."""
+    if progress == 0.0:
+        return torch.cat(
+            (F.linear(x, router.weight[:base]), F.linear(x, router.weight[base:])),
+            dim=-1,
+        )
+    return router(x)
+
+
+def warm_topk(
+    logits: torch.Tensor,
+    selection_bias: torch.Tensor | None,
+    k: int,
+    base: int,
+    mode: str,
+    progress: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """FP32 ordinary dispatch. Keep selection bias out of the mixture coefficients."""
+    if not (
+        mode in ("A1", "A2")
+        and 1 <= k <= base < logits.size(-1)
+        and 0.0 <= progress <= 1.0
+        and logits.dtype == torch.float32
+    ):
+        raise ValueError("Invalid warm append configuration")
+    old, new = logits[:, :base], logits[:, base:]
+    # A1 uses -80 at step 0. A2 multiplies the new partition function by p.
+    # Both have a structural endpoint guard, independent of finite-bias underflow.
+    if mode == "A1":
+        new = new - 80.0 * (1.0 - progress)
+    elif progress > 0.0:
+        new = new + math.log(progress)
+    z = old.contiguous() if progress == 0.0 else torch.cat((old, new), dim=-1)
+    probs = F.softmax(z, dim=-1)
+    if selection_bias is None:
+        vals, idx = torch.topk(probs, k, dim=-1)
+    else:
+        idx = torch.topk(probs + selection_bias[: z.size(-1)].float(), k, dim=-1).indices
+        vals = probs.gather(-1, idx)
+    if k > 1:
+        vals = vals / vals.sum(dim=-1, keepdim=True).clamp(min=1e-9)
+    if progress == 0.0:
+        probs = F.pad(probs, (0, logits.size(-1) - base))
+        if mode == "A2" and torch.is_grad_enabled():
+            # Surrogate leakage of donor mass. Subtract BEFORE adding to avoid roundoff.
+            # Detach old logits and values so this term trains only through the new scores.
+            full = F.softmax(torch.cat((old.detach(), new), dim=-1), dim=-1)
+            mass = full[:, base:].sum(-1, keepdim=True)
+            vals = vals - vals.detach() * (mass - mass.detach())
+    return probs, vals, idx
+
+
 class FlexOlmoMoEFFN(nn.Module):
     """Modular Expert FFN supporting zero-sync Branch-Train-Mix / FlexOlmo training.
 
@@ -2801,6 +2854,16 @@ class FlexOlmoMoEFFN(nn.Module):
             raise ValueError(f"router_bias_mode must be one of {ROUTER_BIAS_MODES}, got {rb_mode!r}")
         self.router_bias_mode: str = rb_mode
         self.moe_dispatch_mode: str = "segmented"
+        self.append_mode = getattr(config, "warm_append_mode", None)
+        self.append_base = int(getattr(config, "warm_append_base", 0) or 0)
+        self.append_progress = float(getattr(config, "warm_append_progress", 0.0) or 0.0)
+        if self.append_mode is not None and not (
+            self.append_mode in ("A1", "A2")
+            and 1 <= self.top_k <= self.append_base < self.num_experts
+            and math.isfinite(self.append_progress)
+            and 0.0 <= self.append_progress <= 1.0
+        ):
+            raise ValueError("Invalid warm append metadata")
 
         if self.num_experts == 1:
             ffn_cls = ReLU2FFN if getattr(config, "mlp_act", "swiglu") == "relu2" else SwiGLUFFN
@@ -3006,7 +3069,16 @@ class FlexOlmoMoEFFN(nn.Module):
             if (torch.is_autocast_enabled(flat.device.type) or flat.dtype == self.router.weight.dtype)
             else flat.to(self.router.weight.dtype)
         )
-        logits = self.router(router_in)
+        warm = (
+            self.append_mode is not None
+            and self.append_progress < 1.0
+            and self._active_branch_expert is None
+        )
+        logits = (
+            warm_router_logits(self.router, router_in, self.append_base, self.append_progress)
+            if warm
+            else self.router(router_in)
+        )
         logits_f32 = logits.float()
         # Wave-13 Lane 06 C3: domain-posterior router bias + temperature apply ONLY on ordinary dispatch.
         if (
@@ -3033,16 +3105,26 @@ class FlexOlmoMoEFFN(nn.Module):
             and prev_router_logits.shape == logits_f32.shape
         ):
             logits_f32 = logits_f32 + self.hero_alpha.float() * prev_router_logits.float()
-        probs = F.softmax(logits_f32, dim=-1)
-        if self.exp_probs_b is not None:
-            # Match llama.cpp glm4moe semantics: bias shifts top-k selection only; unbiased probs weight experts.
-            selection_probs = probs + self.exp_probs_b.float()
-            topk_idx = torch.topk(selection_probs, self.top_k, dim=-1).indices
-            topk_vals = torch.gather(probs, dim=-1, index=topk_idx)
+        if warm:
+            probs, topk_vals, topk_idx = warm_topk(
+                logits_f32,
+                self.exp_probs_b,
+                self.top_k,
+                self.append_base,
+                self.append_mode,
+                self.append_progress,
+            )
         else:
-            topk_vals, topk_idx = torch.topk(probs, self.top_k, dim=-1)
-        if self.top_k > 1:
-            topk_vals = topk_vals / topk_vals.sum(dim=-1, keepdim=True).clamp(min=1e-9)
+            probs = F.softmax(logits_f32, dim=-1)
+            if self.exp_probs_b is not None:
+                # Match llama.cpp glm4moe semantics: bias shifts top-k selection only; unbiased probs weight experts.
+                selection_probs = probs + self.exp_probs_b.float()
+                topk_idx = torch.topk(selection_probs, self.top_k, dim=-1).indices
+                topk_vals = torch.gather(probs, dim=-1, index=topk_idx)
+            else:
+                topk_vals, topk_idx = torch.topk(probs, self.top_k, dim=-1)
+            if self.top_k > 1:
+                topk_vals = topk_vals / topk_vals.sum(dim=-1, keepdim=True).clamp(min=1e-9)
         topk_vals = topk_vals.to(x.dtype)
 
         if self._active_branch_expert is not None:
@@ -5265,10 +5347,13 @@ def _save_pretrained_with_unloaded_experts(model: Any, save_directory: Any, **kw
         new_shard_names_norm = {os.path.normcase(final_p.name) for _tmp_p, final_p in staged_shards}
         obsolete_shards: list[Path] = []
         obsolete_seen: set[str] = set()
-        _sharded_re = _re.compile(r"^model-\d{5}-of-\d{5}\.safetensors$", _re.IGNORECASE)
+        _sharded_re = _re.compile(
+            r"^(?:model-([0-9]{5})-of-([0-9]{5})\.safetensors|pytorch_model-([0-9]{5})-of-([0-9]{5})\.bin)$",
+            _re.ASCII | _re.IGNORECASE,
+        )
         _max_old_idx_bytes = 16 * 1024 * 1024
 
-        def _add_obsolete(name: str) -> None:
+        def _is_owned_checkpoint_shard_name(name: str) -> bool:
             if (
                 not name
                 or "\x00" in name
@@ -5277,6 +5362,25 @@ def _save_pretrained_with_unloaded_experts(model: Any, save_directory: Any, **kw
                 or ":" in name
                 or name in (".", "..")
             ):
+                return False
+            low = name.lower()
+            if low.endswith(".cplm.safetensors"):
+                return False
+            if low in ("model.safetensors", "pytorch_model.bin"):
+                return True
+            match = _sharded_re.fullmatch(name)
+            if match is None:
+                return False
+            idx_s, tot_s = (
+                (match.group(1), match.group(2))
+                if match.group(1) is not None
+                else (match.group(3), match.group(4))
+            )
+            idx_i, tot_i = int(idx_s), int(tot_s)
+            return 1 <= idx_i <= tot_i <= 99999
+
+        def _add_obsolete(name: str) -> None:
+            if not _is_owned_checkpoint_shard_name(name):
                 return
             snorm = os.path.normcase(name)
             if snorm in new_shard_names_norm or snorm in obsolete_seen:
@@ -5293,34 +5397,39 @@ def _save_pretrained_with_unloaded_experts(model: Any, save_directory: Any, **kw
                 obsolete_seen.add(snorm)
                 obsolete_shards.append(cand)
 
-        if not stale_idx.is_symlink() and stale_idx.is_file():
+        if os.path.lexists(str(stale_idx)):
             try:
                 _assert_no_symlink_or_reparse_chain(stale_idx, label="existing checkpoint index")
-                real_stale_idx = os.path.normcase(os.path.realpath(str(stale_idx)))
-                if real_stale_idx.startswith(out_prefix) and os.path.dirname(real_stale_idx) == out_root_real:
-                    ifd = os.open(real_stale_idx, rd_flags)
-                    try:
-                        if _stat.S_ISREG(os.fstat(ifd).st_mode):
-                            with os.fdopen(ifd, "rb") as ifh:
-                                ifd = -1
-                                raw_old_idx = ifh.read(_max_old_idx_bytes + 1)
-                            if len(raw_old_idx) <= _max_old_idx_bytes:
-                                old_idx_obj = json.loads(raw_old_idx.decode("utf-8"))
-                                old_wm = old_idx_obj.get("weight_map") if isinstance(old_idx_obj, dict) else None
-                                if isinstance(old_wm, dict):
-                                    for old_sn in old_wm.values():
-                                        if isinstance(old_sn, str):
-                                            _add_obsolete(old_sn)
-                    finally:
-                        if ifd >= 0:
-                            os.close(ifd)
+                if stale_idx.is_file():
+                    real_stale_idx = os.path.normcase(os.path.realpath(str(stale_idx)))
+                    if real_stale_idx.startswith(out_prefix) and os.path.dirname(real_stale_idx) == out_root_real:
+                        ifd = os.open(real_stale_idx, rd_flags)
+                        try:
+                            if _stat.S_ISREG(os.fstat(ifd).st_mode):
+                                with os.fdopen(ifd, "rb") as ifh:
+                                    ifd = -1
+                                    raw_old_idx = ifh.read(_max_old_idx_bytes + 1)
+                                if len(raw_old_idx) <= _max_old_idx_bytes:
+                                    old_idx_obj = json.loads(raw_old_idx.decode("utf-8"))
+                                    old_wm = old_idx_obj.get("weight_map") if isinstance(old_idx_obj, dict) else None
+                                    if isinstance(old_wm, dict):
+                                        for old_sn in old_wm.values():
+                                            if isinstance(old_sn, str):
+                                                _add_obsolete(old_sn)
+                        finally:
+                            if ifd >= 0:
+                                os.close(ifd)
             except (OSError, UnicodeDecodeError, ValueError):
                 pass
         for existing in out_dir.iterdir():
             if not existing.is_symlink() and existing.is_file() and _sharded_re.fullmatch(existing.name):
                 _add_obsolete(existing.name)
 
-        cfg_paths = [out_dir / "config.json", out_dir / "generation_config.json"]
+        gen_cfg = getattr(model, "generation_config", None)
+        has_gen_writer = gen_cfg is not None and hasattr(gen_cfg, "save_pretrained")
+        cfg_paths = [out_dir / "config.json"]
+        if has_gen_writer:
+            cfg_paths.append(out_dir / "generation_config.json")
         for _tmp_p, final_p in staged_shards:
             _backup_existing(final_p)
         if staged_index is not None:
@@ -5354,29 +5463,33 @@ def _save_pretrained_with_unloaded_experts(model: Any, save_directory: Any, **kw
                 stale_idx.unlink()
 
         for obs_p in obsolete_shards:
-            if os.path.normcase(obs_p.name) in new_shard_names_norm:
+            if (
+                not _is_owned_checkpoint_shard_name(obs_p.name)
+                or os.path.normcase(obs_p.name) in new_shard_names_norm
+            ):
+                continue
+            try:
+                _assert_no_symlink_or_reparse_chain(obs_p, label="obsolete checkpoint shard")
+            except ValueError:
                 continue
             real_unlink = os.path.normcase(os.path.realpath(str(obs_p)))
             if (
                 real_unlink.startswith(out_prefix)
                 and os.path.dirname(real_unlink) == out_root_real
+                and _is_owned_checkpoint_shard_name(os.path.basename(real_unlink))
                 and os.path.isfile(real_unlink)
             ):
                 os.unlink(real_unlink)
 
-        model.config.save_pretrained(out_dir)
+        # Pre-enroll previously absent config destinations before calling writers so any
+        # mid-write exception cleans up newly created partial config files during rollback.
         for cfg_p in cfg_paths:
-            if cfg_p.exists() and os.path.normcase(str(cfg_p)) not in backed_up_paths_norm:
+            if os.path.normcase(str(cfg_p)) not in backed_up_paths_norm and cfg_p not in committed_new:
                 committed_new.append(cfg_p)
+        model.config.save_pretrained(out_dir)
         gen_cfg = getattr(model, "generation_config", None)
         if gen_cfg is not None and hasattr(gen_cfg, "save_pretrained"):
             gen_cfg.save_pretrained(out_dir)
-            if (
-                cfg_paths[1].exists()
-                and os.path.normcase(str(cfg_paths[1])) not in backed_up_paths_norm
-                and cfg_paths[1] not in committed_new
-            ):
-                committed_new.append(cfg_paths[1])
     except BaseException:
         for dst, bak in reversed(backups):
             try:
@@ -5386,7 +5499,7 @@ def _save_pretrained_with_unloaded_experts(model: Any, save_directory: Any, **kw
                 pass
         for new_p in reversed(committed_new):
             try:
-                if new_p.exists():
+                if os.path.lexists(str(new_p)) and (os.path.islink(str(new_p)) or not os.path.isdir(str(new_p))):
                     new_p.unlink()
             except OSError:
                 pass
