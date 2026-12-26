@@ -6130,6 +6130,10 @@ class CPLMPointerHead(nn.Module):
         self.use_support_tilt = bool(getattr(config, "cplm_use_support_tilt", False))
         self.use_novel_lexical_mem = bool(getattr(config, "cplm_use_novel_lexical_mem", False))
         self.use_dirichlet_backoff = bool(getattr(config, "cplm_use_dirichlet_backoff", False))
+        self.use_mkn_backoff = bool(getattr(config, "cplm_use_mkn_backoff", False))
+        self.use_skip_bigram = bool(getattr(config, "cplm_use_skip_bigram", False))
+        self.use_rich_lex_gate = bool(getattr(config, "cplm_use_rich_lex_gate", False))
+        self.use_subword_morphology = bool(getattr(config, "cplm_use_subword_morphology", False))
         self.lexical_top_k = int(getattr(config, "cplm_lexical_top_k", 32))
         if self.use_uncertainty_gate and not self.use_induction:
             raise ValueError("cplm_use_uncertainty_gate=True requires cplm_use_induction=True.")
@@ -6141,6 +6145,28 @@ class CPLMPointerHead(nn.Module):
             raise ValueError(
                 "cplm_use_dirichlet_backoff=True requires cplm_use_novel_lexical_mem=True, "
                 "cplm_use_uncertainty_gate=True, and cplm_use_induction=True."
+            )
+        if self.use_mkn_backoff:
+            if self.use_dirichlet_backoff:
+                raise ValueError("cplm_use_mkn_backoff=True is mutually exclusive with cplm_use_dirichlet_backoff=True.")
+            if not (self.use_novel_lexical_mem and self.use_uncertainty_gate and self.use_induction):
+                raise ValueError(
+                    "cplm_use_mkn_backoff=True requires cplm_use_novel_lexical_mem=True, "
+                    "cplm_use_uncertainty_gate=True, and cplm_use_induction=True."
+                )
+        if self.use_skip_bigram and not (self.use_novel_lexical_mem and self.use_uncertainty_gate and self.use_induction):
+            raise ValueError(
+                "cplm_use_skip_bigram=True requires cplm_use_novel_lexical_mem=True, "
+                "cplm_use_uncertainty_gate=True, and cplm_use_induction=True."
+            )
+        if self.use_rich_lex_gate and not (self.use_novel_lexical_mem and self.use_uncertainty_gate and self.use_induction):
+            raise ValueError(
+                "cplm_use_rich_lex_gate=True requires cplm_use_novel_lexical_mem=True, "
+                "cplm_use_uncertainty_gate=True, and cplm_use_induction=True."
+            )
+        if self.use_subword_morphology and not (self.use_uncertainty_gate and self.use_induction):
+            raise ValueError(
+                "cplm_use_subword_morphology=True requires cplm_use_uncertainty_gate=True and cplm_use_induction=True."
             )
         self.query_tile_size = int(getattr(config, "cplm_query_tile_size", 256))
         self.vocab_chunk_size = int(getattr(config, "cplm_vocab_chunk_size", 4096))
@@ -6233,29 +6259,64 @@ class CPLMPointerHead(nn.Module):
             self.support_tilt_proj = None
 
         if self.use_novel_lexical_mem:
-            lex_gate_in = self.NUM_GATE_FEATURES + (6 if self.use_dirichlet_backoff else 4)
+            from orrery.cplm_lexical import cplm_novel_lex_gate_in_features
+
+            lex_gate_in = cplm_novel_lex_gate_in_features(
+                use_dirichlet_backoff=self.use_dirichlet_backoff,
+                use_mkn_backoff=self.use_mkn_backoff,
+                use_skip_bigram=self.use_skip_bigram,
+                use_rich_lex_gate=self.use_rich_lex_gate,
+            )
             self.novel_lex_gate_proj: _ZeroInitLinear | None = _ZeroInitLinear(lex_gate_in, 1, bias=True)
             self.novel_lex_gate_proj.weight._no_weight_decay = True
             if self.novel_lex_gate_proj.bias is not None:
                 self.novel_lex_gate_proj.bias._no_weight_decay = True
             if self.use_dirichlet_backoff:
-                self.raw_dirichlet_tau: nn.Parameter | None = nn.Parameter(torch.tensor(math.log(math.expm1(6.0))))
-                self.raw_count_gamma: nn.Parameter | None = nn.Parameter(torch.tensor(2.5))
+                self.raw_dirichlet_tau: nn.Parameter | None = nn.Parameter(torch.tensor(math.log(math.expm1(6.0)), dtype=torch.float32))
+                self.raw_count_gamma: nn.Parameter | None = nn.Parameter(torch.tensor(2.5, dtype=torch.float32))
                 self.raw_dirichlet_tau._no_weight_decay = True
                 self.raw_count_gamma._no_weight_decay = True
             else:
                 self.raw_dirichlet_tau = None
                 self.raw_count_gamma = None
+            if self.use_skip_bigram and self.use_dirichlet_backoff:
+                self.raw_skip_tau: nn.Parameter | None = nn.Parameter(torch.tensor(math.log(math.expm1(10.0)), dtype=torch.float32))
+                self.raw_skip_tau._no_weight_decay = True
+                self.raw_beta_skip: nn.Parameter | None = None
+            elif self.use_skip_bigram:
+                self.raw_skip_tau = None
+                self.raw_beta_skip = nn.Parameter(torch.tensor(math.log(math.expm1(0.5)), dtype=torch.float32))
+                self.raw_beta_skip._no_weight_decay = True
+            else:
+                self.raw_skip_tau = None
+                self.raw_beta_skip = None
             self.register_buffer("lex_uni_keys", torch.empty(0, dtype=torch.int64), persistent=True)
             self.register_buffer("lex_uni_ids", torch.empty((0, self.lexical_top_k), dtype=torch.int32), persistent=True)
             self.register_buffer("lex_uni_cnts", torch.empty((0, self.lexical_top_k), dtype=torch.float32), persistent=True)
             self.register_buffer("lex_bi_keys", torch.empty(0, dtype=torch.int64), persistent=True)
             self.register_buffer("lex_bi_ids", torch.empty((0, self.lexical_top_k), dtype=torch.int32), persistent=True)
             self.register_buffer("lex_bi_cnts", torch.empty((0, self.lexical_top_k), dtype=torch.float32), persistent=True)
+            if self.use_skip_bigram:
+                self.register_buffer("lex_skip_keys", torch.empty(0, dtype=torch.int64), persistent=True)
+                self.register_buffer("lex_skip_ids", torch.empty((0, self.lexical_top_k), dtype=torch.int32), persistent=True)
+                self.register_buffer("lex_skip_cnts", torch.empty((0, self.lexical_top_k), dtype=torch.float32), persistent=True)
         else:
             self.novel_lex_gate_proj = None
             self.raw_dirichlet_tau = None
             self.raw_count_gamma = None
+            self.raw_skip_tau = None
+            self.raw_beta_skip = None
+
+        if self.use_subword_morphology:
+            self.morph_gate_proj: _ZeroInitLinear | None = _ZeroInitLinear(self.NUM_GATE_FEATURES + 4, 1, bias=True)
+            self.morph_gate_proj.weight._no_weight_decay = True
+            if self.morph_gate_proj.bias is not None:
+                self.morph_gate_proj.bias._no_weight_decay = True
+            self.register_buffer("morph_stem_of_tok", torch.full((self.vocab_size,), -1, dtype=torch.int16), persistent=True)
+            self.register_buffer("morph_indptr", torch.zeros(1, dtype=torch.uint16), persistent=True)
+            self.register_buffer("morph_members", torch.empty(0, dtype=torch.uint16), persistent=True)
+        else:
+            self.morph_gate_proj = None
 
         self.reset_cplm_parameters()
 
@@ -6314,6 +6375,12 @@ class CPLMPointerHead(nn.Module):
                 self.raw_dirichlet_tau.fill_(math.log(math.expm1(6.0)))
             if self.raw_count_gamma is not None:
                 self.raw_count_gamma.fill_(2.5)
+            if self.raw_skip_tau is not None:
+                self.raw_skip_tau.fill_(math.log(math.expm1(10.0)))
+            if self.raw_beta_skip is not None:
+                self.raw_beta_skip.fill_(math.log(math.expm1(0.5)))
+            if self.morph_gate_proj is not None:
+                self.morph_gate_proj.reset_parameters()
 
     @staticmethod
     def smoothed_log_prior_from_counts(
@@ -6358,14 +6425,26 @@ class CPLMPointerHead(nn.Module):
         bi_keys: torch.Tensor,
         bi_ids: torch.Tensor,
         bi_cnts: torch.Tensor,
+        skip_keys: torch.Tensor | None = None,
+        skip_ids: torch.Tensor | None = None,
+        skip_cnts: torch.Tensor | None = None,
     ) -> None:
         if not self.use_novel_lexical_mem:
             raise ValueError("set_lexical_memory requires config.cplm_use_novel_lexical_mem=True")
         dev = self.q_sym_proj.weight.device
-        for name, keys_t, ids_t, cnts_t in (
+        tables = [
             ("uni", uni_keys, uni_ids, uni_cnts),
             ("bi", bi_keys, bi_ids, bi_cnts),
-        ):
+        ]
+        skip_args = (skip_keys, skip_ids, skip_cnts)
+        if any(t is not None for t in skip_args):
+            if not all(t is not None for t in skip_args):
+                raise ValueError("skip_keys, skip_ids, and skip_cnts must all be provided together")
+            if not self.use_skip_bigram:
+                raise ValueError("skip tables supplied but config.cplm_use_skip_bigram=False")
+            assert skip_keys is not None and skip_ids is not None and skip_cnts is not None
+            tables.append(("skip", skip_keys, skip_ids, skip_cnts))
+        for name, keys_t, ids_t, cnts_t in tables:
             if keys_t.ndim != 1:
                 raise ValueError(f"{name}_keys must be 1-D, got {tuple(keys_t.shape)}")
             m = int(keys_t.numel())
@@ -6383,6 +6462,33 @@ class CPLMPointerHead(nn.Module):
         self.register_buffer("lex_bi_keys", bi_keys.detach().to(device=dev, dtype=torch.int64).contiguous(), persistent=True)
         self.register_buffer("lex_bi_ids", bi_ids.detach().to(device=dev, dtype=torch.int32).contiguous(), persistent=True)
         self.register_buffer("lex_bi_cnts", bi_cnts.detach().to(device=dev, dtype=torch.float32).contiguous(), persistent=True)
+        if self.use_skip_bigram and skip_keys is not None and skip_ids is not None and skip_cnts is not None:
+            self.register_buffer("lex_skip_keys", skip_keys.detach().to(device=dev, dtype=torch.int64).contiguous(), persistent=True)
+            self.register_buffer("lex_skip_ids", skip_ids.detach().to(device=dev, dtype=torch.int32).contiguous(), persistent=True)
+            self.register_buffer("lex_skip_cnts", skip_cnts.detach().to(device=dev, dtype=torch.float32).contiguous(), persistent=True)
+
+    @torch.no_grad()
+    def set_subword_morphology_csr(
+        self,
+        stem_of_tok: torch.Tensor,
+        indptr: torch.Tensor,
+        members: torch.Tensor,
+    ) -> None:
+        if not self.use_subword_morphology:
+            raise ValueError("set_subword_morphology_csr requires config.cplm_use_subword_morphology=True")
+        from orrery.cplm_lexical import validate_subword_morphology_csr
+
+        validate_subword_morphology_csr(
+            stem_of_tok,
+            indptr,
+            members,
+            vocab_size=self.vocab_size,
+            sep_token_id=self.bos_token_id,
+        )
+        dev = self.q_sym_proj.weight.device
+        self.register_buffer("morph_stem_of_tok", stem_of_tok.detach().to(device=dev, dtype=torch.int16).contiguous(), persistent=True)
+        self.register_buffer("morph_indptr", indptr.detach().to(device=dev, dtype=torch.uint16).contiguous(), persistent=True)
+        self.register_buffer("morph_members", members.detach().to(device=dev, dtype=torch.uint16).contiguous(), persistent=True)
 
     @torch.no_grad()
     def build_and_set_lexical_memory(
@@ -6391,11 +6497,73 @@ class CPLMPointerHead(nn.Module):
         *,
         bos_token_id: int | None = None,
         min_count: int = 2,
+        mkn_discounts: tuple[float, float, float] | None = None,
     ) -> dict[str, int]:
-        """Build document-isolated 1-gram and 2-gram top-K successor tables from a tensor or chunk stream."""
+        """Build document-isolated 1-gram, 2-gram, and optional skip-bigram top-K successor tables."""
         if not self.use_novel_lexical_mem:
             raise ValueError("build_and_set_lexical_memory requires config.cplm_use_novel_lexical_mem=True")
         eff_bos = self.bos_token_id if bos_token_id is None else bos_token_id
+        if self.use_mkn_backoff or self.use_skip_bigram:
+            from orrery.cplm_lexical import build_cplm_mkn_and_skip_tables
+
+            def _iter_tok_stream() -> Iterator[torch.Tensor | None]:
+                if isinstance(tokens, torch.Tensor):
+                    rows = tokens.detach().cpu().to(torch.int64)
+                    if rows.ndim == 1:
+                        yield rows
+                    elif rows.ndim == 2:
+                        for r_idx in range(rows.shape[0]):
+                            if r_idx > 0:
+                                yield None
+                            yield rows[r_idx]
+                    else:
+                        raise ValueError(f"Expected 1-D or 2-D token tensor, got {tuple(rows.shape)}")
+                else:
+                    for chunk in tokens:
+                        if chunk is None:
+                            yield None
+                        elif isinstance(chunk, torch.Tensor):
+                            c_cpu = chunk.detach().cpu().to(torch.int64)
+                            if c_cpu.ndim == 1:
+                                yield c_cpu
+                            elif c_cpu.ndim == 2:
+                                for r_idx in range(c_cpu.shape[0]):
+                                    yield None
+                                    yield c_cpu[r_idx]
+                            else:
+                                raise ValueError(f"Expected 1-D or 2-D token chunk, got {tuple(c_cpu.shape)}")
+                        else:
+                            raise ValueError(f"Expected torch.Tensor or None in token stream, got {type(chunk).__name__}")
+
+            bufs, stats = build_cplm_mkn_and_skip_tables(
+                _iter_tok_stream(),
+                vocab_size=self.vocab_size,
+                bos_token_id=eff_bos,
+                min_count=max(1, int(min_count)),
+                top_k=self.lexical_top_k,
+                use_mkn_backoff=self.use_mkn_backoff,
+                use_skip_bigram=self.use_skip_bigram,
+                mkn_discounts=mkn_discounts,
+            )
+            self.set_lexical_memory(
+                uni_keys=bufs["uni_keys"],
+                uni_ids=bufs["uni_ids"],
+                uni_cnts=bufs["uni_cnts"],
+                bi_keys=bufs["bi_keys"],
+                bi_ids=bufs["bi_ids"],
+                bi_cnts=bufs["bi_cnts"],
+                skip_keys=bufs.get("skip_keys"),
+                skip_ids=bufs.get("skip_ids"),
+                skip_cnts=bufs.get("skip_cnts"),
+            )
+            out_counts = {
+                "uni_contexts": int(stats["uni_contexts"]),
+                "bi_contexts": int(stats["bi_contexts"]),
+                "stored_entries": int(stats["stored_entries"]),
+            }
+            if self.use_skip_bigram:
+                out_counts["skip_contexts"] = int(stats.get("skip_contexts", 0))
+            return out_counts
         from collections import Counter, defaultdict
 
         uni_map: dict[int, Counter[int]] = defaultdict(Counter)
@@ -7018,7 +7186,27 @@ class CPLMPointerHead(nn.Module):
             out["nxt_k"] = F.pad(ids_all[:, 1:], (0, 1), value=0)[:, :eff_max_k]
             out["q_tok"] = inp_q
             out["q_prev_tok"] = torch.where(dp_q >= 1, prev1_all[:, q_abs_idx], torch.full_like(inp_q, -1))
+            out["q_doc_pos"] = dp_q
             out["q_valid"] = valid_all[:, q_abs_idx]
+            out["q_abs_idx"] = q_abs_idx
+            if self.use_skip_bigram:
+                sep_id = int(self.bos_token_id) if self.bos_token_id is not None else -1
+                q_prev1 = torch.where(dp_q >= 1, prev1_all[:, q_abs_idx], torch.full_like(inp_q, -1))
+                q_prev2_raw = torch.where(dp_q >= 2, prev2_all[:, q_abs_idx], torch.full_like(inp_q, -1))
+                valid_skip_q = (
+                    valid_all[:, q_abs_idx]
+                    & (dp_q >= 2)
+                    & (inp_q != sep_id)
+                    & (q_prev1 != sep_id)
+                    & (q_prev1 >= 0)
+                    & (q_prev2_raw >= 0)
+                )
+                out["q_prev2_tok"] = torch.where(valid_skip_q, q_prev2_raw, torch.full_like(inp_q, -1))
+                out["q_valid_skip"] = valid_skip_q
+            if self.use_subword_morphology:
+                out["morph_ids_all"] = state["ids_all"][:, :eff_max_k]
+                out["morph_valid_all"] = state["valid_all"][:, :eff_max_k]
+                out["morph_doc_ids_all"] = state["doc_ids_all"][:, :eff_max_k]
             if self.use_uncertainty_gate:
                 with torch.no_grad():
                     sc_sym_d = sc_sym.detach()
@@ -7085,13 +7273,16 @@ class CPLMPointerHead(nn.Module):
         q_tok: torch.Tensor,
         q_prev_tok: torch.Tensor,
         q_valid: torch.Tensor,
+        q_prev2_tok: torch.Tensor | None = None,
+        q_valid_skip: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Retrieve `[B, Q_tile, 2, K_lex]` 2-gram (row 0) and 1-gram (row 1) candidate IDs and raw counts."""
+        """Retrieve `[B, Q_tile, S, K_lex]` 2-gram (0), 1-gram (1), and optional skip-bigram (2) candidates."""
         bsz, q_tile = q_tok.shape
         dev = q_tok.device
         k_cap = self.lexical_top_k
-        rid = torch.full((bsz, q_tile, 2, k_cap), self.vocab_size, device=dev, dtype=torch.long)
-        cnt = torch.zeros((bsz, q_tile, 2, k_cap), device=dev, dtype=torch.float32)
+        n_streams = 3 if self.use_skip_bigram else 2
+        rid = torch.full((bsz, q_tile, n_streams, k_cap), self.vocab_size, device=dev, dtype=torch.long)
+        cnt = torch.zeros((bsz, q_tile, n_streams, k_cap), device=dev, dtype=torch.float32)
         if not self.use_novel_lexical_mem:
             return rid, cnt
 
@@ -7121,7 +7312,187 @@ class CPLMPointerHead(nn.Module):
                 rid[:, :, 1, :] = torch.where(mask_3d, uni_ids_g, rid[:, :, 1, :])
                 cnt[:, :, 1, :] = torch.where(mask_3d, uni_cnt_g, cnt[:, :, 1, :])
 
+        if (
+            self.use_skip_bigram
+            and q_prev2_tok is not None
+            and q_valid_skip is not None
+            and self.lex_skip_keys.numel() > 0
+        ):
+            sk_keys = self.lex_skip_keys.to(device=dev)
+            sk_valid = q_valid & q_valid_skip & (q_prev2_tok >= 0) & (q_tok >= 0) & (q_tok < self.vocab_size)
+            sk_query = ((q_prev2_tok.clamp_min(0).to(torch.int64) << 32) | q_tok.clamp_min(0).to(torch.int64)).reshape(-1)
+            sk_pos = torch.searchsorted(sk_keys, sk_query).clamp(max=sk_keys.numel() - 1)
+            sk_hit = (sk_keys[sk_pos] == sk_query) & sk_valid.reshape(-1)
+            if bool(sk_hit.any()):
+                sk_ids_g = self.lex_skip_ids.to(device=dev)[sk_pos].to(torch.long).view(bsz, q_tile, k_cap)
+                sk_cnt_g = self.lex_skip_cnts.to(device=dev)[sk_pos].view(bsz, q_tile, k_cap)
+                mask_3d = sk_hit.view(bsz, q_tile, 1)
+                rid[:, :, 2, :] = torch.where(mask_3d, sk_ids_g, rid[:, :, 2, :])
+                cnt[:, :, 2, :] = torch.where(mask_3d, sk_cnt_g, cnt[:, :, 2, :])
+
         return rid, cnt
+
+    @torch.no_grad()
+    def _compute_subword_morphology_route(
+        self,
+        *,
+        t_attn: dict[str, Any],
+        seen_pad: torch.Tensor,
+        cand_ids: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Causal, ``<|file_sep|>``-isolated subword morphology stem transfer (exact FP64 conservation)."""
+        bsz, q_tile = t_attn["q_tok"].shape
+        dev = t_attn["q_tok"].device
+        r_shape = (bsz, q_tile, 1) if cand_ids is not None else (bsz, q_tile, self.vocab_size)
+        r_prob = torch.zeros(r_shape, device=dev, dtype=torch.float64)
+        extra = torch.zeros((bsz, q_tile, 2), device=dev, dtype=torch.float32)
+        active = torch.zeros((bsz, q_tile), device=dev, dtype=torch.bool)
+        if not self.use_subword_morphology or int(self.morph_indptr.numel()) <= 1:
+            return r_prob, extra, active
+
+        stem_lut = self.morph_stem_of_tok.to(device=dev, dtype=torch.long)
+        indptr = self.morph_indptr.to(device=dev, dtype=torch.long)
+        members = self.morph_members.to(device=dev, dtype=torch.long)
+        num_classes = int(indptr.numel()) - 1
+        stem_size = indptr[1:] - indptr[:-1]
+        if self.use_pmi_prior:
+            lp_all = self.unigram_log_prior.to(device=dev, dtype=torch.float64)
+            # Per-stem max-shift avoids global exp() underflow when all members of a stem have very negative log-prior.
+            mem_stems = stem_lut[members]
+            stem_max_lp = torch.full((num_classes,), float("-inf"), device=dev, dtype=torch.float64)
+            stem_max_lp.scatter_reduce_(0, mem_stems, 0.5 * lp_all[members], reduce="amax", include_self=True)
+            stem_shift_tok = stem_max_lp[stem_lut.clamp_min(0)]
+            shifted_arg = (0.5 * lp_all - stem_shift_tok).clamp(max=0.0)
+            prior_w = torch.where(stem_lut >= 0, torch.exp(shifted_arg), torch.ones_like(lp_all))
+        else:
+            mem_stems = stem_lut[members]
+            prior_w = torch.ones(self.vocab_size, device=dev, dtype=torch.float64)
+        stem_total_w = torch.zeros(num_classes, device=dev, dtype=torch.float64)
+        stem_total_w.scatter_add_(0, mem_stems, prior_w[members])
+
+        ids_all = t_attn["morph_ids_all"].clamp(0, self.vocab_size - 1)
+        valid_all = t_attn["morph_valid_all"]
+        doc_ids_all = t_attn["morph_doc_ids_all"]
+        q_abs_idx = t_attn["q_abs_idx"]
+
+        for b in range(bsz):
+            q_valid_b = valid_all[b, q_abs_idx]
+            if not bool(q_valid_b.any()):
+                continue
+            q_docs_b = doc_ids_all[b, q_abs_idx]
+            for d_val in torch.unique(q_docs_b[q_valid_b]).tolist():
+                q_sel = (q_docs_b == d_val) & q_valid_b
+                q_local = torch.nonzero(q_sel, as_tuple=False).squeeze(-1)
+                q_abs_here = q_abs_idx[q_local]
+                max_q = int(q_abs_here.max().item())
+                src_mask = (doc_ids_all[b, : max_q + 1] == d_val) & valid_all[b, : max_q + 1]
+                src_pos = torch.nonzero(src_mask, as_tuple=False).squeeze(-1)
+                seg_len = int(src_pos.numel())
+                if seg_len == 0:
+                    continue
+                x_seg = ids_all[b, src_pos]
+                g_seg = stem_lut[x_seg]
+                valid_g = g_seg >= 0
+                if not bool(valid_g.any()):
+                    continue
+                uniq_stems, inv_valid = torch.unique(g_seg[valid_g], sorted=True, return_inverse=True)
+                stem_size_loc = stem_size[uniq_stems]
+                if not bool((stem_size_loc > 1).any()):
+                    continue
+                n_uniq = int(uniq_stems.numel())
+                local_g = torch.full((seg_len,), -1, device=dev, dtype=torch.long)
+                local_g[valid_g] = inv_valid
+                local_g_safe = local_g.clamp_min(0)
+                pos_ar = torch.arange(seg_len, device=dev, dtype=torch.long)
+                q_in_seg = torch.searchsorted(src_pos, q_abs_here)
+
+                first_pos = torch.full((self.vocab_size,), seg_len, device=dev, dtype=torch.long)
+                first_pos.scatter_reduce_(0, x_seg, pos_ar, reduce="amin", include_self=True)
+                is_first = first_pos[x_seg] == pos_ar
+                fg_mask = is_first & valid_g
+
+                first_c = torch.zeros((seg_len, n_uniq), device=dev, dtype=torch.int64)
+                first_w = torch.zeros((seg_len, n_uniq), device=dev, dtype=torch.float64)
+                if bool(fg_mask.any()):
+                    fg_pos = pos_ar[fg_mask]
+                    fg_loc = local_g[fg_mask]
+                    first_c[fg_pos, fg_loc] = 1
+                    first_w[fg_pos, fg_loc] = prior_w[x_seg[fg_mask]]
+                cum_c = first_c.cumsum(dim=0)
+                cum_w = first_w.cumsum(dim=0)
+
+                occ_mat = torch.zeros((seg_len, n_uniq), device=dev, dtype=torch.int64)
+                occ_mat[pos_ar[valid_g], inv_valid] = 1
+                occ_count = occ_mat.cumsum(dim=0)[pos_ar, local_g_safe]
+
+                stem_total_w_loc = stem_total_w[uniq_stems]
+                nleft_qd = stem_size_loc.unsqueeze(0) - cum_c[q_in_seg]
+                wleft_qd = stem_total_w_loc.unsqueeze(0) - cum_w[q_in_seg]
+                nleft_qj = nleft_qd[:, local_g_safe]
+                wleft_qj = wleft_qd[:, local_g_safe]
+
+                lag_qj = q_in_seg.unsqueeze(1) - pos_ar.unsqueeze(0)
+                live = (lag_qj >= 0) & valid_g.unsqueeze(0) & (nleft_qj > 0)
+                g_prev = torch.cat([g_seg.new_full((1,), -1), g_seg[:-1]], dim=0)
+                g_q = g_seg[q_in_seg]
+                induction = (g_q.unsqueeze(1) >= 0) & (g_q.unsqueeze(1) == g_prev.unsqueeze(0))
+
+                lag_f = lag_qj.clamp_min(0).to(torch.float64)
+                occ_f = occ_count.clamp_min(1).to(torch.float64).unsqueeze(0)
+                votes = ((1.0 / torch.sqrt(1.0 + lag_f)) + 8.0 * induction.to(torch.float64)) / torch.sqrt(occ_f)
+                votes = votes.masked_fill(~live, 0.0)
+                z = votes.sum(dim=-1, keepdim=True)
+                attn = votes / z.clamp_min(1e-30)
+
+                if bool((live & (wleft_qj <= 0.0)).any()):
+                    # Exact unseen member weight sum fallback if extreme priors cause subtraction cancellation.
+                    q_len = int(q_in_seg.numel())
+                    wleft_exact = torch.zeros((q_len, n_uniq), device=dev, dtype=torch.float64)
+                    seen_v_q = seen_pad[b, q_local, : self.vocab_size]
+                    for d_i in range(n_uniq):
+                        cls_id = int(uniq_stems[d_i].item())
+                        m_toks = members[indptr[cls_id] : indptr[cls_id + 1]]
+                        m_unseen = ~seen_v_q[:, m_toks]
+                        wleft_exact[:, d_i] = (m_unseen.to(torch.float64) * prior_w[m_toks].unsqueeze(0)).sum(dim=-1)
+                    wleft_qj = wleft_exact[:, local_g_safe]
+
+                # Drop any live source whose remaining unseen cousin weight underflowed to 0 so mass is strictly conserved.
+                if bool((live & (wleft_qj <= 0.0)).any()):
+                    live = live & (wleft_qj > 0.0)
+                    votes = votes.masked_fill(~live, 0.0)
+                    z = votes.sum(dim=-1, keepdim=True)
+                    attn = votes / z.clamp_min(1e-30)
+
+                coef = torch.where(live & (wleft_qj > 0.0), attn / wleft_qj.clamp_min(1e-300), torch.zeros_like(attn))
+                extra[b, q_local, 0] = torch.log1p(live.sum(dim=-1).float()) / 4.0
+                extra[b, q_local, 1] = (induction & live).any(dim=-1).float()
+                active[b, q_local] = (z.squeeze(-1) > 0.0) & (coef.sum(dim=-1) > 0.0)
+
+                if cand_ids is not None:
+                    y_here = cand_ids[b, q_local, 0].clamp(0, self.vocab_size - 1)
+                    y_g = stem_lut[y_here]
+                    matching = (g_seg.unsqueeze(0) == y_g.unsqueeze(1)) & live
+                    r_val = (coef * matching.to(torch.float64)).sum(dim=-1) * prior_w[y_here]
+                    r_val = r_val.masked_fill(seen_pad[b, q_local, y_here], 0.0)
+                    r_prob[b, q_local, 0] = r_val
+                else:
+                    q_len = int(q_in_seg.numel())
+                    stem_mass = torch.zeros((q_len, n_uniq), device=dev, dtype=torch.float64)
+                    stem_mass.scatter_add_(1, local_g_safe.unsqueeze(0).expand(q_len, seg_len), coef)
+                    s_starts = indptr[uniq_stems]
+                    d_ids = torch.arange(n_uniq, device=dev, dtype=torch.long)
+                    local_d_of_m = torch.repeat_interleave(d_ids, stem_size_loc)
+                    base_off = torch.repeat_interleave(s_starts, stem_size_loc)
+                    cum_sizes = torch.cumsum(stem_size_loc, dim=0) - stem_size_loc
+                    within_off = torch.arange(int(stem_size_loc.sum().item()), device=dev, dtype=torch.long) - torch.repeat_interleave(
+                        cum_sizes, stem_size_loc
+                    )
+                    mem_toks = members[base_off + within_off]
+                    vals = stem_mass[:, local_d_of_m] * prior_w[mem_toks].unsqueeze(0)
+                    r_prob[b, q_local.unsqueeze(1), mem_toks.unsqueeze(0)] = vals
+                    r_prob[b, q_local] = r_prob[b, q_local].masked_fill(seen_pad[b, q_local, : self.vocab_size], 0.0)
+
+        return r_prob, extra, active
 
     def _apply_support_tilt_and_lexical_mem(
         self,
@@ -7135,48 +7506,67 @@ class CPLMPointerHead(nn.Module):
         cand_ids: torch.Tensor | None,
         t_attn: dict[str, Any],
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Apply exact support-partitioned log-odds tilt (`Z_t = 1 + u_t(exp(delta_t) - 1)`) and exclusive novel lexical memory.
+        """Apply exact support-partitioned log-odds tilt (`Z_t = 1 + u_t(exp(delta_t) - 1)`), novel lexical memory, and morphology.
 
         ``lp_base`` has shape `[B, Q_tile, 1]` when ``cand_ids`` is `[B, Q_tile, 1]` (`forward_nll`),
         or `[B, Q_tile, V]` when ``cand_ids`` is ``None`` (`forward_log_probs`). Returns `(lp_corrected, log_z)`.
         """
+        use_fp64_fuse = (
+            self.use_mkn_backoff
+            or self.use_skip_bigram
+            or self.use_rich_lex_gate
+            or self.use_subword_morphology
+        )
         bsz, q_tile = log_w_gen.shape
         has_outside = torch.isfinite(lb_outside)
-        lu = torch.where(has_outside, (log_w_gen + lb_outside).clamp_max(0.0), torch.full_like(log_w_gen, float("-inf")))
-        u_prob = torch.where(has_outside, torch.exp(lu), torch.zeros_like(log_w_gen))
+        if use_fp64_fuse:
+            lw_g = log_w_gen.double()
+            lb_o = lb_outside.double()
+            lu = torch.where(has_outside, (lw_g + lb_o).clamp_max(0.0), torch.full_like(lw_g, float("-inf")))
+            u_prob = torch.where(has_outside, torch.exp(lu), torch.zeros_like(lw_g))
+        else:
+            lu = torch.where(has_outside, (log_w_gen + lb_outside).clamp_max(0.0), torch.full_like(log_w_gen, float("-inf")))
+            u_prob = torch.where(has_outside, torch.exp(lu), torch.zeros_like(log_w_gen))
 
         phi_det = phi.detach().float()
         top1_det = top1_seen.detach().float().unsqueeze(-1)
         u_det = u_prob.detach().float().unsqueeze(-1)
+        base_f = torch.cat([phi_det, top1_det, u_det], dim=-1)
 
         if self.use_support_tilt and self.support_tilt_proj is not None:
-            tilt_feats = torch.cat([phi_det, top1_det, u_det], dim=-1)
-            ac_on = torch.is_autocast_enabled(tilt_feats.device.type)
+            ac_on = torch.is_autocast_enabled(base_f.device.type)
             tf_in = (
-                tilt_feats
-                if ac_on or tilt_feats.dtype == self.support_tilt_proj.weight.dtype
-                else tilt_feats.to(self.support_tilt_proj.weight.dtype)
+                base_f
+                if ac_on or base_f.dtype == self.support_tilt_proj.weight.dtype
+                else base_f.to(self.support_tilt_proj.weight.dtype)
             )
-            raw_d = self.support_tilt_proj(tf_in).float().squeeze(-1)
-            delta = 2.0 * torch.tanh(raw_d * 0.5)
-            log_z = torch.log1p((u_prob * torch.expm1(delta)).clamp_min(-1.0 + 1e-7))
+            if use_fp64_fuse:
+                raw_d = self.support_tilt_proj(tf_in).double().squeeze(-1)
+                delta = 2.0 * torch.tanh(raw_d * 0.5)
+                log_z = torch.log1p((u_prob * torch.expm1(delta)).clamp_min(-1.0 + 1e-12))
+            else:
+                raw_d = self.support_tilt_proj(tf_in).float().squeeze(-1)
+                delta = 2.0 * torch.tanh(raw_d * 0.5)
+                log_z = torch.log1p((u_prob * torch.expm1(delta)).clamp_min(-1.0 + 1e-7))
         else:
-            delta = torch.zeros_like(log_w_gen)
-            log_z = torch.zeros_like(log_w_gen)
+            delta = torch.zeros_like(u_prob)
+            log_z = torch.zeros_like(u_prob)
 
-        novel_lp = lp_base
+        novel_lp = lp_base.double() if use_fp64_fuse else lp_base
         if self.use_novel_lexical_mem and self.novel_lex_gate_proj is not None:
             rid, cnt = self._lookup_lexical_candidates(
-                t_attn["q_tok"], t_attn["q_prev_tok"], t_attn["q_valid"]
+                t_attn["q_tok"],
+                t_attn["q_prev_tok"],
+                t_attn["q_valid"],
+                t_attn.get("q_prev2_tok"),
+                t_attn.get("q_valid_skip"),
             )
             hit = seen_pad.gather(-1, rid.flatten(-2)).view_as(rid)
-            c_masked = cnt.masked_fill(hit, 0.0)
+            c_masked = (cnt.double() if use_fp64_fuse else cnt).masked_fill(hit, 0.0)
             if self.use_dirichlet_backoff and self.raw_dirichlet_tau is not None and self.raw_count_gamma is not None:
-                # Wave-11 A/B #13 H1 champion (6/6 cross-domain + 450-step 10x horizon win over B3, zero new tables):
-                # Smooth Bayesian Dirichlet interpolation of novel 2-gram (bi) + 1-gram (uni) distributions
-                # with learnable precision tau and sub-linear count power gamma in (0.5, 1.0).
-                tau = F.softplus(self.raw_dirichlet_tau.float()).clamp_min(0.25)
-                gamma = 0.5 + 0.5 * torch.sigmoid(self.raw_count_gamma.float())
+                work_dt = torch.float64 if use_fp64_fuse else torch.float32
+                tau = F.softplus(self.raw_dirichlet_tau.to(work_dt)).clamp_min(0.25)
+                gamma = 0.5 + 0.5 * torch.sigmoid(self.raw_count_gamma.to(work_dt))
                 c_bi = c_masked[:, :, 0, :]
                 c_uni = c_masked[:, :, 1, :]
                 s_bi = c_bi.sum(dim=-1, keepdim=True)
@@ -7194,27 +7584,144 @@ class CPLMPointerHead(nn.Module):
                 )
                 w_bi_sc = lam_bi * p_bi
                 w_uni_sc = (1.0 - lam_bi) * p_uni
-                k_bi = rid[:, :, 0, :]
-                k_uni = rid[:, :, 1, :]
-                match_bu = (k_bi.unsqueeze(-1) == k_uni.unsqueeze(-2)) & (w_bi_sc.unsqueeze(-1) > 0.0) & (w_uni_sc.unsqueeze(-2) > 0.0)
-                w_bi_merged = w_bi_sc + (match_bu.float() * w_uni_sc.unsqueeze(-2)).sum(dim=-1)
-                w_uni_merged = w_uni_sc.masked_fill(match_bu.any(dim=-2), 0.0)
-                k_sel = torch.cat([k_bi, k_uni], dim=-1)
-                w_norm = torch.cat([w_bi_merged, w_uni_merged], dim=-1)
-                count_tot = s_bi + s_uni
+                if self.use_skip_bigram and self.raw_skip_tau is not None:
+                    c_sk = c_masked[:, :, 2, :]
+                    s_sk = c_sk.sum(dim=-1, keepdim=True)
+                    tau_sk = F.softplus(self.raw_skip_tau.to(work_dt)).clamp_min(0.25)
+                    p_sk_num = torch.where(c_sk > 0.0, torch.pow(torch.where(c_sk > 0.0, c_sk, torch.ones_like(c_sk)), gamma), torch.zeros_like(c_sk))
+                    p_sk = p_sk_num / p_sk_num.sum(dim=-1, keepdim=True).clamp_min(1e-30)
+                    has_bu = (s_bi + s_uni) > 0.0
+                    has_sk = s_sk > 0.0
+                    lam_sk = torch.where(
+                        has_bu & has_sk,
+                        0.5 * s_sk / (s_sk + tau_sk),
+                        torch.where(has_sk, torch.ones_like(s_sk), torch.zeros_like(s_sk)),
+                    )
+                    k_sel = rid.flatten(-2)
+                    w_raw_3 = torch.cat(((1.0 - lam_sk) * w_bi_sc, (1.0 - lam_sk) * w_uni_sc, lam_sk * p_sk), dim=-1)
+                    w_norm = w_raw_3 / w_raw_3.sum(dim=-1, keepdim=True).clamp_min(1e-30)
+                    count_tot = s_bi + s_uni + s_sk
+                    extra_list = [
+                        s_bi.detach().float().log1p() / 8.0,
+                        s_uni.detach().float().log1p() / 8.0,
+                        lam_bi.detach().float(),
+                        s_sk.detach().float().log1p() / 8.0,
+                        lam_sk.detach().float(),
+                        w_norm.detach().float().amax(dim=-1, keepdim=True),
+                    ]
+                    if self.use_rich_lex_gate:
+                        extra_list.append((c_masked > 0.0).sum(dim=-1).float().log1p() / 4.0)
+                    lex_feats = torch.cat([base_f, *extra_list], dim=-1)
+                else:
+                    k_bi = rid[:, :, 0, :]
+                    k_uni = rid[:, :, 1, :]
+                    match_bu = (k_bi.unsqueeze(-1) == k_uni.unsqueeze(-2)) & (w_bi_sc.unsqueeze(-1) > 0.0) & (w_uni_sc.unsqueeze(-2) > 0.0)
+                    w_bi_merged = w_bi_sc + (match_bu.to(work_dt) * w_uni_sc.unsqueeze(-2)).sum(dim=-1)
+                    w_uni_merged = w_uni_sc.masked_fill(match_bu.any(dim=-2), 0.0)
+                    k_sel = torch.cat([k_bi, k_uni], dim=-1)
+                    w_norm = torch.cat([w_bi_merged, w_uni_merged], dim=-1)
+                    count_tot = s_bi + s_uni
+                    extra_list = [
+                        s_bi.detach().float().log1p() / 8.0,
+                        s_uni.detach().float().log1p() / 8.0,
+                        lam_bi.detach().float(),
+                        w_norm.detach().float().amax(dim=-1, keepdim=True),
+                    ]
+                    if self.use_rich_lex_gate:
+                        extra_list.append((c_masked > 0.0).sum(dim=-1).float().log1p() / 4.0)
+                    lex_feats = torch.cat([base_f, *extra_list], dim=-1)
                 has_cand = (count_tot > 0.0) & has_outside.unsqueeze(-1)
-                lex_feats = torch.cat(
-                    [
-                        phi_det,
-                        top1_det,
-                        u_det,
-                        s_bi.detach().log1p() / 8.0,
-                        s_uni.detach().log1p() / 8.0,
-                        lam_bi.detach(),
-                        w_norm.detach().amax(dim=-1, keepdim=True),
-                    ],
-                    dim=-1,
-                )
+            elif self.use_mkn_backoff:
+                c_bi = c_masked[:, :, 0, :]
+                c_uni = c_masked[:, :, 1, :]
+                sb = c_bi.sum(dim=-1, keepdim=True)
+                su = c_uni.sum(dim=-1, keepdim=True)
+                k_sel = rid.flatten(-2)
+                if self.use_skip_bigram and self.raw_beta_skip is not None:
+                    beta = F.softplus(self.raw_beta_skip.double()).clamp(0.01, 10.0)
+                    c_sk_scaled = beta * c_masked[:, :, 2, :]
+                    ssk = c_sk_scaled.sum(dim=-1, keepdim=True)
+                    w_cat = torch.cat((c_bi, c_uni, c_sk_scaled), dim=-1)
+                    tot_w = (sb + su + ssk).clamp_min(1e-30)
+                    w_norm = w_cat / w_cat.sum(dim=-1, keepdim=True).clamp_min(1e-30)
+                    count_tot = sb + su + ssk
+                    cards = (c_masked > 0.0).sum(dim=-1).float().log1p() / 4.0
+                    if self.use_rich_lex_gate:
+                        lex_feats = torch.cat(
+                            [
+                                base_f,
+                                sb.detach().float().log1p() / 4.0,
+                                su.detach().float(),
+                                ssk.detach().float().log1p() / 4.0,
+                                (sb / tot_w).detach().float(),
+                                (ssk / tot_w).detach().float(),
+                                w_norm.detach().float().amax(dim=-1, keepdim=True),
+                                cards,
+                            ],
+                            dim=-1,
+                        )
+                    else:
+                        lex_feats = torch.cat([base_f, cards], dim=-1)
+                else:
+                    w_cat = torch.cat((c_bi, c_uni), dim=-1)
+                    tot_w = (sb + su).clamp_min(1e-30)
+                    w_norm = w_cat / w_cat.sum(dim=-1, keepdim=True).clamp_min(1e-30)
+                    count_tot = sb + su
+                    cards = (c_masked > 0.0).sum(dim=-1).float().log1p() / 4.0
+                    if self.use_rich_lex_gate:
+                        lex_feats = torch.cat(
+                            [
+                                base_f,
+                                sb.detach().float().log1p() / 4.0,
+                                su.detach().float(),
+                                (sb / tot_w).detach().float(),
+                                w_norm.detach().float().amax(dim=-1, keepdim=True),
+                                cards,
+                            ],
+                            dim=-1,
+                        )
+                    else:
+                        lex_feats = torch.cat([base_f, cards], dim=-1)
+                has_cand = (count_tot > 0.0) & has_outside.unsqueeze(-1)
+            elif self.use_skip_bigram and self.raw_beta_skip is not None:
+                beta = F.softplus(self.raw_beta_skip.double()).clamp(0.01, 10.0)
+                c_bi = c_masked[:, :, 0, :]
+                c_uni = c_masked[:, :, 1, :]
+                c_sk_scaled = beta * c_masked[:, :, 2, :]
+                sb = c_bi.sum(dim=-1, keepdim=True)
+                su = c_uni.sum(dim=-1, keepdim=True)
+                ssk = c_sk_scaled.sum(dim=-1, keepdim=True)
+                w_cat = torch.cat((c_bi, c_uni, c_sk_scaled), dim=-1)
+                tot_w = (sb + su + ssk).clamp_min(1e-30)
+                k_sel = rid.flatten(-2)
+                w_norm = w_cat / w_cat.sum(dim=-1, keepdim=True).clamp_min(1e-30)
+                count_tot = sb + su + ssk
+                has_cand = (count_tot > 0.0) & has_outside.unsqueeze(-1)
+                if self.use_rich_lex_gate:
+                    cards = (c_masked > 0.0).sum(dim=-1).float().log1p() / 4.0
+                    lex_feats = torch.cat(
+                        [
+                            base_f,
+                            sb.detach().float().log1p() / 4.0,
+                            su.detach().float(),
+                            ssk.detach().float().log1p() / 4.0,
+                            (sb / tot_w).detach().float(),
+                            (ssk / tot_w).detach().float(),
+                            w_norm.detach().float().amax(dim=-1, keepdim=True),
+                            cards,
+                        ],
+                        dim=-1,
+                    )
+                else:
+                    lex_feats = torch.cat(
+                        [
+                            base_f,
+                            count_tot.detach().float().log1p() / 8.0,
+                            ssk.detach().float().log1p() / 8.0,
+                            w_norm.detach().float().amax(dim=-1, keepdim=True),
+                        ],
+                        dim=-1,
+                    )
             else:
                 use2 = c_masked[:, :, 0, :].sum(dim=-1, keepdim=True) > 0.0
                 k_sel = torch.where(use2, rid[:, :, 0, :], rid[:, :, 1, :])
@@ -7222,23 +7729,40 @@ class CPLMPointerHead(nn.Module):
                 count_tot = w_raw.sum(dim=-1, keepdim=True)
                 has_cand = (count_tot > 0.0) & has_outside.unsqueeze(-1)
                 w_norm = w_raw / count_tot.clamp_min(1.0)
-                lex_feats = torch.cat(
-                    [phi_det, top1_det, u_det, count_tot.detach().log1p() / 8.0, w_norm.detach().amax(dim=-1, keepdim=True)],
-                    dim=-1,
-                )
+                if self.use_rich_lex_gate:
+                    sb = c_masked[:, :, 0, :].sum(dim=-1, keepdim=True)
+                    su = c_masked[:, :, 1, :].sum(dim=-1, keepdim=True)
+                    tot_w = (sb + su).clamp_min(1e-30)
+                    cards = (c_masked > 0.0).sum(dim=-1).float().log1p() / 4.0
+                    lex_feats = torch.cat(
+                        [
+                            base_f,
+                            sb.detach().float().log1p() / 4.0,
+                            su.detach().float(),
+                            (sb / tot_w).detach().float(),
+                            w_norm.detach().float().amax(dim=-1, keepdim=True),
+                            cards,
+                        ],
+                        dim=-1,
+                    )
+                else:
+                    lex_feats = torch.cat(
+                        [base_f, count_tot.detach().float().log1p() / 8.0, w_norm.detach().float().amax(dim=-1, keepdim=True)],
+                        dim=-1,
+                    )
             ac_on = torch.is_autocast_enabled(lex_feats.device.type)
             lf_in = (
                 lex_feats
                 if ac_on or lex_feats.dtype == self.novel_lex_gate_proj.weight.dtype
                 else lex_feats.to(self.novel_lex_gate_proj.weight.dtype)
             )
-            raw_b = self.novel_lex_gate_proj(lf_in).float() - 3.89182
+            raw_b = (self.novel_lex_gate_proj(lf_in).double() if use_fp64_fuse else self.novel_lex_gate_proj(lf_in).float()) - 3.89182
             log_keep = torch.where(has_cand, F.logsigmoid(-raw_b), torch.zeros_like(raw_b))
             safe_lu = torch.where(has_outside, lu, torch.zeros_like(lu)).unsqueeze(-1)
             log_mem_w = safe_lu + F.logsigmoid(raw_b)
 
             if cand_ids is not None:
-                r_prob = (w_norm * (k_sel == cand_ids)).sum(dim=-1, keepdim=True)
+                r_prob = (w_norm * (k_sel == cand_ids).to(w_norm.dtype)).sum(dim=-1, keepdim=True)
             else:
                 r_buf = w_norm.new_zeros((bsz, q_tile, self.vocab_size + 1))
                 r_buf.scatter_add_(-1, k_sel, w_norm)
@@ -7246,15 +7770,40 @@ class CPLMPointerHead(nn.Module):
 
             has_r = has_cand & (r_prob > 0.0)
             safe_log_r = torch.log(torch.where(has_r, r_prob, torch.ones_like(r_prob)))
-            lp_kept = lp_base + log_keep
+            lp_kept = novel_lp + log_keep
             novel_lp = torch.where(has_r, torch.logaddexp(lp_kept, log_mem_w + safe_log_r), lp_kept)
+
+        if self.use_subword_morphology and self.morph_gate_proj is not None:
+            m_r, m_extra, m_act_flag = self._compute_subword_morphology_route(
+                t_attn=t_attn,
+                seen_pad=seen_pad,
+                cand_ids=cand_ids,
+            )
+            morph_feats = torch.cat([base_f, m_extra.detach().float()], dim=-1)
+            ac_on = torch.is_autocast_enabled(morph_feats.device.type)
+            mf_in = (
+                morph_feats
+                if ac_on or morph_feats.dtype == self.morph_gate_proj.weight.dtype
+                else morph_feats.to(self.morph_gate_proj.weight.dtype)
+            )
+            raw_m = self.morph_gate_proj(mf_in).double() - 3.5
+            m_active = (m_act_flag & has_outside).unsqueeze(-1)
+            m_keep = torch.where(m_active, F.logsigmoid(-raw_m), torch.zeros_like(raw_m))
+            safe_lu = torch.where(has_outside, lu, torch.zeros_like(lu)).unsqueeze(-1)
+            m_mem_w = safe_lu + F.logsigmoid(raw_m)
+            m_has_r = m_active & (m_r > 0.0)
+            safe_log_mr = torch.log(torch.where(m_has_r, m_r, torch.ones_like(m_r)))
+            novel_lp = torch.where(m_has_r, torch.logaddexp(novel_lp + m_keep, m_mem_w + safe_log_mr), novel_lp + m_keep)
 
         if cand_ids is not None:
             is_novel = ~seen_pad.gather(-1, cand_ids)
         else:
             is_novel = ~seen_pad[..., : self.vocab_size]
 
-        lp_out = torch.where(is_novel, novel_lp + delta.unsqueeze(-1), lp_base) - log_z.unsqueeze(-1)
+        lp_base_w = lp_base.double() if use_fp64_fuse else lp_base
+        lp_out = torch.where(is_novel, novel_lp + delta.unsqueeze(-1), lp_base_w) - log_z.unsqueeze(-1)
+        if use_fp64_fuse:
+            return lp_out.float(), log_z.float()
         return lp_out, log_z
 
     def _run_nll_tile(
@@ -7410,7 +7959,11 @@ class CPLMPointerHead(nn.Module):
             bos_token_id=bos_token_id,
         )
         past_len: int = state["past_len"]
-        need_support = self.use_support_tilt or self.use_novel_lexical_mem
+        need_support = (
+            self.use_support_tilt
+            or self.use_novel_lexical_mem
+            or self.use_subword_morphology
+        )
 
         if not need_support:
             lse_v, log_p_lm_target, uncert_feats = self._chunked_lse_and_target_logp(
@@ -7559,7 +8112,11 @@ class CPLMPointerHead(nn.Module):
                 h_normed.new_empty((bsz, 0), dtype=torch.float32),
             )
 
-        need_support = self.use_support_tilt or self.use_novel_lexical_mem
+        need_support = (
+            self.use_support_tilt
+            or self.use_novel_lexical_mem
+            or self.use_subword_morphology
+        )
         tile = max(1, min(nq, self.query_tile_size))
         lp_chunks: list[torch.Tensor] = []
         gate_chunks: list[torch.Tensor] = []
@@ -7644,8 +8201,16 @@ class CPLMPointerHead(nn.Module):
                 seen_pad = self._build_seen_support_pad(t_attn["inp_k"], t_attn["valid_sym"])
                 seen_v = seen_pad[..., : self.vocab_size]
                 full_seen = seen_v.all(dim=-1)
-                zo_shift = z_shift_c.masked_fill(seen_v & ~full_seen.unsqueeze(-1), float("-inf"))
-                lb_outside = (torch.logsumexp(zo_shift, dim=-1) - lse_shift_c.squeeze(-1)).masked_fill(
+                use_fp64_lb = (
+                    self.use_mkn_backoff
+                    or self.use_skip_bigram
+                    or self.use_rich_lex_gate
+                    or self.use_subword_morphology
+                )
+                z_shift_f = z_shift_c.double() if use_fp64_lb else z_shift_c
+                lse_shift_f = torch.logsumexp(z_shift_f, dim=-1, keepdim=True)
+                zo_shift = z_shift_f.masked_fill(seen_v & ~full_seen.unsqueeze(-1), float("-inf"))
+                lb_outside = (torch.logsumexp(zo_shift, dim=-1) - lse_shift_f.squeeze(-1)).masked_fill(
                     full_seen, float("-inf")
                 )
                 top1_seen = seen_v.gather(-1, logits_c.argmax(dim=-1, keepdim=True)).squeeze(-1).float()
@@ -7877,8 +8442,12 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
             _ckpt_dir_lex = Path(str(pretrained_model_name_or_path))
             _wants_novel_lex = False
             _cfg_passed = kwargs.get("config")
+            _wants_skip_lex = False
+            _wants_morph_lex = False
             if _cfg_passed is not None:
                 _wants_novel_lex = bool(getattr(_cfg_passed, "cplm_use_novel_lexical_mem", False))
+                _wants_skip_lex = bool(getattr(_cfg_passed, "cplm_use_skip_bigram", False))
+                _wants_morph_lex = bool(getattr(_cfg_passed, "cplm_use_subword_morphology", False))
             elif _ckpt_dir_lex.is_dir():
                 _cfg_json_p = _ckpt_dir_lex / "config.json"
                 if _cfg_json_p.is_file():
@@ -7887,25 +8456,41 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                     try:
                         _raw_cfg = _json_lex_cfg.loads(_cfg_json_p.read_text(encoding="utf-8"))
                         _wants_novel_lex = bool(_raw_cfg.get("cplm_use_novel_lexical_mem", False))
+                        _wants_skip_lex = bool(_raw_cfg.get("cplm_use_skip_bigram", False))
+                        _wants_morph_lex = bool(_raw_cfg.get("cplm_use_subword_morphology", False))
                     except Exception:
                         _wants_novel_lex = False
-            if _wants_novel_lex and _ckpt_dir_lex.is_dir():
+            if (_wants_novel_lex or _wants_morph_lex) and _ckpt_dir_lex.is_dir():
                 import json as _json_lex
                 import struct as _struct_lex
 
-                _lex_keys = (
+                _lex_keys: tuple[str, ...] = (
                     "cplm_head.lex_uni_keys",
                     "cplm_head.lex_uni_ids",
                     "cplm_head.lex_uni_cnts",
                     "cplm_head.lex_bi_keys",
                     "cplm_head.lex_bi_ids",
                     "cplm_head.lex_bi_cnts",
-                )
+                ) if _wants_novel_lex else ()
+                if _wants_skip_lex:
+                    _lex_keys = (
+                        *_lex_keys,
+                        "cplm_head.lex_skip_keys",
+                        "cplm_head.lex_skip_ids",
+                        "cplm_head.lex_skip_cnts",
+                    )
+                _morph_keys: tuple[str, ...] = (
+                    "cplm_head.morph_stem_of_tok",
+                    "cplm_head.morph_indptr",
+                    "cplm_head.morph_members",
+                ) if _wants_morph_lex else ()
+                _dyn_keys = (*_lex_keys, *_morph_keys)
                 _st_dtype_map = {
                     "BOOL": torch.bool,
                     "U8": torch.uint8,
                     "I8": torch.int8,
                     "I16": torch.int16,
+                    "U16": torch.uint16,
                     "I32": torch.int32,
                     "I64": torch.int64,
                     "F16": torch.float16,
@@ -7963,7 +8548,7 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                     ):
                         _has_fused = True
                         break
-                    for _lk in _lex_keys:
+                    for _lk in _dyn_keys:
                         _meta = _hdr.get(_lk)
                         if isinstance(_meta, dict) and _meta.get("shape") and int(_meta["shape"][0]) > 0:
                             _has_var_lex = True
@@ -8002,9 +8587,11 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                                     if _got != _nbytes:
                                         raise ValueError(f"Short read for {_tk!r}: got {_got}/{_nbytes} bytes")
                                     _full_sd[_tk] = torch.frombuffer(_buf, dtype=_dt).reshape(_shape)
-                    saved_lex_bufs = {k: _full_sd.pop(k) for k in _lex_keys if k in _full_sd}
-                    if len(saved_lex_bufs) != 6:
+                    saved_lex_bufs = {k: _full_sd.pop(k) for k in _dyn_keys if k in _full_sd}
+                    if _wants_novel_lex and not all(k in saved_lex_bufs for k in _lex_keys):
                         raise ValueError(f"Incomplete CPLM lexical memory buffers in checkpoint: found {sorted(saved_lex_bufs)}")
+                    if _wants_morph_lex and not all(k in saved_lex_bufs for k in _morph_keys):
+                        raise ValueError(f"Incomplete CPLM morphology CSR buffers in checkpoint: found {sorted(saved_lex_bufs)}")
                     _cfg_lex = kwargs.pop("config", None)
                     if _cfg_lex is None:
                         _cfg_kw = {k: kwargs[k] for k in ("local_files_only", "revision", "token", "cache_dir") if k in kwargs}
@@ -8031,18 +8618,72 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                         model.tie_weights()
                         if "lm_head.weight" in _missing and "model.embed_tokens.weight" in _full_sd:
                             _missing.discard("lm_head.weight")
+                    _fp32_master_keys = (
+                        "cplm_head.support_tilt_proj.weight",
+                        "cplm_head.support_tilt_proj.bias",
+                        "cplm_head.novel_lex_gate_proj.weight",
+                        "cplm_head.novel_lex_gate_proj.bias",
+                        "cplm_head.morph_gate_proj.weight",
+                        "cplm_head.morph_gate_proj.bias",
+                        "cplm_head.raw_dirichlet_tau",
+                        "cplm_head.raw_count_gamma",
+                        "cplm_head.raw_skip_tau",
+                        "cplm_head.raw_beta_skip",
+                    )
+                    _fp32_master_snap = {
+                        _mk: _full_sd[_mk].detach().clone().to(dtype=torch.float32)
+                        for _mk in _fp32_master_keys
+                        if _mk in _full_sd and _full_sd[_mk].is_floating_point()
+                    }
                     _req_dtype = kwargs.get("dtype", kwargs.get("torch_dtype"))
                     if isinstance(_req_dtype, torch.dtype):
                         model = model.to(dtype=_req_dtype)
-                    assert model.cplm_head is not None and model.cplm_head.use_novel_lexical_mem
-                    model.cplm_head.set_lexical_memory(
-                        uni_keys=saved_lex_bufs["cplm_head.lex_uni_keys"],
-                        uni_ids=saved_lex_bufs["cplm_head.lex_uni_ids"],
-                        uni_cnts=saved_lex_bufs["cplm_head.lex_uni_cnts"],
-                        bi_keys=saved_lex_bufs["cplm_head.lex_bi_keys"],
-                        bi_ids=saved_lex_bufs["cplm_head.lex_bi_ids"],
-                        bi_cnts=saved_lex_bufs["cplm_head.lex_bi_cnts"],
-                    )
+                    assert model.cplm_head is not None
+                    if _wants_novel_lex:
+                        assert model.cplm_head.use_novel_lexical_mem
+                        model.cplm_head.set_lexical_memory(
+                            uni_keys=saved_lex_bufs["cplm_head.lex_uni_keys"],
+                            uni_ids=saved_lex_bufs["cplm_head.lex_uni_ids"],
+                            uni_cnts=saved_lex_bufs["cplm_head.lex_uni_cnts"],
+                            bi_keys=saved_lex_bufs["cplm_head.lex_bi_keys"],
+                            bi_ids=saved_lex_bufs["cplm_head.lex_bi_ids"],
+                            bi_cnts=saved_lex_bufs["cplm_head.lex_bi_cnts"],
+                            skip_keys=saved_lex_bufs["cplm_head.lex_skip_keys"] if _wants_skip_lex else None,
+                            skip_ids=saved_lex_bufs["cplm_head.lex_skip_ids"] if _wants_skip_lex else None,
+                            skip_cnts=saved_lex_bufs["cplm_head.lex_skip_cnts"] if _wants_skip_lex else None,
+                        )
+                    if _wants_morph_lex:
+                        assert model.cplm_head.use_subword_morphology
+                        model.cplm_head.set_subword_morphology_csr(
+                            stem_of_tok=saved_lex_bufs["cplm_head.morph_stem_of_tok"],
+                            indptr=saved_lex_bufs["cplm_head.morph_indptr"],
+                            members=saved_lex_bufs["cplm_head.morph_members"],
+                        )
+                    # Restore exact FP32 master control scalars and gates (zero BF16 round-trip truncation).
+                    _ch = model.cplm_head
+                    for _mod_name in ("support_tilt_proj", "novel_lex_gate_proj", "morph_gate_proj"):
+                        _gm = getattr(_ch, _mod_name, None)
+                        if _gm is not None:
+                            _gm.float()
+                            with torch.no_grad():
+                                _wk = f"cplm_head.{_mod_name}.weight"
+                                _bk = f"cplm_head.{_mod_name}.bias"
+                                if _wk in _fp32_master_snap:
+                                    _gm.weight.copy_(_fp32_master_snap[_wk].to(device=_gm.weight.device))
+                                    _gm.weight._no_weight_decay = True
+                                if _bk in _fp32_master_snap and _gm.bias is not None:
+                                    _gm.bias.copy_(_fp32_master_snap[_bk].to(device=_gm.bias.device))
+                                    _gm.bias._no_weight_decay = True
+                    for _sname in ("raw_dirichlet_tau", "raw_count_gamma", "raw_skip_tau", "raw_beta_skip"):
+                        _sp = getattr(_ch, _sname, None)
+                        if _sp is not None:
+                            _sk = f"cplm_head.{_sname}"
+                            _src = _fp32_master_snap.get(_sk)
+                            if _src is not None:
+                                _sp.data = _src.to(device=_sp.device, dtype=torch.float32)
+                            elif _sp.dtype != torch.float32:
+                                _sp.data = _sp.data.to(dtype=torch.float32)
+                            _sp._no_weight_decay = True
                     model.eval()
                     for _mod in model.modules():
                         if isinstance(_mod, FlexOlmoMoEFFN):
@@ -8281,6 +8922,10 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         use_support_tilt: bool | None = None,
         use_novel_lexical_mem: bool | None = None,
         use_dirichlet_backoff: bool | None = None,
+        use_mkn_backoff: bool | None = None,
+        use_skip_bigram: bool | None = None,
+        use_rich_lex_gate: bool | None = None,
+        use_subword_morphology: bool | None = None,
         lexical_top_k: int | None = None,
         query_tile_size: int | None = None,
     ) -> CPLMPointerHead:
@@ -8301,6 +8946,14 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
             self.config.cplm_use_novel_lexical_mem = bool(use_novel_lexical_mem)
         if use_dirichlet_backoff is not None:
             self.config.cplm_use_dirichlet_backoff = bool(use_dirichlet_backoff)
+        if use_mkn_backoff is not None:
+            self.config.cplm_use_mkn_backoff = bool(use_mkn_backoff)
+        if use_skip_bigram is not None:
+            self.config.cplm_use_skip_bigram = bool(use_skip_bigram)
+        if use_rich_lex_gate is not None:
+            self.config.cplm_use_rich_lex_gate = bool(use_rich_lex_gate)
+        if use_subword_morphology is not None:
+            self.config.cplm_use_subword_morphology = bool(use_subword_morphology)
         if lexical_top_k is not None:
             self.config.cplm_lexical_top_k = int(lexical_top_k)
         if query_tile_size is not None:
@@ -8316,6 +8969,10 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                 "cplm_use_support_tilt",
                 "cplm_use_novel_lexical_mem",
                 "cplm_use_dirichlet_backoff",
+                "cplm_use_mkn_backoff",
+                "cplm_use_skip_bigram",
+                "cplm_use_rich_lex_gate",
+                "cplm_use_subword_morphology",
                 "cplm_lexical_top_k",
                 "cplm_query_tile_size",
             ):
@@ -8336,6 +8993,10 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                 or self.cplm_head.use_support_tilt != bool(self.config.cplm_use_support_tilt)
                 or self.cplm_head.use_novel_lexical_mem != bool(self.config.cplm_use_novel_lexical_mem)
                 or self.cplm_head.use_dirichlet_backoff != bool(getattr(self.config, "cplm_use_dirichlet_backoff", False))
+                or self.cplm_head.use_mkn_backoff != bool(getattr(self.config, "cplm_use_mkn_backoff", False))
+                or self.cplm_head.use_skip_bigram != bool(getattr(self.config, "cplm_use_skip_bigram", False))
+                or self.cplm_head.use_rich_lex_gate != bool(getattr(self.config, "cplm_use_rich_lex_gate", False))
+                or self.cplm_head.use_subword_morphology != bool(getattr(self.config, "cplm_use_subword_morphology", False))
                 or self.cplm_head.lexical_top_k != int(getattr(self.config, "cplm_lexical_top_k", 32))
             )
             if needs_rebuild:
@@ -8345,6 +9006,19 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                 new_head = CPLMPointerHead(self.config)
                 if dev.type != "meta":
                     new_head = new_head.to(device=dev, dtype=target_dtype)
+                    # Promote small master control gates & scalars to FP32 BEFORE copying old_sd so zero BF16 truncation occurs.
+                    for _mod_name in ("support_tilt_proj", "novel_lex_gate_proj", "morph_gate_proj"):
+                        _gm = getattr(new_head, _mod_name, None)
+                        if _gm is not None:
+                            _gm.float()
+                            _gm.weight._no_weight_decay = True
+                            if _gm.bias is not None:
+                                _gm.bias._no_weight_decay = True
+                    for _sname in ("raw_dirichlet_tau", "raw_count_gamma", "raw_skip_tau", "raw_beta_skip"):
+                        _sp = getattr(new_head, _sname, None)
+                        if _sp is not None:
+                            setattr(new_head, _sname, nn.Parameter(_sp.detach().to(device=dev, dtype=torch.float32)))
+                            getattr(new_head, _sname)._no_weight_decay = True
                     with torch.no_grad():
                         old_sd = old_head.state_dict()
                         new_sd = new_head.state_dict()
@@ -8359,6 +9033,7 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                         and new_head.use_novel_lexical_mem
                         and old_head.lexical_top_k == new_head.lexical_top_k
                     ):
+                        keep_skip = old_head.use_skip_bigram and new_head.use_skip_bigram
                         new_head.set_lexical_memory(
                             uni_keys=old_head.lex_uni_keys,
                             uni_ids=old_head.lex_uni_ids,
@@ -8366,18 +9041,16 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                             bi_keys=old_head.lex_bi_keys,
                             bi_ids=old_head.lex_bi_ids,
                             bi_cnts=old_head.lex_bi_cnts,
+                            skip_keys=old_head.lex_skip_keys if keep_skip else None,
+                            skip_ids=old_head.lex_skip_ids if keep_skip else None,
+                            skip_cnts=old_head.lex_skip_cnts if keep_skip else None,
                         )
-                    # Ensure small zero-init support/lexical control gates and Dirichlet scalars remain FP32 master precision.
-                    if new_head.support_tilt_proj is not None:
-                        new_head.support_tilt_proj.float()
-                    if new_head.novel_lex_gate_proj is not None:
-                        new_head.novel_lex_gate_proj.float()
-                    if new_head.raw_dirichlet_tau is not None:
-                        new_head.raw_dirichlet_tau = nn.Parameter(new_head.raw_dirichlet_tau.detach().float())
-                        new_head.raw_dirichlet_tau._no_weight_decay = True
-                    if new_head.raw_count_gamma is not None:
-                        new_head.raw_count_gamma = nn.Parameter(new_head.raw_count_gamma.detach().float())
-                        new_head.raw_count_gamma._no_weight_decay = True
+                    if old_head.use_subword_morphology and new_head.use_subword_morphology and int(old_head.morph_indptr.numel()) > 1:
+                        new_head.set_subword_morphology_csr(
+                            old_head.morph_stem_of_tok,
+                            old_head.morph_indptr,
+                            old_head.morph_members,
+                        )
                 self.cplm_head = new_head
         return self.cplm_head
 

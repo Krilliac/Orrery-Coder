@@ -114,6 +114,10 @@ def validate_core_v2_config(config: Any) -> None:
         "cplm_use_support_tilt",
         "cplm_use_novel_lexical_mem",
         "cplm_use_dirichlet_backoff",
+        "cplm_use_mkn_backoff",
+        "cplm_use_skip_bigram",
+        "cplm_use_rich_lex_gate",
+        "cplm_use_subword_morphology",
     ):
         val_b = getattr(config, cplm_bool, False if cplm_bool != "cplm_use_induction" else True)
         if not isinstance(val_b, bool):
@@ -146,6 +150,42 @@ def validate_core_v2_config(config: Any) -> None:
             raise ValueError("cplm_use_dirichlet_backoff=True requires cplm_use_uncertainty_gate=True.")
         if not getattr(config, "cplm_use_novel_lexical_mem", False):
             raise ValueError("cplm_use_dirichlet_backoff=True requires cplm_use_novel_lexical_mem=True.")
+    if getattr(config, "cplm_use_mkn_backoff", False):
+        if getattr(config, "cplm_use_dirichlet_backoff", False):
+            raise ValueError("cplm_use_mkn_backoff=True is mutually exclusive with cplm_use_dirichlet_backoff=True.")
+        if not getattr(config, "use_cplm_head", False):
+            raise ValueError("cplm_use_mkn_backoff=True requires use_cplm_head=True.")
+        if not getattr(config, "cplm_use_induction", True):
+            raise ValueError("cplm_use_mkn_backoff=True requires cplm_use_induction=True.")
+        if not getattr(config, "cplm_use_uncertainty_gate", False):
+            raise ValueError("cplm_use_mkn_backoff=True requires cplm_use_uncertainty_gate=True.")
+        if not getattr(config, "cplm_use_novel_lexical_mem", False):
+            raise ValueError("cplm_use_mkn_backoff=True requires cplm_use_novel_lexical_mem=True.")
+    if getattr(config, "cplm_use_skip_bigram", False):
+        if not getattr(config, "use_cplm_head", False):
+            raise ValueError("cplm_use_skip_bigram=True requires use_cplm_head=True.")
+        if not getattr(config, "cplm_use_induction", True):
+            raise ValueError("cplm_use_skip_bigram=True requires cplm_use_induction=True.")
+        if not getattr(config, "cplm_use_uncertainty_gate", False):
+            raise ValueError("cplm_use_skip_bigram=True requires cplm_use_uncertainty_gate=True.")
+        if not getattr(config, "cplm_use_novel_lexical_mem", False):
+            raise ValueError("cplm_use_skip_bigram=True requires cplm_use_novel_lexical_mem=True.")
+    if getattr(config, "cplm_use_rich_lex_gate", False):
+        if not getattr(config, "use_cplm_head", False):
+            raise ValueError("cplm_use_rich_lex_gate=True requires use_cplm_head=True.")
+        if not getattr(config, "cplm_use_induction", True):
+            raise ValueError("cplm_use_rich_lex_gate=True requires cplm_use_induction=True.")
+        if not getattr(config, "cplm_use_uncertainty_gate", False):
+            raise ValueError("cplm_use_rich_lex_gate=True requires cplm_use_uncertainty_gate=True.")
+        if not getattr(config, "cplm_use_novel_lexical_mem", False):
+            raise ValueError("cplm_use_rich_lex_gate=True requires cplm_use_novel_lexical_mem=True.")
+    if getattr(config, "cplm_use_subword_morphology", False):
+        if not getattr(config, "use_cplm_head", False):
+            raise ValueError("cplm_use_subword_morphology=True requires use_cplm_head=True.")
+        if not getattr(config, "cplm_use_induction", True):
+            raise ValueError("cplm_use_subword_morphology=True requires cplm_use_induction=True.")
+        if not getattr(config, "cplm_use_uncertainty_gate", False):
+            raise ValueError("cplm_use_subword_morphology=True requires cplm_use_uncertainty_gate=True.")
     cplm_lex_k = getattr(config, "cplm_lexical_top_k", 32)
     if isinstance(cplm_lex_k, bool) or not isinstance(cplm_lex_k, int) or cplm_lex_k < 1:
         raise ValueError(f"cplm_lexical_top_k must be an int >= 1, got {cplm_lex_k!r}")
@@ -485,6 +525,10 @@ class OrreryConfig(PretrainedConfig):
         cplm_use_support_tilt: bool = False,
         cplm_use_novel_lexical_mem: bool = False,
         cplm_use_dirichlet_backoff: bool = False,
+        cplm_use_mkn_backoff: bool = False,
+        cplm_use_skip_bigram: bool = False,
+        cplm_use_rich_lex_gate: bool = False,
+        cplm_use_subword_morphology: bool = False,
         cplm_lexical_top_k: int = 32,
         cplm_copy_bias_offset: float = -2.2,
         cplm_sink_bias: float = 1.0,
@@ -652,6 +696,10 @@ class OrreryConfig(PretrainedConfig):
         self.cplm_use_support_tilt = cplm_use_support_tilt
         self.cplm_use_novel_lexical_mem = cplm_use_novel_lexical_mem
         self.cplm_use_dirichlet_backoff = cplm_use_dirichlet_backoff
+        self.cplm_use_mkn_backoff = cplm_use_mkn_backoff
+        self.cplm_use_skip_bigram = cplm_use_skip_bigram
+        self.cplm_use_rich_lex_gate = cplm_use_rich_lex_gate
+        self.cplm_use_subword_morphology = cplm_use_subword_morphology
         self.cplm_lexical_top_k = cplm_lexical_top_k
         self.cplm_copy_bias_offset = (
             float(cplm_copy_bias_offset)

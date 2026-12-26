@@ -1398,9 +1398,36 @@ def export_orrery_to_gguf(
             use_support_tilt_cfg = bool(cfg.get("cplm_use_support_tilt", False))
             use_novel_lex_cfg = bool(cfg.get("cplm_use_novel_lexical_mem", False))
             use_dirichlet_backoff_cfg = bool(cfg.get("cplm_use_dirichlet_backoff", False))
+            use_mkn_backoff_cfg = bool(cfg.get("cplm_use_mkn_backoff", False))
+            use_skip_bigram_cfg = bool(cfg.get("cplm_use_skip_bigram", False))
+            use_rich_lex_gate_cfg = bool(cfg.get("cplm_use_rich_lex_gate", False))
+            use_subword_morph_cfg = bool(cfg.get("cplm_use_subword_morphology", False))
             use_induction_cfg = bool(cfg.get("cplm_use_induction", True))
             use_uncertainty_gate_cfg = bool(cfg.get("cplm_use_uncertainty_gate", False))
             lex_top_k_cfg = int(cfg.get("cplm_lexical_top_k", 32))
+            if use_mkn_backoff_cfg and use_dirichlet_backoff_cfg:
+                raise ValueError(
+                    "export_gguf: cplm_use_mkn_backoff=True is mutually exclusive with cplm_use_dirichlet_backoff=True."
+                )
+            if (use_mkn_backoff_cfg or use_skip_bigram_cfg or use_rich_lex_gate_cfg) and (
+                not use_novel_lex_cfg or not use_uncertainty_gate_cfg or not use_induction_cfg
+            ):
+                raise ValueError(
+                    "export_gguf: cplm_use_mkn_backoff / cplm_use_skip_bigram / cplm_use_rich_lex_gate require "
+                    "cplm_use_novel_lexical_mem=True, cplm_use_uncertainty_gate=True, and cplm_use_induction=True."
+                )
+            if use_subword_morph_cfg and (not use_uncertainty_gate_cfg or not use_induction_cfg):
+                raise ValueError(
+                    "export_gguf: cplm_use_subword_morphology=True requires "
+                    "cplm_use_uncertainty_gate=True and cplm_use_induction=True."
+                )
+            from orrery.cplm_lexical import (
+                SCORE_ENCODING_MKN_U16,
+                SCORE_ENCODING_RAW,
+                cplm_novel_lex_gate_in_features,
+                validate_subword_morphology_csr,
+            )
+
             dirichlet_keys = ("cplm_head.raw_dirichlet_tau", "cplm_head.raw_count_gamma")
             if use_dirichlet_backoff_cfg:
                 if not use_novel_lex_cfg or not use_uncertainty_gate_cfg or not use_induction_cfg:
@@ -1432,6 +1459,80 @@ def export_orrery_to_gguf(
                         raise ValueError(
                             f"Checkpoint has cplm_use_dirichlet_backoff=False, but unexpected Dirichlet tensor {stray_k!r} is present."
                         )
+            def _validate_fp32_scalar(key_name: str, label: str) -> None:
+                if key_name not in cplm_dict:
+                    raise ValueError(f"Checkpoint requires sidecar tensor {key_name!r} ({label}).")
+                dt = cplm_dict[key_name]
+                if not dt.is_floating_point():
+                    raise ValueError(f"Checkpoint {label} tensor {key_name!r} must be floating-point, got dtype={dt.dtype}.")
+                if tuple(dt.shape) not in ((), (1,)):
+                    raise ValueError(f"Checkpoint {label} tensor {key_name!r} shape {tuple(dt.shape)}; expected () or (1,).")
+                if not torch.isfinite(dt.float()).all():
+                    raise ValueError(f"CPLM {label} tensor {key_name!r} contains non-finite values.")
+                cplm_dict[key_name] = dt.detach().cpu().to(dtype=torch.float32).contiguous()
+
+            if use_skip_bigram_cfg and use_dirichlet_backoff_cfg:
+                _validate_fp32_scalar("cplm_head.raw_skip_tau", "skip Dirichlet precision")
+                if "cplm_head.raw_beta_skip" in cplm_dict:
+                    raise ValueError("Unexpected cplm_head.raw_beta_skip when cplm_use_dirichlet_backoff=True.")
+            elif use_skip_bigram_cfg:
+                _validate_fp32_scalar("cplm_head.raw_beta_skip", "skip-bigram scale")
+                if "cplm_head.raw_skip_tau" in cplm_dict:
+                    raise ValueError("Unexpected cplm_head.raw_skip_tau when cplm_use_dirichlet_backoff=False.")
+            else:
+                for stray_sk in ("cplm_head.raw_skip_tau", "cplm_head.raw_beta_skip"):
+                    if stray_sk in cplm_dict:
+                        raise ValueError(
+                            f"Checkpoint has cplm_use_skip_bigram=False, but unexpected skip scalar {stray_sk!r} is present."
+                        )
+
+            morph_req_keys = (
+                "cplm_head.morph_stem_of_tok",
+                "cplm_head.morph_indptr",
+                "cplm_head.morph_members",
+                "cplm_head.morph_gate_proj.weight",
+                "cplm_head.morph_gate_proj.bias",
+            )
+            eff_bos_raw = cfg.get("bos_token_id")
+            eff_bos_id = int(tok_payload["bos_token_id"] if eff_bos_raw is None else eff_bos_raw)
+            if use_subword_morph_cfg:
+                for req_k in morph_req_keys:
+                    if req_k not in cplm_dict:
+                        raise ValueError(
+                            f"Checkpoint has cplm_use_subword_morphology=True, missing required sidecar tensor {req_k!r}."
+                        )
+                validate_subword_morphology_csr(
+                    cplm_dict["cplm_head.morph_stem_of_tok"],
+                    cplm_dict["cplm_head.morph_indptr"],
+                    cplm_dict["cplm_head.morph_members"],
+                    vocab_size=vocab_size,
+                    sep_token_id=eff_bos_id,
+                    require_nonempty=True,
+                )
+                mw = cplm_dict["cplm_head.morph_gate_proj.weight"]
+                mb = cplm_dict["cplm_head.morph_gate_proj.bias"]
+                if tuple(mw.shape) != (1, 14) or not mw.is_floating_point() or not bool(torch.isfinite(mw.float()).all()):
+                    raise ValueError(f"Checkpoint has invalid morph_gate_proj.weight shape {tuple(mw.shape)} / dtype {mw.dtype}; expected finite float (1, 14).")
+                if tuple(mb.shape) != (1,) or not mb.is_floating_point() or not bool(torch.isfinite(mb.float()).all()):
+                    raise ValueError(f"Checkpoint has invalid morph_gate_proj.bias shape {tuple(mb.shape)} / dtype {mb.dtype}; expected finite float (1,).")
+                cplm_dict["cplm_head.morph_gate_proj.weight"] = mw.detach().cpu().to(dtype=torch.float32).contiguous()
+                cplm_dict["cplm_head.morph_gate_proj.bias"] = mb.detach().cpu().to(dtype=torch.float32).contiguous()
+            else:
+                for stray_mk in sorted(k for k in cplm_dict if k.startswith("cplm_head.morph_")):
+                    raise ValueError(
+                        f"Checkpoint has cplm_use_subword_morphology=False, but unexpected morphology tensor {stray_mk!r} is present."
+                    )
+            if not (use_novel_lex_cfg and use_skip_bigram_cfg):
+                for stray_sb in (
+                    "cplm_head.lex_skip_keys",
+                    "cplm_head.lex_skip_ids",
+                    "cplm_head.lex_skip_cnts",
+                ):
+                    if stray_sb in cplm_dict:
+                        raise ValueError(
+                            f"Checkpoint has cplm_use_skip_bigram={use_skip_bigram_cfg} / novel_lex={use_novel_lex_cfg}, "
+                            f"but unexpected skip buffer {stray_sb!r} is present."
+                        )
             if use_support_tilt_cfg:
                 for req_k in ("cplm_head.support_tilt_proj.weight", "cplm_head.support_tilt_proj.bias"):
                     if req_k not in cplm_dict:
@@ -1447,6 +1548,11 @@ def export_orrery_to_gguf(
                         f"{tuple(cplm_dict['cplm_head.support_tilt_proj.bias'].shape)}; expected (1,)."
                     )
             cplm_sidecar_path = out_path.with_suffix(out_path.suffix + ".cplm.safetensors")
+            score_enc_meta = (
+                SCORE_ENCODING_MKN_U16
+                if use_mkn_backoff_cfg
+                else (SCORE_ENCODING_RAW if use_novel_lex_cfg else "none")
+            )
             cplm_meta = {
                 "format": "pt",
                 "orrery_cplm_dim": str(int(cfg.get("cplm_dim", 64))),
@@ -1456,10 +1562,15 @@ def export_orrery_to_gguf(
                 "orrery_cplm_use_support_tilt": "1" if use_support_tilt_cfg else "0",
                 "orrery_cplm_use_novel_lexical_mem": "1" if use_novel_lex_cfg else "0",
                 "orrery_cplm_use_dirichlet_backoff": "1" if use_dirichlet_backoff_cfg else "0",
+                "orrery_cplm_use_mkn_backoff": "1" if use_mkn_backoff_cfg else "0",
+                "orrery_cplm_use_skip_bigram": "1" if use_skip_bigram_cfg else "0",
+                "orrery_cplm_use_rich_lex_gate": "1" if use_rich_lex_gate_cfg else "0",
+                "orrery_cplm_use_subword_morphology": "1" if use_subword_morph_cfg else "0",
+                "orrery_cplm_lex_score_encoding": score_enc_meta,
                 "orrery_cplm_lexical_top_k": str(lex_top_k_cfg),
                 "orrery_rope_theta": str(float(rope_theta)),
                 "orrery_rms_norm_eps": str(float(rms_eps)),
-                "orrery_bos_token_id": str(int(cfg.get("bos_token_id", tok_payload["bos_token_id"]))),
+                "orrery_bos_token_id": str(eff_bos_id),
             }
             if use_novel_lex_cfg:
                 req_lex = (
@@ -1472,10 +1583,22 @@ def export_orrery_to_gguf(
                     "cplm_head.lex_bi_ids",
                     "cplm_head.lex_bi_cnts",
                 )
+                if use_skip_bigram_cfg:
+                    req_lex = (
+                        *req_lex,
+                        "cplm_head.lex_skip_keys",
+                        "cplm_head.lex_skip_ids",
+                        "cplm_head.lex_skip_cnts",
+                    )
                 for req_k in req_lex:
                     if req_k not in cplm_dict:
                         raise ValueError(f"Checkpoint has cplm_use_novel_lexical_mem=True, missing required sidecar tensor {req_k!r}.")
-                expected_gate_in = 16 if use_dirichlet_backoff_cfg else 14
+                expected_gate_in = cplm_novel_lex_gate_in_features(
+                    use_dirichlet_backoff=use_dirichlet_backoff_cfg,
+                    use_mkn_backoff=use_mkn_backoff_cfg,
+                    use_skip_bigram=use_skip_bigram_cfg,
+                    use_rich_lex_gate=use_rich_lex_gate_cfg,
+                )
                 if tuple(cplm_dict["cplm_head.novel_lex_gate_proj.weight"].shape) != (1, expected_gate_in):
                     raise ValueError(
                         "Checkpoint has invalid novel_lex_gate_proj.weight shape "
@@ -1486,7 +1609,8 @@ def export_orrery_to_gguf(
                         "Checkpoint has invalid novel_lex_gate_proj.bias shape "
                         f"{tuple(cplm_dict['cplm_head.novel_lex_gate_proj.bias'].shape)}; expected (1,)."
                     )
-                for grp in ("uni", "bi"):
+                lex_groups = ("uni", "bi", "skip") if use_skip_bigram_cfg else ("uni", "bi")
+                for grp in lex_groups:
                     gk = cplm_dict[f"cplm_head.lex_{grp}_keys"]
                     gi = cplm_dict[f"cplm_head.lex_{grp}_ids"]
                     gc = cplm_dict[f"cplm_head.lex_{grp}_cnts"]
@@ -1495,8 +1619,14 @@ def export_orrery_to_gguf(
                             f"Invalid CPLM lexical {grp} buffer shapes for top_k={lex_top_k_cfg}: "
                             f"keys={tuple(gk.shape)}, ids={tuple(gi.shape)}, cnts={tuple(gc.shape)}"
                         )
-                if int(cplm_dict["cplm_head.lex_uni_keys"].numel()) == 0 and int(cplm_dict["cplm_head.lex_bi_keys"].numel()) == 0:
-                    raise ValueError("Checkpoint has cplm_use_novel_lexical_mem=True, but both lex_uni_keys and lex_bi_keys are empty.")
+                if use_skip_bigram_cfg and int(cplm_dict["cplm_head.lex_skip_keys"].numel()) == 0:
+                    raise ValueError("Checkpoint has cplm_use_skip_bigram=True, but lex_skip_keys is empty.")
+                if (
+                    int(cplm_dict["cplm_head.lex_uni_keys"].numel()) == 0
+                    and int(cplm_dict["cplm_head.lex_bi_keys"].numel()) == 0
+                    and (not use_skip_bigram_cfg or int(cplm_dict["cplm_head.lex_skip_keys"].numel()) == 0)
+                ):
+                    raise ValueError("Checkpoint has cplm_use_novel_lexical_mem=True, but all lexical tables are empty.")
                 if cplm_lex_format_key in ("csr_v1", "csr_u32"):
                     from orrery.cplm_lexical import encode_lexical_tables_csr
 
@@ -1507,14 +1637,19 @@ def export_orrery_to_gguf(
                         bi_keys=cplm_dict.pop("cplm_head.lex_bi_keys"),
                         bi_ids=cplm_dict.pop("cplm_head.lex_bi_ids"),
                         bi_cnts=cplm_dict.pop("cplm_head.lex_bi_cnts"),
+                        skip_keys=cplm_dict.pop("cplm_head.lex_skip_keys") if use_skip_bigram_cfg else None,
+                        skip_ids=cplm_dict.pop("cplm_head.lex_skip_ids") if use_skip_bigram_cfg else None,
+                        skip_cnts=cplm_dict.pop("cplm_head.lex_skip_cnts") if use_skip_bigram_cfg else None,
                         vocab_size=vocab_size,
                         top_k=lex_top_k_cfg,
                         counts_mode=("u32" if cplm_lex_format_key == "csr_u32" else "auto"),
+                        score_encoding=score_enc_meta,
                     )
                     cplm_dict.update(csr_tensors)
                     cplm_meta.update(csr_meta)
                     cplm_lex_meta_summary = {
                         "format": csr_meta["orrery_cplm_lex_format"],
+                        "score_encoding": csr_meta["orrery_cplm_lex_score_encoding"],
                         "uni_cnts_dtype": csr_meta["orrery_cplm_lex_uni_cnts_dtype"],
                         "bi_cnts_dtype": csr_meta["orrery_cplm_lex_bi_cnts_dtype"],
                         "ids_dtype": csr_meta["orrery_cplm_lex_ids_dtype"],
@@ -1523,6 +1658,14 @@ def export_orrery_to_gguf(
                         "uni_nnz": csr_meta["orrery_cplm_lex_uni_nnz"],
                         "bi_nnz": csr_meta["orrery_cplm_lex_bi_nnz"],
                     }
+                    if use_skip_bigram_cfg:
+                        cplm_lex_meta_summary.update(
+                            {
+                                "skip_cnts_dtype": csr_meta["orrery_cplm_lex_skip_cnts_dtype"],
+                                "skip_rows": csr_meta["orrery_cplm_lex_skip_rows"],
+                                "skip_nnz": csr_meta["orrery_cplm_lex_skip_nnz"],
+                            }
+                        )
                 else:
                     cplm_meta["orrery_cplm_lex_format"] = "dense_v1"
                     cplm_meta["orrery_cplm_lex_vocab_size"] = str(vocab_size)
@@ -1530,9 +1673,13 @@ def export_orrery_to_gguf(
                     cplm_meta["orrery_cplm_lex_bi_rows"] = str(int(cplm_dict["cplm_head.lex_bi_keys"].numel()))
                     cplm_lex_meta_summary = {
                         "format": "dense_v1",
+                        "score_encoding": score_enc_meta,
                         "uni_rows": cplm_meta["orrery_cplm_lex_uni_rows"],
                         "bi_rows": cplm_meta["orrery_cplm_lex_bi_rows"],
                     }
+                    if use_skip_bigram_cfg:
+                        cplm_meta["orrery_cplm_lex_skip_rows"] = str(int(cplm_dict["cplm_head.lex_skip_keys"].numel()))
+                        cplm_lex_meta_summary["skip_rows"] = cplm_meta["orrery_cplm_lex_skip_rows"]
             ckpt_base = os.path.realpath(str(ckpt_dir))
             ckpt_prefix = ckpt_base if ckpt_base.endswith(os.sep) else ckpt_base + os.sep
             rc_candidate = os.path.join(ckpt_base, "cplm_lexical_receipt.json")

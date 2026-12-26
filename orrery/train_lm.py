@@ -3372,6 +3372,10 @@ def _build_config_from_args(
         or getattr(args, "use_cplm_support_tilt", False)
         or getattr(args, "use_cplm_novel_lexical_mem", False)
         or getattr(args, "use_cplm_dirichlet_backoff", False)
+        or getattr(args, "use_cplm_mkn_backoff", False)
+        or getattr(args, "use_cplm_skip_bigram", False)
+        or getattr(args, "use_cplm_rich_lex_gate", False)
+        or getattr(args, "use_cplm_subword_morphology", False)
     ):
         preset_cfg["use_cplm_head"] = True
         preset_cfg["cplm_dim"] = int(getattr(args, "cplm_dim", 64))
@@ -3382,10 +3386,18 @@ def _build_config_from_args(
             or getattr(args, "use_cplm_support_tilt", False)
             or getattr(args, "use_cplm_novel_lexical_mem", False)
             or getattr(args, "use_cplm_dirichlet_backoff", False)
+            or getattr(args, "use_cplm_mkn_backoff", False)
+            or getattr(args, "use_cplm_skip_bigram", False)
+            or getattr(args, "use_cplm_rich_lex_gate", False)
+            or getattr(args, "use_cplm_subword_morphology", False)
         )
         preset_cfg["cplm_use_support_tilt"] = bool(getattr(args, "use_cplm_support_tilt", False))
         preset_cfg["cplm_use_novel_lexical_mem"] = bool(getattr(args, "use_cplm_novel_lexical_mem", False))
         preset_cfg["cplm_use_dirichlet_backoff"] = bool(getattr(args, "use_cplm_dirichlet_backoff", False))
+        preset_cfg["cplm_use_mkn_backoff"] = bool(getattr(args, "use_cplm_mkn_backoff", False))
+        preset_cfg["cplm_use_skip_bigram"] = bool(getattr(args, "use_cplm_skip_bigram", False))
+        preset_cfg["cplm_use_rich_lex_gate"] = bool(getattr(args, "use_cplm_rich_lex_gate", False))
+        preset_cfg["cplm_use_subword_morphology"] = bool(getattr(args, "use_cplm_subword_morphology", False))
         if getattr(args, "cplm_lexical_top_k", None) is not None:
             preset_cfg["cplm_lexical_top_k"] = int(args.cplm_lexical_top_k)
     if getattr(args, "resid_dropout", None) is not None:
@@ -3874,6 +3886,32 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--use-cplm-dirichlet-backoff",
         action="store_true",
         help="Enable Wave-11 A/B #13 H1 smooth Bayesian Dirichlet bi+uni backoff + sub-linear count power inside CPLM novel lexical memory",
+    )
+    parser.add_argument(
+        "--use-cplm-mkn-backoff",
+        action="store_true",
+        help="Enable Wave-12 A/B #14 projected Modified Kneser-Ney U16 log2 fixed-point scoring (mutually exclusive with --use-cplm-dirichlet-backoff)",
+    )
+    parser.add_argument(
+        "--use-cplm-skip-bigram",
+        action="store_true",
+        help="Enable intra-document <|file_sep|>-isolated gapped skip-bigram (t_{i-2}, *, t_i) lexical lookup inside CPLM novel lexical memory",
+    )
+    parser.add_argument(
+        "--use-cplm-rich-lex-gate",
+        action="store_true",
+        help="Enable zero-byte runtime lexical confidence features in CPLM novel_lex_gate_proj",
+    )
+    parser.add_argument(
+        "--use-cplm-subword-morphology",
+        action="store_true",
+        help="Enable static 125.5 KiB ByteLevel subword morphology stem CSR transfer with exact repeat preservation inside CPLM head",
+    )
+    parser.add_argument(
+        "--cplm-morphology-tokenizer-json",
+        type=Path,
+        default=None,
+        help="Path to tokenizer.json used to build the static subword morphology stem CSR graph when --use-cplm-subword-morphology is set",
     )
     parser.add_argument(
         "--cplm-lexical-data-dir",
@@ -4798,12 +4836,30 @@ def _validate_run_args(args: argparse.Namespace) -> None:
             problems.append("--use-cplm-dirichlet-backoff cannot be combined with --no-cplm-induction")
         if not getattr(args, "use_cplm_novel_lexical_mem", False) and getattr(args, "resume", None) is None:
             problems.append("--use-cplm-dirichlet-backoff on a fresh model requires --use-cplm-novel-lexical-mem")
+    if getattr(args, "use_cplm_mkn_backoff", False) and getattr(args, "use_cplm_dirichlet_backoff", False):
+        problems.append("--use-cplm-mkn-backoff is mutually exclusive with --use-cplm-dirichlet-backoff")
+    for _w13_attr, _w13_flag in (
+        ("use_cplm_mkn_backoff", "--use-cplm-mkn-backoff"),
+        ("use_cplm_skip_bigram", "--use-cplm-skip-bigram"),
+        ("use_cplm_rich_lex_gate", "--use-cplm-rich-lex-gate"),
+    ):
+        if getattr(args, _w13_attr, False):
+            if bool(getattr(args, "no_cplm_induction", False)):
+                problems.append(f"{_w13_flag} cannot be combined with --no-cplm-induction")
+            if not getattr(args, "use_cplm_novel_lexical_mem", False) and getattr(args, "resume", None) is None:
+                problems.append(f"{_w13_flag} on a fresh model requires --use-cplm-novel-lexical-mem")
+    if getattr(args, "use_cplm_subword_morphology", False) and bool(getattr(args, "no_cplm_induction", False)):
+        problems.append("--use-cplm-subword-morphology cannot be combined with --no-cplm-induction")
     if getattr(args, "tune", "full") == "cplm-head" and not (
         getattr(args, "use_cplm_head", False)
         or getattr(args, "use_cplm_uncertainty_gate", False)
         or getattr(args, "use_cplm_support_tilt", False)
         or getattr(args, "use_cplm_novel_lexical_mem", False)
         or getattr(args, "use_cplm_dirichlet_backoff", False)
+        or getattr(args, "use_cplm_mkn_backoff", False)
+        or getattr(args, "use_cplm_skip_bigram", False)
+        or getattr(args, "use_cplm_rich_lex_gate", False)
+        or getattr(args, "use_cplm_subword_morphology", False)
     ) and getattr(args, "resume", None) is None:
         problems.append("--tune cplm-head on a fresh model requires --use-cplm-head")
     opts = optim_opts_from_args(args)
@@ -6126,6 +6182,10 @@ def _main_body(
         or getattr(args, "use_cplm_support_tilt", False)
         or getattr(args, "use_cplm_novel_lexical_mem", False)
         or getattr(args, "use_cplm_dirichlet_backoff", False)
+        or getattr(args, "use_cplm_mkn_backoff", False)
+        or getattr(args, "use_cplm_skip_bigram", False)
+        or getattr(args, "use_cplm_rich_lex_gate", False)
+        or getattr(args, "use_cplm_subword_morphology", False)
         or getattr(args, "use_cplm_pmi_prior", False)
     ):
         if (
@@ -6138,6 +6198,8 @@ def _main_body(
                 "--use-cplm-dirichlet-backoff on --resume requires a checkpoint with "
                 "cplm_use_novel_lexical_mem=True or passing --use-cplm-novel-lexical-mem"
             )
+        if getattr(args, "use_cplm_mkn_backoff", False) and getattr(args, "use_cplm_dirichlet_backoff", False):
+            raise ValueError("--use-cplm-mkn-backoff is mutually exclusive with --use-cplm-dirichlet-backoff")
         had_existing_cplm = model.cplm_head is not None
         cli_args = sys.argv[1:] if argv is None else argv
         explicit_cplm_dim = any(a == "--cplm-dim" or a.startswith("--cplm-dim=") for a in cli_args)
@@ -6156,12 +6218,20 @@ def _main_body(
                     or getattr(args, "use_cplm_support_tilt", False)
                     or getattr(args, "use_cplm_novel_lexical_mem", False)
                     or getattr(args, "use_cplm_dirichlet_backoff", False)
+                    or getattr(args, "use_cplm_mkn_backoff", False)
+                    or getattr(args, "use_cplm_skip_bigram", False)
+                    or getattr(args, "use_cplm_rich_lex_gate", False)
+                    or getattr(args, "use_cplm_subword_morphology", False)
                 )
                 else None
             ),
             use_support_tilt=True if getattr(args, "use_cplm_support_tilt", False) else None,
             use_novel_lexical_mem=True if getattr(args, "use_cplm_novel_lexical_mem", False) else None,
             use_dirichlet_backoff=True if getattr(args, "use_cplm_dirichlet_backoff", False) else None,
+            use_mkn_backoff=True if getattr(args, "use_cplm_mkn_backoff", False) else None,
+            use_skip_bigram=True if getattr(args, "use_cplm_skip_bigram", False) else None,
+            use_rich_lex_gate=True if getattr(args, "use_cplm_rich_lex_gate", False) else None,
+            use_subword_morphology=True if getattr(args, "use_cplm_subword_morphology", False) else None,
             lexical_top_k=(
                 int(getattr(args, "cplm_lexical_top_k", 32))
                 if (
@@ -6176,6 +6246,8 @@ def _main_body(
             f"induction={cplm_mod.use_induction}, pmi_prior={cplm_mod.use_pmi_prior}, "
             f"uncertainty_gate={cplm_mod.use_uncertainty_gate}, support_tilt={cplm_mod.use_support_tilt}, "
             f"novel_lexical_mem={cplm_mod.use_novel_lexical_mem}, dirichlet_backoff={cplm_mod.use_dirichlet_backoff}, "
+            f"mkn_backoff={cplm_mod.use_mkn_backoff}, skip_bigram={cplm_mod.use_skip_bigram}, "
+            f"rich_lex_gate={cplm_mod.use_rich_lex_gate}, subword_morphology={cplm_mod.use_subword_morphology}, "
             f"lexical_top_k={cplm_mod.lexical_top_k}",
             flush=True,
         )
@@ -6298,6 +6370,55 @@ def _main_body(
                 f"receipt_sha256={cplm_lexical_receipt['receipt_sha256'][:16]}",
                 flush=True,
             )
+
+    if (
+        model.cplm_head is not None
+        and model.cplm_head.use_subword_morphology
+        and int(model.cplm_head.morph_indptr.numel()) <= 1
+    ):
+        from orrery.cplm_lexical import (
+            _MAX_MANIFEST_BYTES,
+            build_subword_morphology_csr,
+            read_json_file_bounded,
+        )
+
+        tok_json_path: Path | None = getattr(args, "cplm_morphology_tokenizer_json", None)
+        if tok_json_path is None and getattr(args, "data_dir", None) is not None:
+            data_base = os.path.normcase(os.path.realpath(str(args.data_dir)))
+            data_prefix = data_base if data_base.endswith(os.sep) else data_base + os.sep
+            man_real = os.path.normcase(os.path.realpath(os.path.join(data_base, "manifest.json")))
+            if man_real.startswith(data_prefix) and os.path.isfile(man_real):
+                try:
+                    man_d = read_json_file_bounded(
+                        man_real,
+                        max_bytes=_MAX_MANIFEST_BYTES,
+                        allowed_root=data_base,
+                        label="manifest.json",
+                    )
+                    t_dir = man_d.get("tokenizer_dir") if isinstance(man_d, dict) else None
+                    if isinstance(t_dir, str) and t_dir:
+                        tok_real = os.path.normcase(os.path.realpath(os.path.join(t_dir, "tokenizer.json")))
+                        if tok_real.startswith(data_prefix) and os.path.isfile(tok_real):
+                            tok_json_path = Path(tok_real)
+                except Exception:
+                    tok_json_path = None
+        if tok_json_path is None:
+            raise ValueError(
+                "CPLM subword morphology is enabled with an empty stem CSR graph; "
+                "pass --cplm-morphology-tokenizer-json pointing to tokenizer.json "
+                "(uncontained manifest tokenizer_dir entries are refused)."
+            )
+        m_stem, m_ptr, m_mem = build_subword_morphology_csr(
+            tok_json_path,
+            vocab_size=int(cfg.vocab_size),
+            sep_token_id=getattr(cfg, "bos_token_id", None),
+        )
+        model.cplm_head.set_subword_morphology_csr(m_stem, m_ptr, m_mem)
+        print(
+            f"CPLM subword morphology CSR built: classes={int(m_ptr.numel()) - 1:,}, "
+            f"eligible={int(m_mem.numel()):,}, bytes={int((m_stem.numel() + m_ptr.numel() + m_mem.numel()) * 2):,}",
+            flush=True,
+        )
 
     # Freeze & mark inactive sibling experts BEFORE GPU transfer so they NEVER allocate VRAM!
     resolved_train_layers: list[int] | None = None

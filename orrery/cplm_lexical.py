@@ -25,6 +25,7 @@ import torch
 _DEFAULT_CHUNK_BYTES = 4 * 1024 * 1024  # 2,097,152 uint16 tokens per read
 _MAX_CHUNK_BYTES = 64 * 1024 * 1024
 _MAX_MANIFEST_BYTES = 4 * 1024 * 1024
+_MAX_TOKENIZER_JSON_BYTES = 64 * 1024 * 1024
 _MAX_VOCAB_SIZE = 0x7FFFFFFF  # matches int32 dense buffers and positive I64 bi_keys
 _MAX_SIDECAR_HEADER_BYTES = 16 * 1024 * 1024
 _MAX_SIDECAR_BYTES = 512 * 1024 * 1024
@@ -38,6 +39,14 @@ _LOWER_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 LEX_FORMAT_CSR_V1 = "csr_v1"
 LEX_FORMAT_DENSE_V1 = "dense_v1"
+SCORE_ENCODING_RAW = "raw_counts_v1"
+SCORE_ENCODING_MKN_U16 = "mkn_u16_v1"
+# Exact log2 fixed-point U16 codebooks: score = 2^((k - 1) / rate - offset), code 0 reserved.
+MKN_U16_LOG_GRID: dict[str, tuple[int, int]] = {
+    "bi": (18, 2048),
+    "uni": (21, 3072),
+    "skip": (18, 2048),
+}
 _LEX_BUFFER_KEYS = (
     "cplm_head.lex_uni_keys",
     "cplm_head.lex_uni_ids",
@@ -45,6 +54,11 @@ _LEX_BUFFER_KEYS = (
     "cplm_head.lex_bi_keys",
     "cplm_head.lex_bi_ids",
     "cplm_head.lex_bi_cnts",
+)
+_LEX_SKIP_BUFFER_KEYS = (
+    "cplm_head.lex_skip_keys",
+    "cplm_head.lex_skip_ids",
+    "cplm_head.lex_skip_cnts",
 )
 _LEX_CSR_KEYS = (
     "cplm_head.lex_uni_keys",
@@ -56,8 +70,24 @@ _LEX_CSR_KEYS = (
     "cplm_head.lex_bi_ids",
     "cplm_head.lex_bi_cnts",
 )
+_LEX_SKIP_CSR_KEYS = (
+    "cplm_head.lex_skip_keys",
+    "cplm_head.lex_skip_indptr",
+    "cplm_head.lex_skip_ids",
+    "cplm_head.lex_skip_cnts",
+)
+_MORPH_BUFFER_KEYS = (
+    "cplm_head.morph_stem_of_tok",
+    "cplm_head.morph_indptr",
+    "cplm_head.morph_members",
+)
+_MORPH_GATE_KEYS = (
+    "cplm_head.morph_gate_proj.weight",
+    "cplm_head.morph_gate_proj.bias",
+)
 
 _ST_DTYPE_TO_TORCH: dict[str, torch.dtype] = {
+    "I16": torch.int16,
     "U16": torch.uint16,
     "U32": torch.uint32,
     "U64": torch.uint64,
@@ -67,6 +97,7 @@ _ST_DTYPE_TO_TORCH: dict[str, torch.dtype] = {
 }
 _TORCH_TO_ST_DTYPE: dict[torch.dtype, str] = {v: k for k, v in _ST_DTYPE_TO_TORCH.items()}
 _ST_DTYPE_TO_NUMPY: dict[str, np.dtype[Any]] = {
+    "I16": np.dtype("<i2"),
     "U16": np.dtype("<u2"),
     "U32": np.dtype("<u4"),
     "U64": np.dtype("<u8"),
@@ -76,8 +107,593 @@ _ST_DTYPE_TO_NUMPY: dict[str, np.dtype[Any]] = {
 }
 
 
+def cplm_novel_lex_gate_in_features(
+    *,
+    use_dirichlet_backoff: bool = False,
+    use_mkn_backoff: bool = False,
+    use_skip_bigram: bool = False,
+    use_rich_lex_gate: bool = False,
+) -> int:
+    """Shared input width for ``CPLMPointerHead.novel_lex_gate_proj`` (base 12 + mode extras)."""
+    del use_mkn_backoff  # cardinality-only M1/M3 and raw B3 share 2/3 extras; rich adds 6/9
+    if use_dirichlet_backoff:
+        extra = 6 if use_skip_bigram else 4
+        if use_rich_lex_gate:
+            extra += 3 if use_skip_bigram else 2
+        return 12 + extra
+    if use_rich_lex_gate:
+        return 12 + (9 if use_skip_bigram else 6)
+    return 12 + (3 if use_skip_bigram else 2)
+
+
+def encode_mkn_u16(scores: np.ndarray, group: str) -> np.ndarray:
+    """Encode strictly positive finite MKN scores to ``U16`` log2 fixed-point codes (code 0 reserved)."""
+    if group not in MKN_U16_LOG_GRID:
+        raise ValueError(f"Unknown MKN_U16 group {group!r}; expected one of {tuple(MKN_U16_LOG_GRID)}")
+    offset, rate = MKN_U16_LOG_GRID[group]
+    s64 = np.asarray(scores, dtype=np.float64)
+    if s64.size == 0:
+        return np.empty(s64.shape, dtype=np.dtype("<u2"))
+    if not bool(np.all(np.isfinite(s64) & (s64 > 0.0))):
+        raise ValueError(f"MKN_U16 {group}: non-positive or non-finite score before encode")
+    codes = 1.0 + np.rint((np.log2(s64) + offset) * rate)
+    if not bool(np.all((codes >= 1.0) & (codes <= 65535.0))):
+        raise ValueError(
+            f"MKN_U16 {group}: score outside LOG_GRID=({offset}, {rate}); "
+            f"score range [{float(s64.min())}, {float(s64.max())}], "
+            f"code range [{float(codes.min())}, {float(codes.max())}]"
+        )
+    return codes.astype(np.dtype("<u2"))
+
+
+def decode_mkn_u16(codes: np.ndarray, group: str) -> np.ndarray:
+    """Decode ``U16`` log2 fixed-point MKN codes ``2^((k - 1) / rate - offset)`` to FP32."""
+    if group not in MKN_U16_LOG_GRID:
+        raise ValueError(f"Unknown MKN_U16 group {group!r}; expected one of {tuple(MKN_U16_LOG_GRID)}")
+    offset, rate = MKN_U16_LOG_GRID[group]
+    arr = np.asarray(codes)
+    if arr.size == 0:
+        return np.empty(arr.shape, dtype=np.dtype("<f4"))
+    c_i64 = arr.astype(np.int64, copy=False)
+    if bool((c_i64 < 1).any() or (c_i64 > 65535).any()):
+        raise ValueError(f"MKN_U16 {group}: codes must lie in [1, 65535] (code 0 is reserved)")
+    return np.exp2((c_i64.astype(np.float64) - 1.0) / rate - offset).astype(np.dtype("<f4"))
+
+
+def counts_of_counts_mkn(
+    counts: np.ndarray,
+    *,
+    discount_override: tuple[float, float, float] | None = None,
+) -> dict[str, Any]:
+    """Compute exact Modified Kneser-Ney count-of-counts discounts ``(D1, D2, D3+)``."""
+    c = np.asarray(counts, dtype=np.int64)
+    n = [int(np.count_nonzero(c == i)) for i in range(1, 5)]
+    if discount_override is not None:
+        ds = [float(d) for d in discount_override]
+        if len(ds) != 3 or not all(np.isfinite(d) and 0.0 < d < r for r, d in enumerate(ds, 1)):
+            raise ValueError(f"Invalid MKN discount_override: {discount_override!r}")
+        return {"n1_to_n4": n, "Y": None, "D1_D2_D3plus": ds, "types": int(c.size), "count_sum": int(c.sum())}
+    if min(n) <= 0:
+        raise ValueError(f"Count-of-counts MKN estimator not identified: n1..n4={n}")
+    y = n[0] / (n[0] + 2.0 * n[1])
+    ds = [r - (r + 1.0) * y * n[r] / n[r - 1] for r in (1, 2, 3)]
+    if not all(0.0 < d < r for r, d in enumerate(ds, 1)):
+        raise ValueError(f"Invalid MKN discounts (no silent clamping): {ds}")
+    return {"n1_to_n4": n, "Y": float(y), "D1_D2_D3plus": ds, "types": int(c.size), "count_sum": int(c.sum())}
+
+
+def canonical_subword_stem(surface: str) -> str | None:
+    """Linear ASCII scan canonicalizer for ByteLevel vocab surfaces (zero regexes).
+
+    Strips maximal leading run of ``\\u0120`` (``Ġ``), ASCII space ``' '``, and ``'_'``;
+    requires remainder matching ASCII ``[A-Za-z][A-Za-z0-9]*`` and folds ASCII uppercase to lowercase.
+    """
+    if not isinstance(surface, str) or not surface:
+        return None
+    i = 0
+    n = len(surface)
+    while i < n and surface[i] in ("\u0120", " ", "_"):
+        i += 1
+    if i >= n:
+        return None
+    c0 = surface[i]
+    if not (("A" <= c0 <= "Z") or ("a" <= c0 <= "z")):
+        return None
+    out_chars: list[str] = [chr(ord(c0) + 32) if "A" <= c0 <= "Z" else c0]
+    for ch in surface[i + 1 :]:
+        if "A" <= ch <= "Z":
+            out_chars.append(chr(ord(ch) + 32))
+        elif ("a" <= ch <= "z") or ("0" <= ch <= "9"):
+            out_chars.append(ch)
+        else:
+            return None
+    return "".join(out_chars)
+
+
+def validate_subword_morphology_csr(
+    stem_of_tok: torch.Tensor,
+    indptr: torch.Tensor,
+    members: torch.Tensor,
+    *,
+    vocab_size: int | None = None,
+    sep_token_id: int | None = None,
+    require_nonempty: bool = False,
+) -> dict[str, int]:
+    """Validate static subword morphology CSR invariants fail-closed."""
+    if stem_of_tok.ndim != 1 or stem_of_tok.dtype != torch.int16:
+        raise ValueError(
+            f"morph_stem_of_tok must be 1-D int16, got shape={tuple(stem_of_tok.shape)}, dtype={stem_of_tok.dtype}"
+        )
+    if indptr.ndim != 1 or indptr.dtype != torch.uint16:
+        raise ValueError(
+            f"morph_indptr must be 1-D uint16, got shape={tuple(indptr.shape)}, dtype={indptr.dtype}"
+        )
+    if members.ndim != 1 or members.dtype != torch.uint16:
+        raise ValueError(
+            f"morph_members must be 1-D uint16, got shape={tuple(members.shape)}, dtype={members.dtype}"
+        )
+    v_len = int(stem_of_tok.numel())
+    if vocab_size is not None and v_len != int(vocab_size):
+        raise ValueError(f"morph_stem_of_tok length {v_len} != vocab_size {vocab_size}")
+    if int(indptr.numel()) < 1:
+        raise ValueError("morph_indptr must have length >= 1")
+    s_np = stem_of_tok.detach().cpu().numpy()
+    ip_np = indptr.detach().cpu().numpy().astype(np.int64, copy=False)
+    m_np = members.detach().cpu().numpy().astype(np.int64, copy=False)
+    num_classes = int(ip_np.size) - 1
+    if int(ip_np[0]) != 0:
+        raise ValueError(f"morph_indptr[0] must be 0, got {int(ip_np[0])}")
+    if int(ip_np[-1]) != int(m_np.size):
+        raise ValueError(f"morph_indptr[-1] ({int(ip_np[-1])}) != len(morph_members) ({int(m_np.size)})")
+    if num_classes == 0:
+        if require_nonempty:
+            raise ValueError("Subword morphology CSR graph is empty (0 classes)")
+        if bool((s_np != -1).any()):
+            raise ValueError("morph_stem_of_tok contains non-negative stem ID while morph_indptr has 0 classes")
+        return {"vocab_size": v_len, "classes": 0, "eligible_tokens": 0}
+    if int(s_np.min()) < -1 or int(s_np.max()) >= num_classes:
+        raise ValueError(f"morph_stem_of_tok values out of [-1, {num_classes - 1}] range")
+    if sep_token_id is not None and 0 <= int(sep_token_id) < v_len and int(s_np[int(sep_token_id)]) != -1:
+        raise ValueError(f"morph_stem_of_tok[sep_token_id={sep_token_id}] must be -1")
+    sizes = ip_np[1:] - ip_np[:-1]
+    if bool((sizes < 1).any()):
+        raise ValueError("morph_indptr contains an empty stem class")
+    if int(m_np.min()) < 0 or int(m_np.max()) >= v_len:
+        raise ValueError(f"morph_members token ID out of [0, {v_len - 1}] range")
+    eligible = np.flatnonzero(s_np >= 0)
+    if eligible.size != m_np.size:
+        raise ValueError(f"morph_members length ({m_np.size}) != eligible token count ({eligible.size})")
+    class_of_slot = np.repeat(np.arange(num_classes, dtype=np.int64), sizes)
+    if not bool(np.array_equal(s_np[m_np], class_of_slot)):
+        raise ValueError("morph_members does not match morph_stem_of_tok class assignments")
+    if m_np.size > 1:
+        same_cls = class_of_slot[1:] == class_of_slot[:-1]
+        if bool((same_cls & (m_np[1:] <= m_np[:-1])).any()):
+            raise ValueError("morph_members must be strictly sorted ascending within each stem class")
+    return {
+        "vocab_size": v_len,
+        "classes": num_classes,
+        "eligible_tokens": int(m_np.size),
+        "bytes": int(stem_of_tok.numel() * 2 + indptr.numel() * 2 + members.numel() * 2),
+    }
+
+
+def build_subword_morphology_csr(
+    tokenizer_or_vocab: str | Path | Mapping[str, int],
+    *,
+    vocab_size: int | None = None,
+    special_ids: Sequence[int] | set[int] = (),
+    sep_token_id: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build deterministic ``(morph_stem_of_tok: int16[V], morph_indptr: uint16[C+1], morph_members: uint16[I])``.
+
+    Accepts a ``tokenizer.json`` path (zero-mmap read) or an in-memory ``{surface: id}`` vocabulary mapping.
+    """
+    specials: set[int] = {int(s) for s in special_ids}
+    if isinstance(tokenizer_or_vocab, (str, Path)):
+        spec = read_json_file_bounded(
+            tokenizer_or_vocab,
+            max_bytes=_MAX_TOKENIZER_JSON_BYTES,
+            label="tokenizer.json",
+        )
+        if not isinstance(spec, dict) or not isinstance(spec.get("model"), dict):
+            raise ValueError("tokenizer.json missing dict 'model' object")
+        vocab_map = spec["model"].get("vocab")
+        if not isinstance(vocab_map, dict):
+            raise ValueError("tokenizer.json missing dict model.vocab")
+        added = spec.get("added_tokens", ())
+        if not isinstance(added, list):
+            added = ()
+        for entry in added:
+            if isinstance(entry, dict) and entry.get("special") and "id" in entry:
+                specials.add(int(entry["id"]))
+        if sep_token_id is None and "<|file_sep|>" in vocab_map:
+            sep_token_id = int(vocab_map["<|file_sep|>"])
+        eff_v = len(vocab_map) if vocab_size is None else int(vocab_size)
+    else:
+        vocab_map = tokenizer_or_vocab
+        eff_v = len(vocab_map) if vocab_size is None else int(vocab_size)
+
+    if eff_v <= 0 or eff_v > 65536:
+        raise ValueError(f"Subword morphology uint16 CSR supports vocab_size in [1, 65536], got {eff_v}")
+    if sep_token_id is not None:
+        specials.add(int(sep_token_id))
+
+    groups: dict[str, list[int]] = {}
+    for surface, raw_id in vocab_map.items():
+        tok_id = int(raw_id)
+        if tok_id < 0 or tok_id >= eff_v or tok_id in specials:
+            continue
+        stem_key = canonical_subword_stem(surface)
+        if stem_key is not None:
+            groups.setdefault(stem_key, []).append(tok_id)
+
+    sorted_keys = sorted(groups)
+    num_classes = len(sorted_keys)
+    if num_classes > 32767:
+        raise ValueError(f"Subword morphology class count {num_classes} exceeds int16 maximum (32767)")
+
+    stem_np = np.full(eff_v, -1, dtype=np.dtype("<i2"))
+    indptr_list: list[int] = [0]
+    members_list: list[int] = []
+    for cls_id, key in enumerate(sorted_keys):
+        cls_members = sorted(set(groups[key]))
+        for m_id in cls_members:
+            stem_np[m_id] = cls_id
+        members_list.extend(cls_members)
+        indptr_list.append(len(members_list))
+
+    if len(members_list) > 65535:
+        raise ValueError(f"Subword morphology eligible token count {len(members_list)} exceeds uint16 maximum (65535)")
+
+    stem_t = torch.from_numpy(np.ascontiguousarray(stem_np))
+    indptr_t = torch.from_numpy(np.ascontiguousarray(indptr_list, dtype=np.dtype("<u2")))
+    members_t = torch.from_numpy(np.ascontiguousarray(members_list, dtype=np.dtype("<u2")))
+    validate_subword_morphology_csr(stem_t, indptr_t, members_t, vocab_size=eff_v, sep_token_id=sep_token_id)
+    return stem_t, indptr_t, members_t
+
+
+def _project_mkn_table_dense(
+    *,
+    group: str,
+    keys: np.ndarray,
+    raw: np.ndarray,
+    main: np.ndarray,
+    shift: int,
+    vocab_size: int,
+    min_count: int,
+    top_k: int,
+    base: np.ndarray | None = None,
+    discount_override: tuple[float, float, float] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any]]:
+    """Project Modified Kneser-Ney scores onto ``(raw >= min_count, top_k)`` dense buffers with exact U16 quantization."""
+    mask = (1 << shift) - 1
+    if keys.size == 0:
+        return (
+            torch.empty(0, dtype=torch.int64),
+            torch.empty((0, top_k), dtype=torch.int32),
+            torch.empty((0, top_k), dtype=torch.float32),
+            {"group": group, "retained_contexts": 0, "retained_entries": 0},
+        )
+    coc = counts_of_counts_mkn(main, discount_override=discount_override)
+    discount = np.array([0.0, *coc["D1_D2_D3plus"]], dtype=np.float64)
+    context = keys >> shift
+    starts = np.r_[0, np.flatnonzero(context[1:] != context[:-1]) + 1]
+    totals = np.add.reduceat(main, starts).astype(np.float64)
+    removed = np.add.reduceat(discount[np.minimum(main, 3)], starts)
+
+    keep = np.flatnonzero(raw >= min_count)
+    if keep.size == 0:
+        return (
+            torch.empty(0, dtype=torch.int64),
+            torch.empty((0, top_k), dtype=torch.int32),
+            torch.empty((0, top_k), dtype=torch.float32),
+            {"group": group, "retained_contexts": 0, "retained_entries": 0, **coc},
+        )
+    keep = keep[np.lexsort((keys[keep] & mask, -raw[keep], context[keep]))]
+    ctx = context[keep]
+    first = np.r_[0, np.flatnonzero(ctx[1:] != ctx[:-1]) + 1]
+    sizes = np.diff(np.r_[first, len(ctx)])
+    keep = keep[np.arange(len(keep)) - np.repeat(first, sizes) < top_k]
+    sizes = np.minimum(sizes, top_k)
+    ptr = np.r_[0, np.cumsum(sizes)].astype(np.int64)
+    row = ctx[first]
+    at = np.searchsorted(context[starts], row)
+    ids = (keys[keep] & mask).astype(np.int64)
+
+    kept_c = main[keep].astype(np.float64)
+    direct = kept_c - discount[np.minimum(main[keep], 3)]
+    remain = totals[at] - np.add.reduceat(direct, ptr[:-1])
+    if bool(np.any(remain <= 0.0)):
+        raise ValueError(f"MKN {group}: non-positive remaining backoff mass")
+
+    if group in ("bi", "skip"):
+        scores = direct / np.repeat(remain, sizes)
+        row_out = ((row >> shift) << 32) | (row & mask)
+    else:
+        assert base is not None
+        scores = (direct + np.repeat(remain, sizes) * base[ids]) / np.repeat(totals[at], sizes)
+        row_out = row
+
+    f32 = scores.astype(np.dtype("<f4"))
+    u16 = encode_mkn_u16(f32, group)
+    q_f32 = decode_mkn_u16(u16, group)
+
+    # Canonical per-row ordering by (-u16_code, id) matching CSR v1 verifier.
+    grp = np.repeat(np.arange(len(row_out), dtype=np.int64), sizes)
+    order = np.lexsort((ids, -u16.astype(np.int64), grp))
+    ids_ord = ids[order].astype(np.int32)
+    val_ord = q_f32[order].astype(np.float32)
+
+    n_rows = int(row_out.size)
+    dense_ids = np.full((n_rows, top_k), vocab_size, dtype=np.int32)
+    dense_cnts = np.zeros((n_rows, top_k), dtype=np.float32)
+    row_idx = grp[order]
+    col_idx = np.arange(ids_ord.size, dtype=np.int64) - np.repeat(ptr[:-1], sizes)
+    dense_ids[row_idx, col_idx] = ids_ord
+    dense_cnts[row_idx, col_idx] = val_ord
+
+    info = {
+        **coc,
+        "group": group,
+        "retained_contexts": n_rows,
+        "retained_entries": int(ids_ord.size),
+        "min_u16_code": int(u16.min()),
+        "max_u16_code": int(u16.max()),
+        "mean_gamma": float((removed / totals).mean()),
+    }
+    return (
+        torch.from_numpy(np.ascontiguousarray(row_out, dtype=np.int64)),
+        torch.from_numpy(np.ascontiguousarray(dense_ids, dtype=np.int32)),
+        torch.from_numpy(np.ascontiguousarray(dense_cnts, dtype=np.float32)),
+        info,
+    )
+
+
+def _pack_raw_table_dense(
+    *,
+    group: str,
+    keys: np.ndarray,
+    raw: np.ndarray,
+    shift: int,
+    vocab_size: int,
+    min_count: int,
+    top_k: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    mask = (1 << shift) - 1
+    keep = np.flatnonzero(raw >= min_count)
+    if keep.size == 0:
+        return (
+            torch.empty(0, dtype=torch.int64),
+            torch.empty((0, top_k), dtype=torch.int32),
+            torch.empty((0, top_k), dtype=torch.float32),
+            0,
+        )
+    context = keys >> shift
+    keep = keep[np.lexsort((keys[keep] & mask, -raw[keep], context[keep]))]
+    ctx = context[keep]
+    first = np.r_[0, np.flatnonzero(ctx[1:] != ctx[:-1]) + 1]
+    sizes = np.diff(np.r_[first, len(ctx)])
+    sel = np.arange(len(keep)) - np.repeat(first, sizes) < top_k
+    keep = keep[sel]
+    sizes = np.minimum(sizes, top_k)
+    ptr = np.r_[0, np.cumsum(sizes)].astype(np.int64)
+    row = ctx[first]
+    row_out = (((row >> shift) << 32) | (row & mask)) if group in ("bi", "skip") else row
+    ids = (keys[keep] & mask).astype(np.int32)
+    vals = raw[keep].astype(np.float32)
+
+    n_rows = int(row_out.size)
+    dense_ids = np.full((n_rows, top_k), vocab_size, dtype=np.int32)
+    dense_cnts = np.zeros((n_rows, top_k), dtype=np.float32)
+    row_idx = np.repeat(np.arange(n_rows, dtype=np.int64), sizes)
+    col_idx = np.arange(ids.size, dtype=np.int64) - np.repeat(ptr[:-1], sizes)
+    dense_ids[row_idx, col_idx] = ids
+    dense_cnts[row_idx, col_idx] = vals
+    return (
+        torch.from_numpy(np.ascontiguousarray(row_out, dtype=np.int64)),
+        torch.from_numpy(np.ascontiguousarray(dense_ids, dtype=np.int32)),
+        torch.from_numpy(np.ascontiguousarray(dense_cnts, dtype=np.float32)),
+        int(ids.size),
+    )
+
+
+def build_cplm_mkn_and_skip_tables(
+    chunks: Iterator[torch.Tensor | None],
+    *,
+    vocab_size: int,
+    bos_token_id: int | None = None,
+    min_count: int = 2,
+    top_k: int = 32,
+    use_mkn_backoff: bool = True,
+    use_skip_bigram: bool = True,
+    mkn_discounts: tuple[float, float, float] | None = None,
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """Streaming, ``<|file_sep|>``-isolated builder for ``uni``, ``bi``, and optional ``skip`` lexical tables.
+
+    When ``use_mkn_backoff=True``, emits exact ``MKN_U16`` log2-grid-decoded FP32 tables ready for lossless
+    ``score_encoding="mkn_u16_v1"`` CSR export.
+    """
+    shift = max(1, (int(vocab_size) - 1).bit_length())
+    if 3 * shift > 63:
+        raise ValueError(f"vocab_size={vocab_size} exceeds 63-bit packed trigram key capacity")
+    mask = (1 << shift) - 1
+    sep_id = int(bos_token_id) if bos_token_id is not None else -1
+
+    prev = np.empty(0, dtype=np.int64)
+    bg_parts: list[np.ndarray] = []
+    tg_parts: list[np.ndarray] = []
+    sk_parts: list[np.ndarray] = []
+    for chunk in chunks:
+        if chunk is None:
+            prev = np.empty(0, dtype=np.int64)
+            continue
+        arr = chunk.detach().cpu().to(torch.int64).numpy().reshape(-1)
+        if arr.size == 0:
+            continue
+        if int(arr.min()) < 0 or int(arr.max()) >= vocab_size:
+            raise ValueError(f"Token ID out of [0, {vocab_size - 1}] range in lexical builder")
+        a = np.concatenate((prev, arr)) if prev.size > 0 else arr
+        lp = int(prev.size)
+        j1 = max(1, lp)
+        if a.size > j1:
+            valid_u = a[j1:] != sep_id
+            if bool(valid_u.any()):
+                bg_parts.append(((a[j1 - 1 : -1] << shift) | a[j1:])[valid_u])
+        j2 = max(2, lp)
+        if a.size > j2:
+            valid_b = (a[j2 - 1 : -1] != sep_id) & (a[j2:] != sep_id)
+            if bool(valid_b.any()):
+                tg_parts.append(((a[j2 - 2 : -2] << (2 * shift)) | (a[j2 - 1 : -1] << shift) | a[j2:])[valid_b])
+        if use_skip_bigram:
+            j3 = max(3, lp)
+            if a.size > j3:
+                valid_s = (a[j3 - 2 : -2] != sep_id) & (a[j3 - 1 : -1] != sep_id) & (a[j3:] != sep_id)
+                if bool(valid_s.any()):
+                    sk_parts.append(((a[j3 - 3 : -3] << (2 * shift)) | (a[j3 - 1 : -1] << shift) | a[j3:])[valid_s])
+        prev = a[-3:].copy()
+
+    def _reduce(parts: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+        if not parts:
+            return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+        k, c = np.unique(np.concatenate(parts), return_counts=True)
+        parts.clear()
+        return k.astype(np.int64, copy=False), c.astype(np.int64, copy=False)
+
+    k1, c1 = _reduce(bg_parts)
+    k2, c2 = _reduce(tg_parts)
+    ksk, csk = _reduce(sk_parts) if use_skip_bigram else (np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64))
+
+    stats: dict[str, Any] = {
+        "score_encoding": SCORE_ENCODING_MKN_U16 if use_mkn_backoff else SCORE_ENCODING_RAW,
+    }
+    out_bufs: dict[str, torch.Tensor] = {}
+
+    if use_mkn_backoff:
+        global_f = np.bincount(k1 & mask, minlength=vocab_size).astype(np.float64)
+        base = (global_f + 0.5) / (float(len(k1)) + 0.5 * float(vocab_size))
+        lower = np.zeros_like(k1)
+        if k2.size > 0 and k1.size > 0:
+            suffix, num_prefix = np.unique(k2 & ((1 << (2 * shift)) - 1), return_counts=True)
+            where = np.searchsorted(k1, suffix)
+            hit_w = where < k1.size
+            hit_w[hit_w] &= k1[where[hit_w]] == suffix[hit_w]
+            lower[where[hit_w]] = num_prefix[hit_w]
+        missing = lower == 0
+        lower[missing] = c1[missing]
+
+        uk, ui, uc, u_info = _project_mkn_table_dense(
+            group="uni",
+            keys=k1,
+            raw=c1,
+            main=lower,
+            shift=shift,
+            vocab_size=vocab_size,
+            min_count=min_count,
+            top_k=top_k,
+            base=base,
+            discount_override=mkn_discounts,
+        )
+        bk, bi, bc, b_info = _project_mkn_table_dense(
+            group="bi",
+            keys=k2,
+            raw=c2,
+            main=c2,
+            shift=shift,
+            vocab_size=vocab_size,
+            min_count=min_count,
+            top_k=top_k,
+            discount_override=mkn_discounts,
+        )
+        stats["uni_contexts"] = int(uk.numel())
+        stats["bi_contexts"] = int(bk.numel())
+        stats["stored_entries"] = int(u_info["retained_entries"]) + int(b_info["retained_entries"])
+        stats["uni_mkn"] = u_info
+        stats["bi_mkn"] = b_info
+        out_bufs.update({"uni_keys": uk, "uni_ids": ui, "uni_cnts": uc, "bi_keys": bk, "bi_ids": bi, "bi_cnts": bc})
+        if use_skip_bigram:
+            sk_k, sk_i, sk_c, sk_info = _project_mkn_table_dense(
+                group="skip",
+                keys=ksk,
+                raw=csk,
+                main=csk,
+                shift=shift,
+                vocab_size=vocab_size,
+                min_count=min_count,
+                top_k=top_k,
+                discount_override=mkn_discounts,
+            )
+            stats["skip_contexts"] = int(sk_k.numel())
+            stats["stored_entries"] += int(sk_info["retained_entries"])
+            stats["skip_mkn"] = sk_info
+            out_bufs.update({"skip_keys": sk_k, "skip_ids": sk_i, "skip_cnts": sk_c})
+    else:
+        uk, ui, uc, n_u = _pack_raw_table_dense(
+            group="uni", keys=k1, raw=c1, shift=shift, vocab_size=vocab_size, min_count=min_count, top_k=top_k
+        )
+        bk, bi, bc, n_b = _pack_raw_table_dense(
+            group="bi", keys=k2, raw=c2, shift=shift, vocab_size=vocab_size, min_count=min_count, top_k=top_k
+        )
+        stats["uni_contexts"] = int(uk.numel())
+        stats["bi_contexts"] = int(bk.numel())
+        stats["stored_entries"] = n_u + n_b
+        out_bufs.update({"uni_keys": uk, "uni_ids": ui, "uni_cnts": uc, "bi_keys": bk, "bi_ids": bi, "bi_cnts": bc})
+        if use_skip_bigram:
+            sk_k, sk_i, sk_c, n_sk = _pack_raw_table_dense(
+                group="skip", keys=ksk, raw=csk, shift=shift, vocab_size=vocab_size, min_count=min_count, top_k=top_k
+            )
+            stats["skip_contexts"] = int(sk_k.numel())
+            stats["stored_entries"] += n_sk
+            out_bufs.update({"skip_keys": sk_k, "skip_ids": sk_i, "skip_cnts": sk_c})
+
+    return out_bufs, stats
+
+
 def _root_prefix(root_base: str) -> str:
     return root_base if root_base.endswith(os.sep) else root_base + os.sep
+
+
+def read_json_file_bounded(
+    path: str | Path,
+    *,
+    max_bytes: int = _MAX_MANIFEST_BYTES,
+    allowed_root: str | Path | None = None,
+    label: str = "JSON file",
+) -> Any:
+    """Safely read a JSON file via canonical path checks, ``O_NOFOLLOW``, ``S_ISREG``, and strict size bound."""
+    raw_path = Path(path)
+    if raw_path.is_symlink():
+        raise ValueError(f"Refusing symlinked {label}: {raw_path}")
+    real_p = os.path.normcase(os.path.realpath(str(raw_path)))
+    if allowed_root is not None:
+        root_base = os.path.normcase(os.path.realpath(str(allowed_root)))
+        root_prefix = _root_prefix(root_base)
+        if not real_p.startswith(root_prefix):
+            raise ValueError(f"{label} resolves outside allowed root {root_base}: {raw_path}")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(real_p, flags)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"{label} does not exist: {raw_path}") from exc
+    except OSError as exc:
+        raise ValueError(f"Refusing {label} {raw_path}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{label} is not a regular file: {raw_path}")
+        file_size = int(st.st_size)
+        if file_size > max_bytes:
+            raise ValueError(f"{label} ({file_size} bytes) exceeds max_bytes ({max_bytes}): {raw_path}")
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            data = fh.read(file_size + 1)
+        if len(data) != file_size:
+            raise ValueError(f"{label} size changed during read: {raw_path}")
+    finally:
+        os.close(fd)
+    try:
+        return json.loads(data.decode("utf-8"))
+    except Exception as exc:
+        raise ValueError(f"Corrupt JSON in {label} {raw_path}: {exc}") from exc
 
 
 def _safe_child_file(root_dir: Path, raw_name: str, *, label: str) -> Path:
@@ -202,10 +818,15 @@ def build_cplm_lexical_memory_from_dir(
     val_source_paths: Sequence[Path] = (),
     chunk_bytes: int = _DEFAULT_CHUNK_BYTES,
     receipt_path: Path | None = None,
+    use_mkn_backoff: bool | None = None,
+    use_skip_bigram: bool | None = None,
+    mkn_discounts: tuple[float, float, float] | None = None,
 ) -> dict[str, Any]:
     """Stream uint16 `.bin` shards into ``head.build_and_set_lexical_memory`` with disjointness proofs."""
     if not bool(getattr(head, "use_novel_lexical_mem", False)):
         raise ValueError("CPLM lexical builder requires config.cplm_use_novel_lexical_mem=True")
+    eff_mkn = bool(getattr(head, "use_mkn_backoff", False)) if use_mkn_backoff is None else bool(use_mkn_backoff)
+    eff_skip = bool(getattr(head, "use_skip_bigram", False)) if use_skip_bigram is None else bool(use_skip_bigram)
     if isinstance(max_tokens, bool) or int(max_tokens) < 1:
         raise ValueError(f"cplm_lexical_max_tokens must be >= 1, got {max_tokens!r}")
     if isinstance(min_count, bool) or int(min_count) < 1:
@@ -394,11 +1015,34 @@ def build_cplm_lexical_memory_from_dir(
                 }
             )
 
-    build_stats = head.build_and_set_lexical_memory(
-        _iter_token_chunks(),
-        bos_token_id=eff_bos,
-        min_count=eff_min_count,
-    )
+    if eff_mkn or eff_skip:
+        bufs, build_stats = build_cplm_mkn_and_skip_tables(
+            _iter_token_chunks(),
+            vocab_size=int(getattr(head, "vocab_size")),
+            bos_token_id=eff_bos,
+            min_count=eff_min_count,
+            top_k=int(getattr(head, "lexical_top_k", 32)),
+            use_mkn_backoff=eff_mkn,
+            use_skip_bigram=eff_skip,
+            mkn_discounts=mkn_discounts,
+        )
+        head.set_lexical_memory(
+            uni_keys=bufs["uni_keys"],
+            uni_ids=bufs["uni_ids"],
+            uni_cnts=bufs["uni_cnts"],
+            bi_keys=bufs["bi_keys"],
+            bi_ids=bufs["bi_ids"],
+            bi_cnts=bufs["bi_cnts"],
+            skip_keys=bufs.get("skip_keys"),
+            skip_ids=bufs.get("skip_ids"),
+            skip_cnts=bufs.get("skip_cnts"),
+        )
+    else:
+        build_stats = head.build_and_set_lexical_memory(
+            _iter_token_chunks(),
+            bos_token_id=eff_bos,
+            min_count=eff_min_count,
+        )
     if total_tokens_read <= 0:
         raise ValueError(f"CPLM lexical builder read 0 tokens from {lexical_data_dir}")
 
@@ -413,10 +1057,13 @@ def build_cplm_lexical_memory_from_dir(
         "min_count": eff_min_count,
         "top_k": int(getattr(head, "lexical_top_k", 32)),
         "bos_token_id": eff_bos,
+        "score_encoding": build_stats.get("score_encoding", SCORE_ENCODING_RAW),
+        "use_skip_bigram": eff_skip,
         "total_tokens_read": total_tokens_read,
         "total_bytes_read": total_bytes_read,
         "uni_contexts": int(build_stats["uni_contexts"]),
         "bi_contexts": int(build_stats["bi_contexts"]),
+        "skip_contexts": int(build_stats.get("skip_contexts", 0)),
         "stored_entries": int(build_stats["stored_entries"]),
         "slices": slice_receipts,
         "disjointness": {
@@ -437,20 +1084,29 @@ def build_cplm_lexical_memory_from_dir(
 
 
 def sync_dynamic_lexical_buffers(model: Any, state_dict: dict[str, torch.Tensor]) -> None:
-    """Re-register dynamic-length `cplm_head.lex_*` buffers to match ``state_dict`` before `load_state_dict`."""
+    """Re-register dynamic-length `cplm_head.lex_*` / `morph_*` buffers to match ``state_dict`` before `load_state_dict`."""
     head = getattr(model, "cplm_head", None)
-    if head is None or not bool(getattr(head, "use_novel_lexical_mem", False)):
+    if head is None:
         return
-    if not all(k in state_dict for k in _LEX_BUFFER_KEYS):
-        return
-    head.set_lexical_memory(
-        uni_keys=state_dict["cplm_head.lex_uni_keys"],
-        uni_ids=state_dict["cplm_head.lex_uni_ids"],
-        uni_cnts=state_dict["cplm_head.lex_uni_cnts"],
-        bi_keys=state_dict["cplm_head.lex_bi_keys"],
-        bi_ids=state_dict["cplm_head.lex_bi_ids"],
-        bi_cnts=state_dict["cplm_head.lex_bi_cnts"],
-    )
+    if bool(getattr(head, "use_novel_lexical_mem", False)) and all(k in state_dict for k in _LEX_BUFFER_KEYS):
+        has_skip = bool(getattr(head, "use_skip_bigram", False)) and all(k in state_dict for k in _LEX_SKIP_BUFFER_KEYS)
+        head.set_lexical_memory(
+            uni_keys=state_dict["cplm_head.lex_uni_keys"],
+            uni_ids=state_dict["cplm_head.lex_uni_ids"],
+            uni_cnts=state_dict["cplm_head.lex_uni_cnts"],
+            bi_keys=state_dict["cplm_head.lex_bi_keys"],
+            bi_ids=state_dict["cplm_head.lex_bi_ids"],
+            bi_cnts=state_dict["cplm_head.lex_bi_cnts"],
+            skip_keys=state_dict["cplm_head.lex_skip_keys"] if has_skip else None,
+            skip_ids=state_dict["cplm_head.lex_skip_ids"] if has_skip else None,
+            skip_cnts=state_dict["cplm_head.lex_skip_cnts"] if has_skip else None,
+        )
+    if bool(getattr(head, "use_subword_morphology", False)) and all(k in state_dict for k in _MORPH_BUFFER_KEYS):
+        head.set_subword_morphology_csr(
+            stem_of_tok=state_dict["cplm_head.morph_stem_of_tok"],
+            indptr=state_dict["cplm_head.morph_indptr"],
+            members=state_dict["cplm_head.morph_members"],
+        )
 
 
 def _parse_strict_uint(meta: Mapping[str, str], key: str, *, allow_zero: bool = True, max_val: int | None = None) -> int:
@@ -475,14 +1131,22 @@ def _parse_strict_uint(meta: Mapping[str, str], key: str, *, allow_zero: bool = 
 
 
 def _check_dense_expansion_budget(
-    *, uni_rows: int, bi_rows: int, top_k: int, vocab_size: int, max_dense_bytes: int
+    *,
+    uni_rows: int,
+    bi_rows: int,
+    skip_rows: int = 0,
+    top_k: int,
+    vocab_size: int,
+    max_dense_bytes: int,
 ) -> None:
     if uni_rows > vocab_size:
         raise ValueError(f"CPLM lexical uni_rows ({uni_rows}) exceeds vocab_size ({vocab_size})")
     if bi_rows > vocab_size * vocab_size:
         raise ValueError(f"CPLM lexical bi_rows ({bi_rows}) exceeds vocab_size^2 ({vocab_size * vocab_size})")
+    if skip_rows > vocab_size * vocab_size:
+        raise ValueError(f"CPLM lexical skip_rows ({skip_rows}) exceeds vocab_size^2 ({vocab_size * vocab_size})")
     # Dense representation stores int64 keys (8 B) + int32 ids (4 B) + float32 cnts (4 B) per slot.
-    est_dense_bytes = (uni_rows + bi_rows) * (8 + top_k * 8)
+    est_dense_bytes = (uni_rows + bi_rows + skip_rows) * (8 + top_k * 8)
     if est_dense_bytes > max_dense_bytes:
         raise ValueError(
             f"CPLM lexical dense expansion ({est_dense_bytes} bytes) exceeds max_dense_bytes ({max_dense_bytes})"
@@ -560,6 +1224,7 @@ def _pack_one_dense_table_to_csr(
     bi_keys_dtype: str,
     bi_key_shift: int,
     ids_dtype: str,
+    score_encoding: str = SCORE_ENCODING_RAW,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, str]:
     """Validate and pack one dense `(keys, ids, cnts)` table into CSR numpy arrays."""
     if keys_t.ndim != 1:
@@ -668,7 +1333,27 @@ def _pack_one_dense_table_to_csr(
                 flat_ids[s:e] = r_ids[order]
                 flat_cnts[s:e] = r_cnts[order]
 
-    cnts_st_dtype = _choose_counts_dtype(flat_cnts, counts_mode=counts_mode, table_label=group)
+    if score_encoding == SCORE_ENCODING_MKN_U16:
+        if counts_mode == "u32":
+            raise ValueError("score_encoding='mkn_u16_v1' requires U16 log2 fixed-point counts (incompatible with csr_u32)")
+        cnts_out = encode_mkn_u16(flat_cnts, group)
+        cnts_st_dtype = "U16"
+        # Re-order rows canonically by (-u16_code, id) if ties/rounding shifted order.
+        if kept_keys_i64.size > 0 and top_k > 1:
+            row_starts = indptr_u64[:-1]
+            row_ends = indptr_u64[1:]
+            for r in range(kept_keys_i64.size):
+                s = int(row_starts[r])
+                e = int(row_ends[r])
+                if e - s > 1:
+                    r_ids = flat_ids[s:e]
+                    r_codes = cnts_out[s:e]
+                    order = np.lexsort((r_ids, -r_codes.astype(np.int64)))
+                    flat_ids[s:e] = r_ids[order]
+                    cnts_out[s:e] = r_codes[order]
+    else:
+        cnts_st_dtype = _choose_counts_dtype(flat_cnts, counts_mode=counts_mode, table_label=group)
+        cnts_out = flat_cnts.astype(_ST_DTYPE_TO_NUMPY[cnts_st_dtype], copy=False)
     if group == "uni":
         keys_out = kept_keys_i64.astype(_ST_DTYPE_TO_NUMPY[uni_keys_dtype], copy=False)
     else:
@@ -677,11 +1362,10 @@ def _pack_one_dense_table_to_csr(
         else:
             repacked = kept_keys_i64
         if repacked.size > 1 and bool((repacked[1:] <= repacked[:-1]).any()):
-            raise ValueError(f"CPLM lexical bi_keys not strictly sorted after shift={bi_key_shift} packing")
+            raise ValueError(f"CPLM lexical {group}_keys not strictly sorted after shift={bi_key_shift} packing")
         keys_out = repacked.astype(_ST_DTYPE_TO_NUMPY[bi_keys_dtype], copy=False)
 
     ids_out = flat_ids.astype(_ST_DTYPE_TO_NUMPY[ids_dtype], copy=False)
-    cnts_out = flat_cnts.astype(_ST_DTYPE_TO_NUMPY[cnts_st_dtype], copy=False)
     return keys_out, indptr_u64, ids_out, cnts_out, cnts_st_dtype
 
 
@@ -696,13 +1380,26 @@ def encode_lexical_tables_csr(
     vocab_size: int,
     top_k: int,
     counts_mode: str = "auto",
+    skip_keys: torch.Tensor | None = None,
+    skip_ids: torch.Tensor | None = None,
+    skip_cnts: torch.Tensor | None = None,
+    score_encoding: str = SCORE_ENCODING_RAW,
 ) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
     """Encode dense CPLM lexical tables into lossless Sparse CSR v1 safetensors tensors + metadata.
 
     Automatically uses compact `U16` token IDs and `U16` keys/counts when lossless (`vocab_size <= 65536`,
     counts in `[1, 65535]`), automatically promoting counts per table to `U32` (or `F32` for non-integer
-    or `> UINT32_MAX` values) so zero counts are ever clipped.
+    or `> UINT32_MAX` values) so zero counts are ever clipped. When ``score_encoding="mkn_u16_v1"``,
+    encodes positive MKN scores onto the exact ``U16`` log2 fixed-point grid.
     """
+    if score_encoding not in (SCORE_ENCODING_RAW, SCORE_ENCODING_MKN_U16):
+        raise ValueError(
+            f"Unsupported score_encoding {score_encoding!r}; expected {SCORE_ENCODING_RAW!r} or {SCORE_ENCODING_MKN_U16!r}"
+        )
+    has_skip_args = (skip_keys is not None, skip_ids is not None, skip_cnts is not None)
+    if any(has_skip_args) and not all(has_skip_args):
+        raise ValueError("skip_keys, skip_ids, and skip_cnts must all be provided together or all be None")
+    include_skip = all(has_skip_args)
     if isinstance(vocab_size, bool) or not isinstance(vocab_size, int) or vocab_size < 1:
         raise ValueError(f"vocab_size must be a positive int, got {vocab_size!r}")
     if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1 or top_k > 256:
@@ -733,6 +1430,7 @@ def encode_lexical_tables_csr(
         bi_keys_dtype=bi_keys_dtype,
         bi_key_shift=bi_key_shift,
         ids_dtype=ids_dtype,
+        score_encoding=score_encoding,
     )
     b_k, b_ip_u64, b_i, b_c, b_cnt_dt = _pack_one_dense_table_to_csr(
         group="bi",
@@ -746,12 +1444,31 @@ def encode_lexical_tables_csr(
         bi_keys_dtype=bi_keys_dtype,
         bi_key_shift=bi_key_shift,
         ids_dtype=ids_dtype,
+        score_encoding=score_encoding,
     )
+    s_k = s_ip_u64 = s_i = s_c = None
+    s_cnt_dt = ""
+    if include_skip:
+        assert skip_keys is not None and skip_ids is not None and skip_cnts is not None
+        s_k, s_ip_u64, s_i, s_c, s_cnt_dt = _pack_one_dense_table_to_csr(
+            group="skip",
+            keys_t=skip_keys,
+            ids_t=skip_ids,
+            cnts_t=skip_cnts,
+            vocab_size=vocab_size,
+            top_k=top_k,
+            counts_mode=counts_mode,
+            uni_keys_dtype=uni_keys_dtype,
+            bi_keys_dtype=bi_keys_dtype,
+            bi_key_shift=bi_key_shift,
+            ids_dtype=ids_dtype,
+            score_encoding=score_encoding,
+        )
 
-    if u_k.size == 0 and b_k.size == 0:
-        raise ValueError("Cannot encode empty CPLM lexical memory: both uni and bi tables have 0 active rows")
+    if u_k.size == 0 and b_k.size == 0 and (not include_skip or s_k is None or s_k.size == 0):
+        raise ValueError("Cannot encode empty CPLM lexical memory: all tables have 0 active rows")
 
-    max_nnz = max(int(u_i.size), int(b_i.size))
+    max_nnz = max(int(u_i.size), int(b_i.size), int(s_i.size) if s_i is not None else 0)
     indptr_dtype = "U32" if max_nnz <= 0xFFFFFFFF else "U64"
     ip_np_dt = _ST_DTYPE_TO_NUMPY[indptr_dtype]
     u_ip = u_ip_u64.astype(ip_np_dt, copy=False)
@@ -770,6 +1487,7 @@ def encode_lexical_tables_csr(
     }
     csr_meta: dict[str, str] = {
         "orrery_cplm_lex_format": LEX_FORMAT_CSR_V1,
+        "orrery_cplm_lex_score_encoding": score_encoding,
         "orrery_cplm_lex_vocab_size": str(vocab_size),
         "orrery_cplm_lexical_top_k": str(top_k),
         "orrery_cplm_lex_uni_rows": str(int(u_k.size)),
@@ -784,6 +1502,25 @@ def encode_lexical_tables_csr(
         "orrery_cplm_lex_uni_cnts_dtype": u_cnt_dt,
         "orrery_cplm_lex_bi_cnts_dtype": b_cnt_dt,
     }
+    if include_skip and s_k is not None and s_ip_u64 is not None and s_i is not None and s_c is not None:
+        s_ip = s_ip_u64.astype(ip_np_dt, copy=False)
+        csr_tensors.update(
+            {
+                "cplm_head.lex_skip_keys": torch.from_numpy(np.ascontiguousarray(s_k)),
+                "cplm_head.lex_skip_indptr": torch.from_numpy(np.ascontiguousarray(s_ip)),
+                "cplm_head.lex_skip_ids": torch.from_numpy(np.ascontiguousarray(s_i)),
+                "cplm_head.lex_skip_cnts": torch.from_numpy(np.ascontiguousarray(s_c)),
+            }
+        )
+        csr_meta.update(
+            {
+                "orrery_cplm_lex_skip_rows": str(int(s_k.size)),
+                "orrery_cplm_lex_skip_nnz": str(int(s_i.size)),
+                "orrery_cplm_lex_skip_keys_dtype": bi_keys_dtype,
+                "orrery_cplm_lex_skip_key_shift": str(bi_key_shift),
+                "orrery_cplm_lex_skip_cnts_dtype": s_cnt_dt,
+            }
+        )
     return csr_tensors, csr_meta
 
 
@@ -803,6 +1540,7 @@ def _validate_and_unpack_one_csr_table(
     bi_key_shift: int,
     vocab_size: int,
     top_k: int,
+    score_encoding: str = SCORE_ENCODING_RAW,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fail-closed validation and lossless expansion of one CSR lexical table into dense PyTorch tensors."""
     for suffix, t, exp_dt in (
@@ -893,7 +1631,15 @@ def _validate_and_unpack_one_csr_table(
                 f"CPLM CSR {group}_ids out of [0, {vocab_size - 1}] range: "
                 f"min={int(np_ids.min())}, max={int(np_ids.max())}"
             )
-        if expected_cnts_dtype == "F32":
+        if score_encoding == SCORE_ENCODING_MKN_U16:
+            if expected_cnts_dtype != "U16":
+                raise ValueError(
+                    f"CPLM CSR {group}_cnts must be U16 under score_encoding={SCORE_ENCODING_MKN_U16!r}, got {expected_cnts_dtype!r}"
+                )
+            if bool((np_cnts_raw == 0).any()):
+                raise ValueError(f"CPLM CSR {group}_cnts (MKN_U16) codes must be in [1, 65535]")
+            np_cnts_f32 = decode_mkn_u16(np_cnts_raw, group)
+        elif expected_cnts_dtype == "F32":
             np_cnts_f64 = np_cnts_raw.astype(np.float64, copy=False)
             if not bool(np.isfinite(np_cnts_f64).all()) or bool((np_cnts_f64 <= 0.0).any()):
                 raise ValueError(f"CPLM CSR {group}_cnts (F32) must be finite and > 0")
@@ -978,15 +1724,38 @@ def decode_lexical_tables_csr(
     if expected_top_k is not None and top_k != int(expected_top_k):
         raise ValueError(f"CPLM CSR lexical_top_k mismatch: metadata={top_k}, expected={expected_top_k}")
 
+    score_encoding = metadata.get("orrery_cplm_lex_score_encoding", SCORE_ENCODING_RAW)
+    if score_encoding not in (SCORE_ENCODING_RAW, SCORE_ENCODING_MKN_U16):
+        shown = repr(score_encoding[:64]) if isinstance(score_encoding, str) else repr(type(score_encoding).__name__)
+        raise ValueError(f"Unsupported orrery_cplm_lex_score_encoding={shown}")
+    if metadata.get("orrery_cplm_use_mkn_backoff") == "1" and score_encoding != SCORE_ENCODING_MKN_U16:
+        raise ValueError(
+            f"CPLM CSR sidecar declares orrery_cplm_use_mkn_backoff=1 but score_encoding={score_encoding!r} "
+            f"(expected {SCORE_ENCODING_MKN_U16!r})"
+        )
+
+    has_skip_meta = any(k.startswith("orrery_cplm_lex_skip_") for k in metadata)
+    has_skip_tensors = any(k in tensors for k in _LEX_SKIP_CSR_KEYS)
+    if metadata.get("orrery_cplm_use_skip_bigram") == "1" and not (has_skip_meta and has_skip_tensors):
+        raise ValueError("CPLM CSR sidecar declares orrery_cplm_use_skip_bigram=1 but skip table tensors/metadata are missing")
+    if metadata.get("orrery_cplm_use_skip_bigram") == "0" and (has_skip_meta or has_skip_tensors):
+        raise ValueError("CPLM CSR sidecar declares orrery_cplm_use_skip_bigram=0 but unexpected skip table data is present")
+    include_skip = has_skip_meta or has_skip_tensors
+    if include_skip and not (has_skip_meta and has_skip_tensors):
+        raise ValueError("CPLM CSR sidecar has partial skip table metadata/tensors")
+
     uni_rows = _parse_strict_uint(metadata, "orrery_cplm_lex_uni_rows")
     bi_rows = _parse_strict_uint(metadata, "orrery_cplm_lex_bi_rows")
     uni_nnz = _parse_strict_uint(metadata, "orrery_cplm_lex_uni_nnz")
     bi_nnz = _parse_strict_uint(metadata, "orrery_cplm_lex_bi_nnz")
-    if uni_rows == 0 and bi_rows == 0:
-        raise ValueError("CPLM CSR sidecar has both uni_rows=0 and bi_rows=0")
+    skip_rows = _parse_strict_uint(metadata, "orrery_cplm_lex_skip_rows") if include_skip else 0
+    skip_nnz = _parse_strict_uint(metadata, "orrery_cplm_lex_skip_nnz") if include_skip else 0
+    if uni_rows == 0 and bi_rows == 0 and skip_rows == 0:
+        raise ValueError("CPLM CSR sidecar has all lexical tables empty (0 rows)")
     _check_dense_expansion_budget(
         uni_rows=uni_rows,
         bi_rows=bi_rows,
+        skip_rows=skip_rows,
         top_k=top_k,
         vocab_size=vocab_size,
         max_dense_bytes=max_dense_bytes,
@@ -995,6 +1764,8 @@ def decode_lexical_tables_csr(
         raise ValueError(f"CPLM CSR uni_nnz={uni_nnz} out of valid [{uni_rows}, {uni_rows * top_k}] range")
     if bi_nnz < bi_rows or bi_nnz > bi_rows * top_k:
         raise ValueError(f"CPLM CSR bi_nnz={bi_nnz} out of valid [{bi_rows}, {bi_rows * top_k}] range")
+    if include_skip and (skip_nnz < skip_rows or skip_nnz > skip_rows * top_k):
+        raise ValueError(f"CPLM CSR skip_nnz={skip_nnz} out of valid [{skip_rows}, {skip_rows * top_k}] range")
 
     uni_keys_dtype = metadata.get("orrery_cplm_lex_uni_keys_dtype", "")
     bi_keys_dtype = metadata.get("orrery_cplm_lex_bi_keys_dtype", "")
@@ -1027,10 +1798,11 @@ def decode_lexical_tables_csr(
     if uni_keys_dtype == "U16" and vocab_size > 0x10000:
         raise ValueError(f"Incompatible uni_keys_dtype='U16' for vocab_size={vocab_size} > 65536")
 
-    for req_k in _LEX_CSR_KEYS:
+    expected_keys = (*_LEX_CSR_KEYS, *_LEX_SKIP_CSR_KEYS) if include_skip else _LEX_CSR_KEYS
+    for req_k in expected_keys:
         if req_k not in tensors:
             raise ValueError(f"CPLM CSR sidecar missing required tensor {req_k!r}")
-    extra_lex = sorted(k for k in tensors if k.startswith("cplm_head.lex_") and k not in _LEX_CSR_KEYS)
+    extra_lex = sorted(k for k in tensors if k.startswith("cplm_head.lex_") and k not in expected_keys)
     if extra_lex:
         raise ValueError(f"CPLM CSR sidecar contains unexpected lexical tensors: {extra_lex}")
 
@@ -1049,6 +1821,7 @@ def decode_lexical_tables_csr(
         bi_key_shift=bi_key_shift,
         vocab_size=vocab_size,
         top_k=top_k,
+        score_encoding=score_encoding,
     )
     b_k, b_i, b_c = _validate_and_unpack_one_csr_table(
         group="bi",
@@ -1065,6 +1838,7 @@ def decode_lexical_tables_csr(
         bi_key_shift=bi_key_shift,
         vocab_size=vocab_size,
         top_k=top_k,
+        score_encoding=score_encoding,
     )
 
     dense = {
@@ -1077,6 +1851,7 @@ def decode_lexical_tables_csr(
     }
     info: dict[str, Any] = {
         "format": LEX_FORMAT_CSR_V1,
+        "score_encoding": score_encoding,
         "vocab_size": vocab_size,
         "top_k": top_k,
         "uni_rows": uni_rows,
@@ -1091,6 +1866,53 @@ def decode_lexical_tables_csr(
         "uni_cnts_dtype": uni_cnts_dtype,
         "bi_cnts_dtype": bi_cnts_dtype,
     }
+    if include_skip:
+        skip_keys_dtype = metadata.get("orrery_cplm_lex_skip_keys_dtype", "")
+        skip_cnts_dtype = metadata.get("orrery_cplm_lex_skip_cnts_dtype", "")
+        skip_key_shift = _parse_strict_uint(metadata, "orrery_cplm_lex_skip_key_shift", allow_zero=False)
+        if skip_keys_dtype not in ("U32", "I64"):
+            raise ValueError(f"Invalid orrery_cplm_lex_skip_keys_dtype: {skip_keys_dtype!r}")
+        if skip_cnts_dtype not in ("U16", "U32", "F32"):
+            raise ValueError(f"Invalid orrery_cplm_lex_skip_cnts_dtype: {skip_cnts_dtype!r}")
+        if (skip_key_shift == 16 and (skip_keys_dtype != "U32" or vocab_size > 0x10000)) or (
+            skip_key_shift == 32 and skip_keys_dtype != "I64"
+        ) or skip_key_shift not in (16, 32):
+            raise ValueError(
+                f"Incompatible skip_key_shift={skip_key_shift}, skip_keys_dtype={skip_keys_dtype!r}, vocab_size={vocab_size}"
+            )
+        s_k, s_i, s_c = _validate_and_unpack_one_csr_table(
+            group="skip",
+            keys_t=tensors["cplm_head.lex_skip_keys"],
+            indptr_t=tensors["cplm_head.lex_skip_indptr"],
+            ids_t=tensors["cplm_head.lex_skip_ids"],
+            cnts_t=tensors["cplm_head.lex_skip_cnts"],
+            expected_rows=skip_rows,
+            expected_nnz=skip_nnz,
+            expected_keys_dtype=skip_keys_dtype,
+            expected_indptr_dtype=indptr_dtype,
+            expected_ids_dtype=ids_dtype,
+            expected_cnts_dtype=skip_cnts_dtype,
+            bi_key_shift=skip_key_shift,
+            vocab_size=vocab_size,
+            top_k=top_k,
+            score_encoding=score_encoding,
+        )
+        dense.update(
+            {
+                "cplm_head.lex_skip_keys": s_k,
+                "cplm_head.lex_skip_ids": s_i,
+                "cplm_head.lex_skip_cnts": s_c,
+            }
+        )
+        info.update(
+            {
+                "skip_rows": skip_rows,
+                "skip_nnz": skip_nnz,
+                "skip_keys_dtype": skip_keys_dtype,
+                "skip_key_shift": skip_key_shift,
+                "skip_cnts_dtype": skip_cnts_dtype,
+            }
+        )
     return dense, info
 
 
@@ -1108,10 +1930,16 @@ def _validate_dense_lexical_tables(
         if ov != "0":
             shown = repr(ov[:64]) if isinstance(ov, str) else repr(type(ov).__name__)
             raise ValueError(f"Refusing CPLM lexical sidecar with overlap_detected={shown}")
-    extra_lex = sorted(k for k in tensors if k.startswith("cplm_head.lex_") and k not in _LEX_BUFFER_KEYS)
+    has_skip_tensors = any(k in tensors for k in _LEX_SKIP_BUFFER_KEYS)
+    if metadata.get("orrery_cplm_use_skip_bigram") == "1" and not has_skip_tensors:
+        raise ValueError("Dense CPLM lexical sidecar declares orrery_cplm_use_skip_bigram=1 but skip tensors are missing")
+    if metadata.get("orrery_cplm_use_skip_bigram") == "0" and has_skip_tensors:
+        raise ValueError("Dense CPLM lexical sidecar declares orrery_cplm_use_skip_bigram=0 but unexpected skip tensors are present")
+    expected_keys = (*_LEX_BUFFER_KEYS, *_LEX_SKIP_BUFFER_KEYS) if has_skip_tensors else _LEX_BUFFER_KEYS
+    extra_lex = sorted(k for k in tensors if k.startswith("cplm_head.lex_") and k not in expected_keys)
     if extra_lex:
         raise ValueError(f"Dense CPLM lexical sidecar contains unexpected lexical tensors: {extra_lex}")
-    for req_k in _LEX_BUFFER_KEYS:
+    for req_k in expected_keys:
         if req_k not in tensors:
             raise ValueError(f"Dense CPLM lexical sidecar missing required tensor {req_k!r}")
 
@@ -1131,20 +1959,23 @@ def _validate_dense_lexical_tables(
 
     u_rows_est = int(tensors["cplm_head.lex_uni_keys"].numel())
     b_rows_est = int(tensors["cplm_head.lex_bi_keys"].numel())
+    s_rows_est = int(tensors["cplm_head.lex_skip_keys"].numel()) if has_skip_tensors else 0
     if vocab_size is not None:
         _check_dense_expansion_budget(
             uni_rows=u_rows_est,
             bi_rows=b_rows_est,
+            skip_rows=s_rows_est,
             top_k=top_k,
             vocab_size=vocab_size,
             max_dense_bytes=max_dense_bytes,
         )
-    elif (u_rows_est + b_rows_est) * (8 + top_k * 8) > max_dense_bytes:
+    elif (u_rows_est + b_rows_est + s_rows_est) * (8 + top_k * 8) > max_dense_bytes:
         raise ValueError(f"Dense CPLM lexical table exceeds max_dense_bytes ({max_dense_bytes})")
 
     dense_out: dict[str, torch.Tensor] = {}
     row_counts: dict[str, int] = {}
-    for grp in ("uni", "bi"):
+    groups = ("uni", "bi", "skip") if has_skip_tensors else ("uni", "bi")
+    for grp in groups:
         gk = tensors[f"cplm_head.lex_{grp}_keys"]
         gi = tensors[f"cplm_head.lex_{grp}_ids"]
         gc = tensors[f"cplm_head.lex_{grp}_cnts"]
@@ -1181,16 +2012,33 @@ def _validate_dense_lexical_tables(
         dense_out[f"cplm_head.lex_{grp}_ids"] = gi_i32
         dense_out[f"cplm_head.lex_{grp}_cnts"] = gc_f32
 
-    if row_counts["uni"] == 0 and row_counts["bi"] == 0:
-        raise ValueError("Dense CPLM lexical sidecar has both uni and bi tables empty")
+    if row_counts["uni"] == 0 and row_counts["bi"] == 0 and row_counts.get("skip", 0) == 0:
+        raise ValueError("Dense CPLM lexical sidecar has all tables empty")
+
+    score_encoding = metadata.get("orrery_cplm_lex_score_encoding", SCORE_ENCODING_RAW)
+    if score_encoding not in (SCORE_ENCODING_RAW, SCORE_ENCODING_MKN_U16):
+        shown = repr(score_encoding[:64]) if isinstance(score_encoding, str) else repr(type(score_encoding).__name__)
+        raise ValueError(f"Unsupported orrery_cplm_lex_score_encoding={shown}")
+    if metadata.get("orrery_cplm_use_mkn_backoff") == "1" and score_encoding != SCORE_ENCODING_MKN_U16:
+        raise ValueError(
+            f"Dense CPLM lexical sidecar declares orrery_cplm_use_mkn_backoff=1 but score_encoding={score_encoding!r} "
+            f"(expected {SCORE_ENCODING_MKN_U16!r})"
+        )
+    if metadata.get("orrery_cplm_use_mkn_backoff") == "0" and score_encoding == SCORE_ENCODING_MKN_U16:
+        raise ValueError(
+            f"Dense CPLM lexical sidecar declares orrery_cplm_use_mkn_backoff=0 but score_encoding={score_encoding!r}"
+        )
 
     info: dict[str, Any] = {
         "format": metadata.get("orrery_cplm_lex_format", "dense_legacy"),
+        "score_encoding": score_encoding,
         "vocab_size": vocab_size,
         "top_k": top_k,
         "uni_rows": row_counts["uni"],
         "bi_rows": row_counts["bi"],
     }
+    if "skip" in row_counts:
+        info["skip_rows"] = row_counts["skip"]
     return dense_out, info
 
 
@@ -1268,6 +2116,36 @@ def load_cplm_lexical_sidecar(
     except Exception as exc:
         raise ValueError(f"Failed to parse safetensors payload in {sidecar_path}: {exc}") from exc
 
+    use_morph_meta = metadata.get("orrery_cplm_use_subword_morphology")
+    morph_present = sorted(k for k in tensors if k.startswith("cplm_head.morph_"))
+    if use_morph_meta == "1":
+        for req_k in (*_MORPH_BUFFER_KEYS, *_MORPH_GATE_KEYS):
+            if req_k not in tensors:
+                raise ValueError(f"CPLM sidecar declares orrery_cplm_use_subword_morphology=1 but missing {req_k!r}")
+        extra_morph = [k for k in morph_present if k not in (*_MORPH_BUFFER_KEYS, *_MORPH_GATE_KEYS)]
+        if extra_morph:
+            raise ValueError(f"CPLM sidecar contains unexpected morphology tensors: {extra_morph}")
+        bos_meta = metadata.get("orrery_bos_token_id")
+        sep_id = int(bos_meta) if (bos_meta is not None and bos_meta.isdigit()) else None
+        validate_subword_morphology_csr(
+            tensors["cplm_head.morph_stem_of_tok"],
+            tensors["cplm_head.morph_indptr"],
+            tensors["cplm_head.morph_members"],
+            vocab_size=expected_vocab_size,
+            sep_token_id=sep_id,
+            require_nonempty=True,
+        )
+        mw = tensors["cplm_head.morph_gate_proj.weight"]
+        mb = tensors["cplm_head.morph_gate_proj.bias"]
+        if tuple(mw.shape) != (1, 14) or not mw.is_floating_point() or not bool(torch.isfinite(mw.float()).all()):
+            raise ValueError(f"Invalid morph_gate_proj.weight in {sidecar_path}: shape={tuple(mw.shape)}, dtype={mw.dtype}")
+        if tuple(mb.shape) != (1,) or not mb.is_floating_point() or not bool(torch.isfinite(mb.float()).all()):
+            raise ValueError(f"Invalid morph_gate_proj.bias in {sidecar_path}: shape={tuple(mb.shape)}, dtype={mb.dtype}")
+    elif morph_present:
+        raise ValueError(
+            f"CPLM sidecar has orrery_cplm_use_subword_morphology={use_morph_meta!r} but unexpected morphology tensors present: {morph_present}"
+        )
+
     use_lex = metadata.get("orrery_cplm_use_novel_lexical_mem", "0")
     has_lex_tensors = any(k.startswith("cplm_head.lex_") for k in tensors)
     if use_lex != "1" and not has_lex_tensors:
@@ -1320,7 +2198,9 @@ def pack_lexical_csr_delta_zlib(
 
     chunks: list[bytes] = []
     manifest: dict[str, dict[str, Any]] = {}
-    for key in _LEX_CSR_KEYS:
+    has_skip = any(k in csr_tensors for k in _LEX_SKIP_CSR_KEYS)
+    csr_keys = (*_LEX_CSR_KEYS, *_LEX_SKIP_CSR_KEYS) if has_skip else _LEX_CSR_KEYS
+    for key in csr_keys:
         if key not in csr_tensors:
             raise ValueError(f"Missing CSR tensor {key!r} for archival packing")
         arr = np.ascontiguousarray(csr_tensors[key].detach().cpu().numpy())
@@ -1402,23 +2282,27 @@ def unpack_lexical_csr_delta_zlib(
         raise ValueError("Invalid CPLM delta+zlib raw_sha256")
     if not isinstance(meta, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in meta.items()):
         raise ValueError("Invalid CPLM delta+zlib metadata mapping")
-    if not isinstance(manifest, dict) or set(manifest.keys()) != set(_LEX_CSR_KEYS):
+    expected_keys_3 = (*_LEX_CSR_KEYS, *_LEX_SKIP_CSR_KEYS)
+    if not isinstance(manifest, dict) or set(manifest.keys()) not in (set(_LEX_CSR_KEYS), set(expected_keys_3)):
         raise ValueError("Invalid CPLM delta+zlib tensor manifest keys")
+    csr_keys = expected_keys_3 if set(manifest.keys()) == set(expected_keys_3) else _LEX_CSR_KEYS
 
     # Enforce dense expansion budget & sequential non-overlapping manifest bounds BEFORE zlib decompression.
     vocab_size = _parse_strict_uint(meta, "orrery_cplm_lex_vocab_size", allow_zero=False, max_val=_MAX_VOCAB_SIZE)
     top_k = _parse_strict_uint(meta, "orrery_cplm_lexical_top_k", allow_zero=False, max_val=256)
     uni_rows = _parse_strict_uint(meta, "orrery_cplm_lex_uni_rows")
     bi_rows = _parse_strict_uint(meta, "orrery_cplm_lex_bi_rows")
+    skip_rows = _parse_strict_uint(meta, "orrery_cplm_lex_skip_rows") if csr_keys is expected_keys_3 else 0
     _check_dense_expansion_budget(
         uni_rows=uni_rows,
         bi_rows=bi_rows,
+        skip_rows=skip_rows,
         top_k=top_k,
         vocab_size=vocab_size,
         max_dense_bytes=max_dense_bytes,
     )
     cursor = 0
-    for key in _LEX_CSR_KEYS:
+    for key in csr_keys:
         entry = manifest[key]
         if not isinstance(entry, dict):
             raise ValueError(f"Invalid archive manifest entry for {key!r}")
@@ -1461,7 +2345,7 @@ def unpack_lexical_csr_delta_zlib(
         raise ValueError("CPLM delta+zlib SHA-256 checksum mismatch")
 
     csr_tensors: dict[str, torch.Tensor] = {}
-    for key in _LEX_CSR_KEYS:
+    for key in csr_keys:
         entry = manifest[key]
         np_dt = _ST_DTYPE_TO_NUMPY[entry["dtype"]]
         arr = np.frombuffer(payload_raw, dtype=np_dt, count=entry["numel"], offset=entry["offset"]).copy()
