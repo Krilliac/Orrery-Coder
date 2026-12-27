@@ -2299,6 +2299,7 @@ def refresh_ocp_fp8_weight_scales(
     *,
     force: bool = False,
     verify_weight_scales: bool = False,
+    invalidate_on_mismatch: bool = False,
 ) -> int:
     """Eagerly compute and update fixed-shape non-persistent FP8 scale/weight cache buffers outside compiled blocks."""
     count = 0
@@ -2326,6 +2327,10 @@ def refresh_ocp_fp8_weight_scales(
     if verify_weight_scales:
         model._last_refresh_scale_checked = checked_total
         model._last_refresh_scale_mismatches = mismatch_total
+        if invalidate_on_mismatch and mismatch_total > 0:
+            model._last_refresh_invalidated_layers = invalidate_ocp_fp8_weight_scale_cache(model)
+        else:
+            model._last_refresh_invalidated_layers = 0
     return count
 
 
@@ -2333,6 +2338,7 @@ def get_ocp_fp8_weight_scale_cache_stats(
     model: nn.Module,
     *,
     verify_weight_scales: bool = False,
+    invalidate_on_mismatch: bool = False,
 ) -> dict[str, int]:
     """Return aggregate cache stats (and optional opt-in scale consistency counts) across ``OrreryFP8Linear`` layers."""
     hits = 0
@@ -2358,7 +2364,7 @@ def get_ocp_fp8_weight_scale_cache_stats(
             misses += int(cache.misses)
             invalidations += int(cache.invalidations)
             modules += 1
-    return {
+    out: dict[str, int] = {
         "hits": hits,
         "misses": misses,
         "invalidations": invalidations,
@@ -2366,6 +2372,36 @@ def get_ocp_fp8_weight_scale_cache_stats(
         "scale_checked_layers": scale_checked_layers,
         "scale_mismatch_layers": scale_mismatch_layers,
     }
+    if invalidate_on_mismatch:
+        invalidated_layers = 0
+        if verify_weight_scales and scale_mismatch_layers > 0:
+            invalidated_layers = invalidate_ocp_fp8_weight_scale_cache(model)
+            out["invalidations"] += invalidated_layers
+        out["invalidated_layers"] = invalidated_layers
+    return out
+
+
+@torch.no_grad()
+def maintain_ocp_fp8_weight_scale_cache(
+    model: nn.Module,
+    *,
+    force: bool = False,
+    verify_weight_scales: bool = True,
+    invalidate_on_mismatch: bool = False,
+) -> dict[str, int]:
+    """Outer post-step / post-load FP8 weight-cache maintenance helper (outside compiled forward paths)."""
+    refreshed_layers = refresh_ocp_fp8_weight_scales(
+        model,
+        force=force,
+        verify_weight_scales=False,
+    )
+    stats = get_ocp_fp8_weight_scale_cache_stats(
+        model,
+        verify_weight_scales=verify_weight_scales,
+        invalidate_on_mismatch=invalidate_on_mismatch,
+    )
+    stats["refreshed_layers"] = refreshed_layers
+    return stats
 
 
 def set_ocp_fp8_enabled(model: nn.Module, enabled: bool) -> int:

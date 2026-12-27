@@ -645,6 +645,8 @@ def mine_dataset(
     timeout_s: float = 3.0,
     max_mem_mb: int = 256,
     python_exe: str | None = None,
+    verify_manifest_path: str | Path | None = None,
+    allowed_root: str | Path | None = None,
 ) -> dict[str, Any]:
     """Mine RED -> GREEN trajectories & outcome-verified DPO pairs across a task batch."""
     out_real = os.path.realpath(str(out_dir))
@@ -711,6 +713,11 @@ def mine_dataset(
         "dpo_pairs_written": len(dpo_rows),
     }
     Path(rec_real).write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    if verify_manifest_path is not None:
+        eff_root = allowed_root if allowed_root is not None else out_real
+        resolved = resolve_stage3c_generation(verify_manifest_path, allowed_root=eff_root)
+        receipt["verified_generation_run_id"] = resolved["run_id"]
+        receipt["verified_artifact_count"] = len(resolved["artifacts"])
     return receipt
 
 
@@ -846,12 +853,22 @@ _LOWER_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _read_bounded_json_nofollow(path_real: str, *, label: str, max_bytes: int = _MAX_MINER_JSONL_BYTES) -> Any:
+    import stat
+
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", _FILE_ATTRIBUTE_REPARSE_POINT)
+    st_before = os.lstat(path_real)
+    if stat.S_ISLNK(st_before.st_mode) or (int(getattr(st_before, "st_file_attributes", 0) or 0) & reparse_flag):
+        raise ValueError(f"Refusing symlink/reparse {label}")
+    if not stat.S_ISREG(st_before.st_mode):
+        raise ValueError(f"{label} is not a regular file")
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path_real, flags)
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"{label} is not a regular file")
+        if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino, st.st_size) != (
+            st_before.st_dev, st_before.st_ino, st_before.st_size
+        ):
+            raise ValueError(f"{label} changed during open")
         fsize = int(st.st_size)
         if fsize > max_bytes:
             raise ValueError(f"{label} exceeds {max_bytes} bytes")
@@ -874,16 +891,26 @@ def _hash_file_and_count(
     fsync_file: bool = False,
     max_bytes: int = _MAX_MINER_JSONL_BYTES,
 ) -> dict[str, Any]:
+    import stat
+
     h = hashlib.sha256()
     nbytes = 0
     rows = 0
     path_real = os.path.realpath(str(path))
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", _FILE_ATTRIBUTE_REPARSE_POINT)
+    st_before = os.lstat(path_real)
+    if stat.S_ISLNK(st_before.st_mode) or (int(getattr(st_before, "st_file_attributes", 0) or 0) & reparse_flag):
+        raise ValueError("Refusing symlink/reparse Stage3C artifact")
+    if not stat.S_ISREG(st_before.st_mode):
+        raise ValueError("Stage3C artifact is not a regular file")
     flags = (os.O_RDWR if fsync_file else os.O_RDONLY) | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path_real, flags)
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError("Stage3C artifact is not a regular file")
+        if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino, st.st_size) != (
+            st_before.st_dev, st_before.st_ino, st_before.st_size
+        ):
+            raise ValueError("Stage3C artifact changed during open")
         if int(st.st_size) > max_bytes:
             raise ValueError(f"Stage3C artifact exceeds {max_bytes} bytes")
         if fsync_file:
@@ -1088,9 +1115,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     import shutil
 
     parser = argparse.ArgumentParser(description="Run Stage 3C RED->GREEN dataset mining (confined, atomic outputs).")
-    parser.add_argument("--input", type=Path, required=True, help="Input JSONL of MiningTask objects")
-    parser.add_argument("--responses-jsonl", type=Path, required=True, help="JSONL mapping task_id to response(s)")
-    parser.add_argument("--output", type=Path, required=True, help="Output directory for SFT/DPO JSONL + receipt")
+    parser.add_argument("--input", type=Path, default=None, help="Input JSONL of MiningTask objects")
+    parser.add_argument("--responses-jsonl", type=Path, default=None, help="JSONL mapping task_id to response(s)")
+    parser.add_argument("--output", type=Path, default=None, help="Output directory for SFT/DPO JSONL + receipt")
+    parser.add_argument("--resolve-generation", type=Path, default=None, help="Resolve and SHA-256-verify a Stage 3C manifest/receipt")
     parser.add_argument("--allowed-root", type=Path, required=True, help="Allowed root directory for path confinement")
     parser.add_argument(
         "--manifest-out",
@@ -1102,6 +1130,34 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--timeout-s", type=float, default=3.0)
     parser.add_argument("--max-mem-mb", type=int, default=256)
     args = parser.parse_args(argv)
+
+    if args.resolve_generation is not None:
+        _assert_no_symlink_or_reparse_chain(args.allowed_root, label="allowed_root")
+        root_real = os.path.realpath(str(args.allowed_root))
+        resolved = resolve_stage3c_generation(args.resolve_generation, allowed_root=root_real)
+        sanitized_artifacts = {
+            key: {
+                "name": os.path.basename(str(meta.get("path", ""))),
+                "sha256": meta["sha256"],
+                "bytes": meta["bytes"],
+                **({"row_count": meta["row_count"]} if "row_count" in meta else {}),
+            }
+            for key, meta in sorted(resolved["artifacts"].items())
+        }
+        out_doc = {
+            "schema": resolved["schema"],
+            "valid": True,
+            "run_id": resolved["run_id"],
+            "generation_name": resolved["generation_dir"].name,
+            "manifest_name": resolved["manifest_path"].name,
+            "artifacts": sanitized_artifacts,
+            "receipt": resolved["receipt"],
+        }
+        print(json.dumps(out_doc, indent=2, sort_keys=True))
+        return 0
+
+    if args.input is None or args.responses_jsonl is None or args.output is None:
+        parser.error("--input, --responses-jsonl, and --output are required unless --resolve-generation is specified")
 
     if args.max_rounds < 1:
         raise ValueError("--max-rounds must be >= 1")
@@ -1399,6 +1455,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if gen_dir_committed and not manifest_committed and os.path.exists(gen_dir):
             shutil.rmtree(gen_dir, ignore_errors=True)
 
+    verified = resolve_stage3c_generation(manifest_path, allowed_root=root_real)
+    receipt["verified_generation_run_id"] = verified["run_id"]
     print(json.dumps(receipt, indent=2, sort_keys=True))
     return 0 if int(receipt.get("infra_errors", 0)) == 0 else 1
 

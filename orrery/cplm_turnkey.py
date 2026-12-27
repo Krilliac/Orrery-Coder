@@ -40,12 +40,14 @@ from orrery.cplm_lexical import (
     _assert_no_symlink_or_reparse_chain,
     _validate_strict_zip_bytes,
     build_cplm_lex_activation_envelope,
+    canonical_subword_stem,
     compile_tree2_lazy_pregate_lookup,
     cplm_novel_lex_gate_in_features,
     decode_mkn_u16,
     decode_ocsr14_rans,
     encode_mkn_u16,
     encode_ocsr14_rans,
+    eval_repopack_decl_carry,
     extract_tree2_draft_16f,
     fit_contextual_richgate_10f_noc3,
     fit_tree2_budget_controller,
@@ -53,7 +55,6 @@ from orrery.cplm_lexical import (
     fit_tree2_lazy_pregate,
     ocsr14_validate_arrays,
     score_tree2_routed_draft,
-    canonical_subword_stem,
     validate_richgate_10f_noc3_receipt,
     validate_richgate_12f_decl_receipt,
     validate_tree2_budget_controller_receipt,
@@ -1813,7 +1814,7 @@ def build_turnkey_from_config(config_path: Path | str, *, allowed_root: Path | s
             label="richgate_12f_decl",
         )
         richgate_12f_decl_doc = validate_richgate_12f_decl_receipt(_strict_json_loads(rg12_raw))
-    return build_turnkey_cplm_companion(
+    result = build_turnkey_cplm_companion(
         output_path=cfg["output"],
         tokenizer_vocab=vocab,
         tokenizer_sha256=cfg["tokenizer_sha256"],
@@ -1840,16 +1841,477 @@ def build_turnkey_from_config(config_path: Path | str, *, allowed_root: Path | s
         sep_token_id=sep_id,
         top_k=top_k,
     )
+    if "repopack_windows" in cfg and cfg["repopack_windows"] is not None:
+        rp_cfg = cfg["repopack_windows"]
+        if isinstance(rp_cfg, (str, os.PathLike)):
+            rp_raw = _read_verified_bytes(
+                rp_cfg,
+                cfg.get("repopack_windows_sha256"),
+                allowed_root=root,
+                cap_bytes=MAX_HEADER_BYTES,
+                label="repopack_windows",
+            )
+            rp_spec = _strict_json_loads(rp_raw)
+        elif isinstance(rp_cfg, Mapping):
+            rp_spec = dict(rp_cfg)
+        else:
+            raise ValueError("config field 'repopack_windows' must be a JSON path or object")
+        if not isinstance(rp_spec, Mapping) or not isinstance(rp_spec.get("files"), list):
+            raise ValueError("repopack_windows must contain a 'files' list")
+        rp_files: list[tuple[str, str]] = []
+        for idx, item in enumerate(rp_spec["files"]):
+            if not isinstance(item, (list, tuple)) or len(item) != 2 or not all(isinstance(x, str) for x in item):
+                raise ValueError(f"repopack_windows files[{idx}] must be [rel_path, text]")
+            rp_files.append((item[0], item[1]))
+        rp_pieces = rp_spec.get("ring_pieces")
+        if rp_pieces is None:
+            id_to_piece = [""] * max(1, vocab_size)
+            for piece, tid in vocab.items():
+                if 0 <= int(tid) < len(id_to_piece):
+                    id_to_piece[int(tid)] = str(piece)
+            rp_pieces = id_to_piece
+        piece_map = {str(p): i for i, p in enumerate(rp_pieces)}
+        if isinstance(rp_spec.get("token_map"), Mapping):
+            piece_map = {str(k): int(v) for k, v in rp_spec["token_map"].items()}
+        if isinstance(rp_spec.get("file_tokens"), Mapping):
+            ft_map = {str(k): [int(t) for t in v] for k, v in rp_spec["file_tokens"].items()}
+            text_map: dict[str, list[int]] = {}
+            for idx, (rel, txt) in enumerate(rp_files):
+                toks_entry = ft_map.get(rel)
+                if toks_entry is None:
+                    toks_entry = ft_map.get(str(idx))
+                if toks_entry is not None:
+                    if txt in text_map and text_map[txt] != toks_entry:
+                        raise ValueError("Conflicting file_tokens for duplicate file text")
+                    text_map[txt] = toks_entry
+
+            def _rp_tok_fn(text: str) -> list[int]:
+                return list(text_map.get(text, ()))
+        else:
+            def _rp_tok_fn(text: str) -> list[int]:
+                return [piece_map[ch] for ch in text if ch in piece_map]
+        result["repopack_decl_carry"] = eval_repopack_decl_carry(
+            rp_files,
+            _rp_tok_fn,
+            ring_pieces=rp_pieces,
+            mode=str(rp_spec.get("mode", "carry_repo_pack")),
+            capacity=int(rp_spec.get("capacity", 8192)),
+            file_sep_id=int(rp_spec.get("file_sep_id", sep_id)),
+        )
+    return result
+
+
+def build_golden_deployable_cplm_companion(
+    output_path: Path | str,
+    *,
+    allowed_root: Path | str,
+    seed: int = 17,
+    dim: int = 64,
+    hidden_size: int | None = None,
+    vocab_size: int = 32768,
+    sep_token_id: int = 15,
+    top_k: int = 16,
+    use_skip_bigram: bool = True,
+    use_rich_lex_gate: bool = True,
+    use_subword_morphology: bool = True,
+) -> dict[str, Any]:
+    """Emit a deterministic, zero-mmap golden ``deployable`` ``.cplm.safetensors`` companion.
+
+    Satisfies Orrery, Sonder-Runtime (``validate_cplm_header``), and Sonder-Inference
+    (``CplmSidecar::Load``) simultaneously when ``vocab_size == 32768`` and ``use_skip_bigram=True``.
+    Note: ``orrery_cplm_use_dirichlet_backoff`` is forced to ``"0"`` because all three repos reject
+    enabling Dirichlet and MKN backoff simultaneously; ``novel_lex_gate_proj.weight`` has shape
+    ``(1, cplm_novel_lex_gate_in_features(...))`` (``(1, 21)`` for ``mkn=1, skip=1, rich=1`` and
+    ``(1, 14)`` for ``mkn=1, skip=0, rich=0``), while ``morph_gate_proj.weight`` is ``(1, 14)``.
+    """
+    if isinstance(dim, bool) or type(dim) is not int or dim < 2 or dim > 512 or dim % 2 != 0:
+        raise ValueError(f"dim must be an even integer in [2, 512], got {dim!r}")
+    eff_hidden = (dim * 2) if hidden_size is None else hidden_size
+    if isinstance(eff_hidden, bool) or type(eff_hidden) is not int or eff_hidden <= 0:
+        raise ValueError(f"hidden_size must be a positive integer, got {eff_hidden!r}")
+    if isinstance(vocab_size, bool) or type(vocab_size) is not int or vocab_size < 32 or vocab_size > 32768:
+        raise ValueError(f"vocab_size must be an integer in [32, 32768], got {vocab_size!r}")
+    if isinstance(sep_token_id, bool) or type(sep_token_id) is not int or not (0 <= sep_token_id < vocab_size):
+        raise ValueError(f"sep_token_id must be in [0, {vocab_size}), got {sep_token_id!r}")
+    if isinstance(top_k, bool) or type(top_k) is not int or not (1 <= top_k <= 256):
+        raise ValueError(f"top_k must be in [1, 256], got {top_k!r}")
+
+    rng = np.random.default_rng(int(seed))
+    tok_vocab: dict[str, int] = {
+        "<pad>": 0,
+        "<unk>": 1,
+        "<bos>": 2,
+        "alpha": 3,
+        "beta": 4,
+        "gamma": 5,
+        "delta": 6,
+        "def": 7,
+        "return": 8,
+        "run": 9,
+        "running": 10,
+        "play": 11,
+        "playing": 12,
+        "build": 13,
+        "building": 14,
+        "<|file_sep|>": sep_token_id,
+    }
+    tok_sha = _sha256_hex(_canonical_bytes({"schema": "orrery-golden-tok-v1", "seed": int(seed), "vocab": tok_vocab}))
+    pattern = [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, sep_token_id]
+    train_tokens = (pattern * 24)
+
+    n_rows = 96
+    f10 = rng.normal(0.0, 0.35, size=(n_rows, 10)).astype(np.float64)
+    f10[:, 0] = 1.0
+    base_p = rng.uniform(0.05, 0.55, size=n_rows)
+    base_out = rng.uniform(0.05, 0.35, size=n_rows)
+    lex_p = rng.uniform(0.05, 0.65, size=n_rows)
+    lex_act = np.ones(n_rows, dtype=np.float64)
+    t2_f16 = rng.normal(0.0, 0.35, size=(n_rows, 16)).astype(np.float64)
+    t2_f16[:, 0] = 1.0
+    t2_labels = rng.integers(0, 2, size=(n_rows, 2)).astype(np.float64)
+
+    # Fit 10f base first so the paired 12f_decl receipt shares the exact 112 B prefix.
+    rg_10f_obj = fit_contextual_richgate_10f_noc3(
+        f10,
+        base_p=base_p,
+        base_outside=base_out,
+        lex_p_y=lex_p,
+        lex_active_mass=lex_act,
+    )
+    cue = np.ones(n_rows, dtype=np.float64)
+    top = rng.uniform(0.5, 0.95, size=n_rows)
+    decl_p_y = np.minimum(top, rng.uniform(0.1, 0.8, size=n_rows))
+    decl_obj = fit_turnkey_decl(
+        rg_10f_obj,
+        f10,
+        cue,
+        top,
+        decl_p_y,
+        min_positive=16,
+        base_p=base_p,
+        base_outside=base_out,
+        lex_p_y=lex_p,
+        lex_active_mass=lex_act,
+    )
+    decl_doc = validate_richgate_12f_decl_receipt(
+        decl_obj.to_receipt_dict() if hasattr(decl_obj, "to_receipt_dict") else decl_obj
+    )
+
+    p9 = rng.normal(0.0, 0.25, size=(n_rows, 9)).astype(np.float64)
+    p9[:, 0] = 1.0
+    s3 = rng.normal(0.0, 0.25, size=(n_rows, 3)).astype(np.float64)
+    c9 = rng.normal(0.0, 0.25, size=(n_rows, 9)).astype(np.float64)
+    c9[:, 0] = 1.0
+    gh = rng.integers(0, 2, size=(n_rows, 3)).astype(np.float64)
+    sh = rng.integers(0, 2, size=(n_rows, 3)).astype(np.float64)
+    budget_doc = validate_tree2_budget_controller_receipt(
+        fit_tree2_budget_controller(
+            p9,
+            s3,
+            c9,
+            greedy_hits=gh,
+            stochastic_hits=sh,
+            target_schema=CONTEXTUAL_RICHGATE_10F_NOC3_SCHEMA,
+            greedy_dynamic_opt_in=False,
+        )
+    )
+
+    buckets = np.arange(n_rows, dtype=np.int64) % 66
+    gp = rng.uniform(0.1, 0.9, size=n_rows)
+    gj = gp * rng.uniform(0.1, 0.9, size=n_rows)
+    sp = rng.uniform(0.1, 0.9, size=n_rows)
+    sj = sp * rng.uniform(0.1, 0.9, size=n_rows)
+    lazy_pregate_doc = validate_tree2_lazy_pregate_receipt(
+        fit_tree2_lazy_pregate(
+            buckets,
+            np.column_stack([gp, gj]),
+            np.column_stack([sp, sj]),
+            target_schema=CONTEXTUAL_RICHGATE_10F_NOC3_SCHEMA,
+            greedy_fixed_budget=2,
+            greedy_dynamic_opt_in=False,
+        )
+    )
+
+    def _f32_bytes(shape: tuple[int, ...], *, fill: float | None = None, scale: float = 0.02) -> tuple[str, tuple[int, ...], bytes]:
+        if fill is not None:
+            arr = np.full(shape, fill, dtype="<f4")
+        else:
+            arr = rng.normal(0.0, scale, size=shape).astype("<f4")
+        return ("F32", shape, arr.tobytes())
+
+    gate_in = cplm_novel_lex_gate_in_features(
+        use_dirichlet_backoff=False,
+        use_mkn_backoff=True,
+        use_skip_bigram=use_skip_bigram,
+        use_rich_lex_gate=use_rich_lex_gate,
+    )
+    head_tensors: dict[str, tuple[str, tuple[int, ...], bytes]] = {
+        # Base symbolic copy head
+        "cplm_head.q_sym_proj.weight": _f32_bytes((dim, eff_hidden)),
+        "cplm_head.k_sym_proj.weight": _f32_bytes((dim, eff_hidden)),
+        "cplm_head.q_sym_norm.weight": _f32_bytes((dim,), fill=1.0),
+        "cplm_head.k_sym_norm.weight": _f32_bytes((dim,), fill=1.0),
+        "cplm_head.w_copy_sym": _f32_bytes((eff_hidden,)),
+        "cplm_head.copy_sym_bias": _f32_bytes((1,), fill=0.0),
+        "cplm_head.k_sym_sink": _f32_bytes((dim,)),
+        "cplm_head.sink_sym_bias": _f32_bytes((1,), fill=0.0),
+        # Induction head
+        "cplm_head.q_ind_proj.weight": _f32_bytes((dim, eff_hidden)),
+        "cplm_head.k_ind_proj.weight": _f32_bytes((dim, eff_hidden)),
+        "cplm_head.q_ind_norm.weight": _f32_bytes((dim,), fill=1.0),
+        "cplm_head.k_ind_norm.weight": _f32_bytes((dim,), fill=1.0),
+        "cplm_head.w_copy_ind": _f32_bytes((eff_hidden,)),
+        "cplm_head.copy_ind_bias": _f32_bytes((1,), fill=0.0),
+        "cplm_head.k_ind_sink": _f32_bytes((dim,)),
+        "cplm_head.sink_ind_bias": _f32_bytes((1,), fill=0.0),
+        "cplm_head.sink_ind_len_scale": _f32_bytes((1,), fill=0.0),
+        "cplm_head.ssmax_ind": _f32_bytes((1,), fill=0.0),
+        "cplm_head.sfx_weights": _f32_bytes((3,), fill=0.0),
+        "cplm_head.raw_recency": _f32_bytes((1,), fill=0.0),
+        # Uncertainty gate
+        "cplm_head.router_gate_prior": _f32_bytes((10, 2), fill=0.0),
+        "cplm_head.router_gate_fc1.weight": _f32_bytes((16, 10)),
+        "cplm_head.router_gate_fc1.bias": _f32_bytes((16,), fill=0.0),
+        "cplm_head.router_gate_fc2.weight": _f32_bytes((2, 16)),
+        # Novel lexical gate
+        "cplm_head.novel_lex_gate_proj.weight": _f32_bytes((1, gate_in)),
+        "cplm_head.novel_lex_gate_proj.bias": _f32_bytes((1,), fill=-3.89182),
+    }
+    if use_skip_bigram:
+        head_tensors["cplm_head.raw_beta_skip"] = _f32_bytes((1,), fill=0.0)
+    if use_subword_morphology:
+        head_tensors["cplm_head.morph_gate_proj.weight"] = _f32_bytes((1, 14))
+        head_tensors["cplm_head.morph_gate_proj.bias"] = _f32_bytes((1,), fill=-3.5)
+
+    head_meta: dict[str, str] = {
+        "orrery_cplm_dim": str(dim),
+        "orrery_cplm_vocab_size": str(vocab_size),
+        "orrery_cplm_lex_vocab_size": str(vocab_size),
+        "orrery_cplm_use_induction": "1",
+        "orrery_cplm_use_uncertainty_gate": "1",
+        "orrery_cplm_use_novel_lexical_mem": "1",
+        "orrery_cplm_use_dirichlet_backoff": "0",
+        "orrery_cplm_use_mkn_backoff": "1",
+        "orrery_cplm_use_skip_bigram": "1" if use_skip_bigram else "0",
+        "orrery_cplm_use_rich_lex_gate": "1" if use_rich_lex_gate else "0",
+        "orrery_cplm_use_subword_morphology": "1" if use_subword_morphology else "0",
+        "orrery_cplm_lex_format": "rans_v1",
+        "orrery_cplm_lex_score_encoding": "mkn_u16_v1",
+        "orrery_cplm_lexical_top_k": str(top_k),
+        "orrery_bos_token_id": str(sep_token_id),
+    }
+
+    res = build_turnkey_cplm_companion(
+        output_path=output_path,
+        tokenizer_vocab=tok_vocab,
+        tokenizer_sha256=tok_sha,
+        train_tokens=train_tokens,
+        features_10f=f10,
+        base_p=base_p,
+        base_outside=base_out,
+        lex_p_y=lex_p,
+        lex_active_mass=lex_act,
+        tree2_features_16f=t2_f16,
+        tree2_labels=t2_labels,
+        head_tensors=head_tensors,
+        head_metadata=head_meta,
+        richgate_12f_decl_doc=decl_doc,
+        tree2_budget_doc=budget_doc,
+        tree2_lazy_pregate_doc=lazy_pregate_doc,
+        companion_mode="deployable",
+        require_deployable_head=True,
+        allowed_root=allowed_root,
+        vocab_size=vocab_size,
+        sep_token_id=sep_token_id,
+        top_k=top_k,
+    )
+    res["novel_lex_gate_in_features"] = gate_in
+    res["hidden_size"] = eff_hidden
+    res["vocab_size"] = vocab_size
+    res["cross_repo_rans_v1_vocab_ok"] = bool(vocab_size == 32768 and use_skip_bigram)
+    return res
+
+
+def verify_deployable_cplm_companion(
+    path: Path | str,
+    *,
+    allowed_root: Path | str | None = None,
+    expected_sha256: str | None = None,
+    require_all_receipts: bool = False,
+) -> dict[str, Any]:
+    """Read-only zero-mmap validator verifying a ``deployable`` ``.cplm.safetensors`` companion."""
+    tensors, meta, digest, size = read_safetensors_no_mmap(
+        path,
+        expected_sha256=expected_sha256,
+        allowed_root=allowed_root,
+        load_payload=True,
+    )
+    if meta.get(COMPANION_KIND_KEY) != "deployable":
+        raise ValueError(
+            f"Expected {COMPANION_KIND_KEY}='deployable', got {meta.get(COMPANION_KIND_KEY)!r}"
+        )
+    for req_key, req_val in (
+        ("orrery_cplm_use_induction", "1"),
+        ("orrery_cplm_use_uncertainty_gate", "1"),
+        ("orrery_cplm_use_novel_lexical_mem", "1"),
+        ("orrery_cplm_use_mkn_backoff", "1"),
+        ("orrery_cplm_lex_format", "rans_v1"),
+        ("orrery_cplm_lex_score_encoding", "mkn_u16_v1"),
+    ):
+        if meta.get(req_key) != req_val:
+            raise ValueError(f"Deployable companion requires {req_key}={req_val!r}, got {meta.get(req_key)!r}")
+    if meta.get("orrery_cplm_use_dirichlet_backoff") == "1":
+        raise ValueError("Deployable companion cannot enable both Dirichlet and MKN backoff")
+
+    vocab_size = int(meta["orrery_cplm_lex_vocab_size"])
+    sep_token_id = int(meta.get("orrery_bos_token_id", "15"))
+    if ARCHIVE_TENSOR_NAME not in tensors:
+        raise ValueError(f"Deployable companion missing {ARCHIVE_TENSOR_NAME!r}")
+    a_dt, a_sh, a_raw = tensors[ARCHIVE_TENSOR_NAME]
+    if a_dt != "U8" or len(a_sh) != 1 or a_raw is None:
+        raise ValueError(f"{ARCHIVE_TENSOR_NAME!r} must be a 1-D U8 tensor")
+    if meta.get("orrery_cplm_lex_rans_blob_sha256") != _sha256_hex(a_raw):
+        raise ValueError("OCSR14 blob SHA-256 mismatch")
+    tok_hex = meta.get("orrery_cplm_lex_rans_tokenizer_sha256")
+    arrays, _info = decode_ocsr14_rans(
+        a_raw,
+        vocab_size=vocab_size,
+        sep_token_id=sep_token_id,
+        expected_tokenizer_sha256=bytes.fromhex(tok_hex) if tok_hex else None,
+    )
+    actual_raw_bytes = sum(int(arr.nbytes) for arr in arrays.values())
+    if "orrery_cplm_lex_rans_raw_bytes" in meta and int(meta["orrery_cplm_lex_rans_raw_bytes"]) != actual_raw_bytes:
+        raise ValueError("orrery_cplm_lex_rans_raw_bytes mismatch")
+
+    expected_gate_in = cplm_novel_lex_gate_in_features(
+        use_dirichlet_backoff=meta.get("orrery_cplm_use_dirichlet_backoff") == "1",
+        use_mkn_backoff=meta.get("orrery_cplm_use_mkn_backoff") == "1",
+        use_skip_bigram=meta.get("orrery_cplm_use_skip_bigram") == "1",
+        use_rich_lex_gate=meta.get("orrery_cplm_use_rich_lex_gate") == "1",
+    )
+    for tname, (dt, sh, raw) in tensors.items():
+        if dt == "F32" and raw is not None:
+            if not bool(np.all(np.isfinite(np.frombuffer(raw, dtype="<f4")))):
+                raise ValueError(f"Non-finite F32 tensor payload in {tname!r}")
+    if "cplm_head.novel_lex_gate_proj.weight" not in tensors:
+        raise ValueError("Deployable companion missing required tensor 'cplm_head.novel_lex_gate_proj.weight'")
+    if "cplm_head.novel_lex_gate_proj.bias" not in tensors:
+        raise ValueError("Deployable companion missing required tensor 'cplm_head.novel_lex_gate_proj.bias'")
+    w_dt, w_sh, _ = tensors["cplm_head.novel_lex_gate_proj.weight"]
+    b_dt, b_sh, _ = tensors["cplm_head.novel_lex_gate_proj.bias"]
+    if w_dt != "F32" or w_sh != (1, expected_gate_in) or b_dt != "F32" or b_sh != (1,):
+        raise ValueError(f"Invalid novel_lex_gate_proj shape/dtype: weight={w_dt}{w_sh}, bias={b_dt}{b_sh}")
+    if meta.get("orrery_cplm_use_subword_morphology") == "1":
+        if "cplm_head.morph_gate_proj.weight" not in tensors:
+            raise ValueError("Deployable companion with subword morphology missing cplm_head.morph_gate_proj.weight")
+        mw_dt, mw_sh, _ = tensors["cplm_head.morph_gate_proj.weight"]
+        if mw_dt != "F32" or mw_sh != (1, 14):
+            raise ValueError(f"Invalid morph_gate_proj.weight shape/dtype: {mw_dt}{mw_sh}; expected F32 (1, 14)")
+        if "cplm_head.morph_gate_proj.bias" not in tensors:
+            raise ValueError("Deployable companion with subword morphology missing cplm_head.morph_gate_proj.bias")
+        mb_dt, mb_sh, _ = tensors["cplm_head.morph_gate_proj.bias"]
+        if mb_dt != "F32" or mb_sh != (1,):
+            raise ValueError(f"Invalid morph_gate_proj.bias shape/dtype: {mb_dt}{mb_sh}; expected F32 (1,)")
+
+    env = _strict_json_loads(meta[ACTIVATION_META_KEY]) if ACTIVATION_META_KEY in meta else {}
+    receipt_schemas: list[str] = []
+    if isinstance(env.get("contextual_richgate_10f_noc3"), dict):
+        rg10 = validate_richgate_10f_noc3_receipt(env["contextual_richgate_10f_noc3"])
+        rg10_f32 = struct.pack(
+            "<28f",
+            *(_f32_exact(v) for v in (*rg10["weights"], *rg10["feature_mean"], *rg10["feature_std"])),
+        )
+        if "orrery_cplm_richgate_10f_f32_sha256" in meta and meta["orrery_cplm_richgate_10f_f32_sha256"] != _sha256_hex(rg10_f32):
+            raise ValueError("richgate 10f inner payload SHA-256 mismatch")
+        receipt_schemas.append(CONTEXTUAL_RICHGATE_10F_NOC3_SCHEMA)
+    if DECL_META_KEY in meta:
+        decl_doc = validate_richgate_12f_decl_receipt(_strict_json_loads(meta[DECL_META_KEY]))
+        decl_raw = base64.b64decode(decl_doc["payload_b64"], validate=True)
+        if len(decl_raw) != 160:
+            raise ValueError("richgate 12f decl payload must be 160 bytes")
+        if "orrery_cplm_richgate_10f_f32_sha256" in meta and _sha256_hex(decl_raw[:112]) != meta["orrery_cplm_richgate_10f_f32_sha256"]:
+            raise ValueError("richgate 12f decl base 112 B disagrees with richgate 10f f32 SHA-256")
+        receipt_schemas.append(CONTEXTUAL_RICHGATE_12F_DECL_SCHEMA)
+    if DRAFT_META_KEY in meta:
+        validate_tree2_draft_gate_receipt(_strict_json_loads(meta[DRAFT_META_KEY]))
+        receipt_schemas.append(TREE2_DRAFT_GATE_SCHEMA)
+    if BUDGET_META_KEY in meta:
+        validate_tree2_budget_controller_receipt(_strict_json_loads(meta[BUDGET_META_KEY]))
+        receipt_schemas.append(TREE2_BUDGET_SCHEMA)
+    if LAZY_PREGATE_META_KEY in meta:
+        validate_tree2_lazy_pregate_receipt(_strict_json_loads(meta[LAZY_PREGATE_META_KEY]))
+        receipt_schemas.append(CPLM_TREE2_LAZY_PREGATE_SCHEMA)
+
+    if require_all_receipts:
+        required_schemas = {
+            CONTEXTUAL_RICHGATE_10F_NOC3_SCHEMA,
+            CONTEXTUAL_RICHGATE_12F_DECL_SCHEMA,
+            TREE2_DRAFT_GATE_SCHEMA,
+            TREE2_BUDGET_SCHEMA,
+            CPLM_TREE2_LAZY_PREGATE_SCHEMA,
+        }
+        missing = sorted(required_schemas - set(receipt_schemas))
+        if missing:
+            raise ValueError(f"Deployable companion missing required receipt schema(s): {missing}")
+
+    return {
+        "valid": True,
+        "companion_kind": "deployable",
+        "companion_sha256": digest,
+        "companion_bytes": size,
+        "vocab_size": vocab_size,
+        "novel_lex_gate_in_features": expected_gate_in,
+        "tensor_count": len(tensors),
+        "receipt_schemas": receipt_schemas,
+        "cross_repo_rans_v1_vocab_ok": bool(vocab_size == 32768 and meta.get("orrery_cplm_use_skip_bigram") == "1"),
+    }
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--config", type=Path, required=True, help="Turnkey JSON config path")
+    grp = parser.add_mutually_exclusive_group(required=True)
+    grp.add_argument("--config", type=Path, help="Turnkey JSON config path")
+    grp.add_argument("--emit-golden-deployable", type=Path, help="Emit a deterministic golden deployable .cplm.safetensors")
+    grp.add_argument("--verify-companion", type=Path, help="Verify a deployable .cplm.safetensors companion (zero mmap)")
     parser.add_argument("--result", type=Path, default=None, help="Optional JSON result output path")
-    parser.add_argument("--allowed-root", type=Path, default=None, help="Optional root confinement directory")
+    parser.add_argument("--allowed-root", type=Path, default=None, help="Root confinement directory")
+    parser.add_argument("--seed", type=int, default=17)
+    parser.add_argument("--dim", type=int, default=64)
+    parser.add_argument("--vocab-size", type=int, default=32768)
+    parser.add_argument("--sep-token-id", type=int, default=15)
+    parser.add_argument("--top-k", type=int, default=16)
+    parser.add_argument("--expected-sha256", type=str, default=None)
+    parser.add_argument("--require-all-receipts", action="store_true")
     args = parser.parse_args(argv)
-    result = build_turnkey_from_config(args.config, allowed_root=args.allowed_root)
-    encoded = _canonical_bytes(result) + b"\n"
+    if args.emit_golden_deployable is not None:
+        if args.allowed_root is None:
+            parser.error("--allowed-root is required with --emit-golden-deployable")
+        result = build_golden_deployable_cplm_companion(
+            args.emit_golden_deployable,
+            allowed_root=args.allowed_root,
+            seed=args.seed,
+            dim=args.dim,
+            vocab_size=args.vocab_size,
+            sep_token_id=args.sep_token_id,
+            top_k=args.top_k,
+        )
+        printed_result = dict(result)
+        if "output_path" in printed_result:
+            printed_result["output_path"] = os.path.basename(str(printed_result["output_path"]))
+    elif args.verify_companion is not None:
+        if args.allowed_root is None:
+            parser.error("--allowed-root is required with --verify-companion")
+        result = verify_deployable_cplm_companion(
+            args.verify_companion,
+            allowed_root=args.allowed_root,
+            expected_sha256=args.expected_sha256,
+            require_all_receipts=bool(args.require_all_receipts),
+        )
+        printed_result = result
+    else:
+        result = build_turnkey_from_config(args.config, allowed_root=args.allowed_root)
+        printed_result = result
+    encoded = _canonical_bytes(printed_result) + b"\n"
     if args.result is not None:
         res_root = args.allowed_root if args.allowed_root is not None else os.path.dirname(os.path.realpath(str(args.result)))
         _atomic_write_confined(args.result, [encoded], allowed_root=res_root, label="turnkey result JSON")

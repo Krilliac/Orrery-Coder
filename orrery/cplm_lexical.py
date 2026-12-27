@@ -7805,6 +7805,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=Path,
         help="Evaluate a calibrated cplm_tree2_budget_controller_v1 receipt on .npz or .json dataset (zero mmap)",
     )
+    group.add_argument(
+        "--eval-repopack-decl-carry",
+        type=Path,
+        help="Evaluate multi-window <|file_sep|> declaration carry from a JSON windows spec (zero mmap)",
+    )
     parser.add_argument("--output", type=Path, default=None, help="Output path for --archive-csr / --unarchive-csr")
     parser.add_argument("--level", type=int, default=6, help="zlib compression level [0..9] for --archive-csr")
     parser.add_argument("--richgate-out", type=Path, default=None, help="Output receipt JSON path for --fit-richgate-6f")
@@ -8732,6 +8737,97 @@ def main(argv: Sequence[str] | None = None) -> int:
             "temperature": float(args.tree2_budget_temperature),
             "n_rows": int(p9.shape[0]),
             "budget_counts": {f"B{k}": v for k, v in counts.items()},
+        }
+    elif args.eval_repopack_decl_carry is not None:
+        win_path = Path(args.eval_repopack_decl_carry)
+        _assert_no_symlink_or_reparse_chain(win_path, label="repopack windows JSON", allowed_root=root_real)
+        win_real = os.path.realpath(str(win_path))
+        if not win_real.startswith(root_pfx) or not os.path.normcase(win_real).startswith(root_pfx_nc):
+            raise ValueError(f"repopack windows JSON resolves outside {root_real}: {win_path}")
+        max_win_bytes = 1 * (1 << 20)
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        st_before = os.lstat(win_real)
+        if stat.S_ISLNK(st_before.st_mode) or (int(getattr(st_before, "st_file_attributes", 0) or 0) & reparse_flag):
+            raise ValueError("Refusing symlink/reparse repopack windows JSON")
+        if not stat.S_ISREG(st_before.st_mode):
+            raise ValueError("repopack windows JSON must be a regular file")
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(win_real, flags)
+        try:
+            st = os.fstat(fd)
+            if (
+                not stat.S_ISREG(st.st_mode)
+                or int(st.st_size) > max_win_bytes
+                or (st.st_dev, st.st_ino, st.st_size)
+                != (st_before.st_dev, st_before.st_ino, st_before.st_size)
+            ):
+                raise ValueError("Invalid repopack windows JSON file")
+            f_sz = int(st.st_size)
+            with os.fdopen(fd, "rb", closefd=False) as fh:
+                raw_win = fh.read(f_sz + 1)
+            if len(raw_win) != f_sz:
+                raise ValueError("repopack windows JSON size changed during read")
+        finally:
+            os.close(fd)
+        def _reject_dup_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            out: dict[str, Any] = {}
+            for k, v in pairs:
+                if k in out:
+                    raise ValueError(f"Duplicate JSON key: {k!r}")
+                out[k] = v
+            return out
+
+        try:
+            spec = json.loads(
+                raw_win.decode("utf-8"),
+                object_pairs_hook=_reject_dup_json_pairs,
+                parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"Non-finite JSON constant: {c}")),
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+            raise ValueError(f"Malformed repopack windows JSON: {exc}") from exc
+        if not isinstance(spec, dict) or not isinstance(spec.get("files"), list):
+            raise ValueError("repopack windows JSON must be an object with a 'files' list")
+        files_list: list[tuple[str, str]] = []
+        for idx, item in enumerate(spec["files"]):
+            if not isinstance(item, (list, tuple)) or len(item) != 2 or not all(isinstance(x, str) for x in item):
+                raise ValueError(f"repopack windows files[{idx}] must be [rel_path, text]")
+            files_list.append((item[0], item[1]))
+        ring_pieces = spec.get("ring_pieces")
+        if not isinstance(ring_pieces, list) or not all(isinstance(p, str) for p in ring_pieces):
+            raise ValueError("repopack windows JSON requires 'ring_pieces' list of strings")
+        piece_to_id: dict[str, int] = {p: i for i, p in enumerate(ring_pieces)}
+        explicit_map = spec.get("token_map")
+        if isinstance(explicit_map, dict):
+            piece_to_id = {str(k): int(v) for k, v in explicit_map.items()}
+        pre_tok = spec.get("file_tokens")
+        if isinstance(pre_tok, dict):
+            pre_map = {str(k): [int(t) for t in v] for k, v in pre_tok.items()}
+            text_to_toks: dict[str, list[int]] = {}
+            for idx, (rel, text) in enumerate(files_list):
+                toks_entry = pre_map.get(rel)
+                if toks_entry is None:
+                    toks_entry = pre_map.get(str(idx))
+                if toks_entry is not None:
+                    if text in text_to_toks and text_to_toks[text] != toks_entry:
+                        raise ValueError("Conflicting file_tokens for duplicate file text")
+                    text_to_toks[text] = toks_entry
+
+            def _tok_fn(text: str) -> list[int]:
+                return list(text_to_toks.get(text, ()))
+        else:
+            def _tok_fn(text: str) -> list[int]:
+                return [piece_to_id[ch] for ch in text if ch in piece_to_id]
+        carry_res = eval_repopack_decl_carry(
+            files_list,
+            _tok_fn,
+            ring_pieces=ring_pieces,
+            mode=str(spec.get("mode", "carry_repo_pack")),
+            capacity=int(spec.get("capacity", 8192)),
+            file_sep_id=int(spec.get("file_sep_id", DECL_RING_FILE_SEP_ID)),
+        )
+        receipt = {
+            "kind": "eval_repopack_decl_carry",
+            **carry_res,
         }
     print(json.dumps(receipt, indent=2, sort_keys=True, allow_nan=False))
     return 0

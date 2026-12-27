@@ -18,6 +18,7 @@ import os
 import posixpath
 import re
 import stat
+import sys
 import time
 from bisect import bisect_right
 from collections import Counter, defaultdict
@@ -25,7 +26,7 @@ from dataclasses import dataclass
 from itertools import chain
 from operator import index
 from pathlib import Path
-from typing import Any, Callable, Hashable, Iterable, Sequence
+from typing import Any, Callable, Hashable, Iterable, Mapping, Sequence
 
 EXTENSIONS: dict[str, set[str]] = {
     "python": {".py", ".pyi"},
@@ -1294,6 +1295,7 @@ def build_repo_topopack_manifest(
         }
         canonical = json.dumps(empty_manifest, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
         empty_manifest["manifest_sha256"] = hashlib.sha256(canonical).hexdigest()
+        verify_repo_topopack_manifest(empty_manifest, [])
         return [], empty_manifest
 
     scanned = _scan_files_in_memory(
@@ -1407,6 +1409,7 @@ def build_repo_topopack_manifest(
     }
     canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     manifest["manifest_sha256"] = hashlib.sha256(canonical).hexdigest()
+    verify_repo_topopack_manifest(manifest, packed_tokens)
     return packed_tokens, manifest
 
 
@@ -1809,7 +1812,17 @@ def _assert_no_symlink_or_reparse_chain(
                 if part == "..":
                     raise ValueError(f"{label} escapes allowed_root: {raw_path}")
                 cur_s = os.path.join(cur_s, part)
-                _visit(cur_s)
+                cur_abs = os.path.abspath(cur_s)
+                if (cur_abs != root_real and not cur_abs.startswith(root_pfx)) or (
+                    os.path.normcase(cur_abs) != root_nc and not os.path.normcase(cur_abs).startswith(root_pfx_nc)
+                ):
+                    raise ValueError(f"{label} escapes allowed_root: {raw_path}")
+                if os.path.lexists(cur_abs):
+                    st_cur = os.lstat(cur_abs)
+                    if stat.S_ISLNK(st_cur.st_mode):
+                        raise ValueError(f"Refusing symlink in {label} path component: {cur_abs}")
+                    if int(getattr(st_cur, "st_file_attributes", 0) or 0) & reparse_flag:
+                        raise ValueError(f"Refusing reparse point in {label} path component: {cur_abs}")
         return
 
     candidates: list[str] = []
@@ -1839,15 +1852,129 @@ def _json_safe_feature(feature: Any) -> Any:
     return str(feature)
 
 
+def summarize_repo_topopack_run(
+    metrics_or_report: Mapping[str, Any] | None = None,
+    *,
+    order_policy: str | None = None,
+    manifest: Mapping[str, Any] | None = None,
+    rows: Sequence[Sequence[int]] | None = None,
+    units: Sequence[tuple[str, int]] | None = None,
+    next_fit_baseline: Mapping[str, Any] | None = None,
+    cohesive_ts_windows: int | None = None,
+    causal_default_windows: int | None = None,
+) -> dict[str, Any]:
+    """Build a concise operator summary for a ``repo_topopack`` run (including ``language_aware`` stats)."""
+    src = metrics_or_report or {}
+    packing = src.get("packing") if isinstance(src.get("packing"), Mapping) else src
+    eff_policy = order_policy or src.get("order_policy") or "causal_v1"
+
+    cohesive_n = cohesive_ts_windows
+    causal_n = causal_default_windows
+    if (cohesive_n is None or causal_n is None) and rows is not None and units is not None:
+        if eff_policy == "cohesive_causal_v2":
+            cohesive_n = len(rows)
+            causal_n = 0
+        elif eff_policy == "language_aware":
+            ts_wins = sum(
+                1 for row in rows if row and all(units[u][0].endswith((".ts", ".tsx")) for u in row)
+            )
+            cohesive_n = ts_wins
+            causal_n = len(rows) - ts_wins
+        else:
+            cohesive_n = 0
+            causal_n = len(rows)
+    if cohesive_n is None:
+        cohesive_n = int(src.get("cohesive_ts_windows", 0))
+    if causal_n is None:
+        causal_n = int(src.get("causal_default_windows", 0))
+
+    m_sha = None
+    packed_tok_count = None
+    boundary_count = None
+    split_count = None
+    if isinstance(manifest, Mapping):
+        m_sha = manifest.get("manifest_sha256")
+        packed_tok_count = manifest.get("packed_token_count")
+        boundary_count = manifest.get("boundary_count")
+        split_count = manifest.get("split_count")
+    if packed_tok_count is None:
+        packed_tok_count = packing.get("packed_token_count", src.get("packed_token_count"))
+    if boundary_count is None:
+        boundary_count = packing.get("boundary_count", src.get("boundary_count"))
+    if split_count is None:
+        split_count = packing.get("split_count", src.get("split_count"))
+    if m_sha is None:
+        m_sha = src.get("manifest_sha256")
+
+    nf = next_fit_baseline
+    if nf is None and isinstance(src.get("next_fit_baseline"), Mapping):
+        nf = src["next_fit_baseline"]
+    elif nf is None and isinstance(packing.get("next_fit_baseline"), Mapping):
+        nf = packing["next_fit_baseline"]
+
+    summary: dict[str, Any] = {
+        "schema": "orrery-repo-topopack-summary-v1",
+        "order_policy": eff_policy,
+        "cohesive_ts_windows": int(cohesive_n),
+        "causal_default_windows": int(causal_n),
+        "window_count": int(cohesive_n) + int(causal_n),
+        "packed_token_count": None if packed_tok_count is None else int(packed_tok_count),
+        "boundary_count": None if boundary_count is None else int(boundary_count),
+        "split_count": None if split_count is None else int(split_count),
+        "manifest_sha256": m_sha,
+    }
+    if isinstance(packing, Mapping):
+        for key in ("forward_dep_ratio", "cross_chunk_arc_recall", "forward_weight", "total_arc_weight"):
+            if key in packing and packing[key] is not None:
+                summary[key] = float(packing[key])
+    if isinstance(nf, Mapping):
+        summary["next_fit_baseline"] = dict(nf)
+        if "forward_weight" in packing and "forward_weight" in nf:
+            summary["delta_forward_weight_vs_next_fit"] = round(
+                float(packing["forward_weight"]) - float(nf["forward_weight"]), 6
+            )
+        if "causal_references" in packing and "causal_references" in nf:
+            summary["delta_causal_refs_vs_next_fit"] = int(packing["causal_references"]) - int(nf["causal_references"])
+    return summary
+
+
+def format_repo_topopack_summary_text(summary: Mapping[str, Any]) -> str:
+    """Render a compact single-block plain-text summary for ``repo_topopack``."""
+    lines = [
+        f"order_policy={summary.get('order_policy')}",
+        f"windows={summary.get('window_count')} "
+        f"(cohesive_ts={summary.get('cohesive_ts_windows')}, "
+        f"causal_default={summary.get('causal_default_windows')})",
+        f"packed_token_count={summary.get('packed_token_count')} "
+        f"boundary_count={summary.get('boundary_count')} "
+        f"split_count={summary.get('split_count')}",
+        f"manifest_sha256={summary.get('manifest_sha256')}",
+    ]
+    if "forward_dep_ratio" in summary or "cross_chunk_arc_recall" in summary:
+        lines.append(
+            f"forward_dep_ratio={summary.get('forward_dep_ratio')} "
+            f"cross_chunk_arc_recall={summary.get('cross_chunk_arc_recall')}"
+        )
+    if "delta_forward_weight_vs_next_fit" in summary or "delta_causal_refs_vs_next_fit" in summary:
+        lines.append(
+            f"delta_vs_next_fit: forward_weight={summary.get('delta_forward_weight_vs_next_fit')} "
+            f"causal_refs={summary.get('delta_causal_refs_vs_next_fit')}"
+        )
+    return "\n".join(lines) + "\n"
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    """Confined CLI exposing `extract_repo_arcs` and `evaluate_packing`."""
+    """Confined CLI exposing `extract_repo_arcs`, `evaluate_packing`, and `--verify-manifest`."""
     import argparse
     import json
     import tempfile
+    from array import array
 
     parser = argparse.ArgumentParser(description="Extract causal repo dependency arcs and evaluate topological packing.")
-    parser.add_argument("--repo-root", type=Path, required=True, help="Repository root directory to scan")
+    parser.add_argument("--repo-root", type=Path, default=None, help="Repository root directory to scan")
     parser.add_argument("--allowed-root", type=Path, required=True, help="Allowed root directory for path confinement")
+    parser.add_argument("--verify-manifest", type=Path, default=None, help="Verify an orrery_repo_topopack_manifest_v1 JSON file")
+    parser.add_argument("--packed-tokens", type=Path, default=None, help="Packed u16le/u32le token stream paired with --verify-manifest")
     parser.add_argument("--repo-name", default=None, help="Optional repo label for scan metadata")
     parser.add_argument("--evaluate-packing", action="store_true", help="Pack units and emit packing evaluation metrics")
     parser.add_argument(
@@ -1860,6 +1987,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         choices=("causal_v1", "cohesive_causal_v2", "language_aware"),
         default="causal_v1",
         help="Window ordering policy (default: causal_v1; language_aware switches all-TS/TSX windows to cohesive_causal_v2).",
+    )
+    parser.add_argument(
+        "--summary-format",
+        choices=("json", "text"),
+        default="json",
+        help="Output format for run summary (default: json).",
     )
     parser.add_argument("--emit-arcs", action="store_true", help="Include serialized unit and arc inventory in output")
     parser.add_argument("--report-json", type=Path, default=None, help="Optional atomic JSON report output path")
@@ -1878,6 +2011,99 @@ def main(argv: Sequence[str] | None = None) -> int:
     root_pfx = root_real if root_real.endswith(os.sep) else root_real + os.sep
     root_nc = os.path.normcase(root_real)
     root_pfx_nc = os.path.normcase(root_pfx)
+
+    if args.verify_manifest is not None:
+        if args.packed_tokens is None:
+            parser.error("--packed-tokens is required with --verify-manifest")
+        _assert_no_symlink_or_reparse_chain(args.verify_manifest, label="verify_manifest", allowed_root=root_real)
+        _assert_no_symlink_or_reparse_chain(args.packed_tokens, label="packed_tokens", allowed_root=root_real)
+        man_real = os.path.realpath(str(args.verify_manifest))
+        tok_real = os.path.realpath(str(args.packed_tokens))
+        if not man_real.startswith(root_pfx) or not os.path.normcase(man_real).startswith(root_pfx_nc):
+            raise ValueError(f"verify_manifest escapes allowed_root: {args.verify_manifest}")
+        if not tok_real.startswith(root_pfx) or not os.path.normcase(tok_real).startswith(root_pfx_nc):
+            raise ValueError(f"packed_tokens escapes allowed_root: {args.packed_tokens}")
+        rd_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        st_m_before = os.lstat(man_real)
+        if stat.S_ISLNK(st_m_before.st_mode) or (int(getattr(st_m_before, "st_file_attributes", 0) or 0) & reparse_flag):
+            raise ValueError("Refusing symlink/reparse verify_manifest")
+        if not stat.S_ISREG(st_m_before.st_mode):
+            raise ValueError("verify_manifest must be a regular file")
+        man_fd = os.open(man_real, rd_flags)
+        try:
+            st_m = os.fstat(man_fd)
+            if (
+                not stat.S_ISREG(st_m.st_mode)
+                or int(st_m.st_size) > 16 * 1024 * 1024
+                or (st_m.st_dev, st_m.st_ino, st_m.st_size)
+                != (st_m_before.st_dev, st_m_before.st_ino, st_m_before.st_size)
+            ):
+                raise ValueError("verify_manifest must be a regular file <= 16 MiB")
+            with os.fdopen(man_fd, "rb", closefd=False) as mfh:
+                man_bytes = mfh.read(int(st_m.st_size) + 1)
+            if len(man_bytes) != int(st_m.st_size):
+                raise ValueError("verify_manifest size changed during read")
+        finally:
+            os.close(man_fd)
+        def _reject_dup_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            out: dict[str, Any] = {}
+            for k, v in pairs:
+                if k in out:
+                    raise ValueError(f"Duplicate JSON key: {k!r}")
+                out[k] = v
+            return out
+
+        try:
+            manifest = json.loads(
+                man_bytes.decode("utf-8"),
+                object_pairs_hook=_reject_dup_json_pairs,
+                parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"Non-finite JSON constant: {c}")),
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+            raise ValueError(f"Malformed verify_manifest JSON: {exc}") from exc
+        st_t_before = os.lstat(tok_real)
+        if stat.S_ISLNK(st_t_before.st_mode) or (int(getattr(st_t_before, "st_file_attributes", 0) or 0) & reparse_flag):
+            raise ValueError("Refusing symlink/reparse packed_tokens")
+        if not stat.S_ISREG(st_t_before.st_mode):
+            raise ValueError("packed_tokens must be a regular file")
+        tok_fd = os.open(tok_real, rd_flags)
+        try:
+            st_t = os.fstat(tok_fd)
+            if (
+                not stat.S_ISREG(st_t.st_mode)
+                or int(st_t.st_size) > 64 * 1024 * 1024
+                or (st_t.st_dev, st_t.st_ino, st_t.st_size)
+                != (st_t_before.st_dev, st_t_before.st_ino, st_t_before.st_size)
+            ):
+                raise ValueError("packed_tokens must be a regular file <= 64 MiB")
+            with os.fdopen(tok_fd, "rb", closefd=False) as tfh:
+                tok_bytes = tfh.read(int(st_t.st_size) + 1)
+            if len(tok_bytes) != int(st_t.st_size):
+                raise ValueError("packed_tokens size changed during read")
+        finally:
+            os.close(tok_fd)
+        enc = manifest.get("token_encoding", "u16le") if isinstance(manifest, dict) else "u16le"
+        if enc not in ("u16le", "u32le"):
+            raise ValueError(f"Unsupported token_encoding: {enc!r}")
+        width = 2 if enc == "u16le" else 4
+        if len(tok_bytes) % width != 0:
+            raise ValueError(f"packed_tokens byte length {len(tok_bytes)} not divisible by {width}")
+        arr = array("H" if enc == "u16le" else "I")
+        arr.frombytes(tok_bytes)
+        if sys.byteorder != "little":
+            arr.byteswap()
+        verified = verify_repo_topopack_manifest(manifest, list(arr))
+        verified["manifest_sha256"] = manifest["manifest_sha256"]
+        verified["order_policy"] = args.order_policy
+        if args.summary_format == "text":
+            print(format_repo_topopack_summary_text(summarize_repo_topopack_run(manifest=manifest, order_policy=args.order_policy)), end="")
+        else:
+            print(json.dumps(verified, indent=2, sort_keys=True))
+        return 0
+
+    if args.repo_root is None:
+        parser.error("--repo-root is required unless --verify-manifest is specified")
 
     _assert_no_symlink_or_reparse_chain(args.repo_root, label="repo_root", allowed_root=root_real)
     repo_real = os.path.realpath(str(args.repo_root))
@@ -1905,6 +2131,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "schema": "orrery-repo-topopack-report-v1",
         "repo_name": args.repo_name or os.path.basename(repo_real) or "repo",
         "repo_root": repo_real,
+        "order_policy": args.order_policy,
         "unit_count": len(scanned["units"]),
         "arc_count": len(arcs),
         "import_count": len(scanned["imports"]),
@@ -1959,6 +2186,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         report["packing"] = metrics
         if "next_fit_baseline" in metrics:
             report["next_fit_baseline"] = metrics["next_fit_baseline"]
+        summary = summarize_repo_topopack_run(
+            report,
+            order_policy=args.order_policy,
+            rows=rows,
+            units=scanned["units"],
+            next_fit_baseline=metrics.get("next_fit_baseline"),
+        )
+        report["summary"] = summary
+        report["cohesive_ts_windows"] = summary["cohesive_ts_windows"]
+        report["causal_default_windows"] = summary["causal_default_windows"]
 
     if args.report_json is not None:
         _assert_no_symlink_or_reparse_chain(args.report_json, label="report_json", allowed_root=root_real)
@@ -2000,7 +2237,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 except OSError:
                     pass
 
-    print(json.dumps(report, indent=2, sort_keys=True))
+    if args.summary_format == "text":
+        sum_obj = report.get("summary") or summarize_repo_topopack_run(report, order_policy=args.order_policy)
+        print(format_repo_topopack_summary_text(sum_obj), end="")
+    else:
+        print(json.dumps(report, indent=2, sort_keys=True))
     return 0
 
 
