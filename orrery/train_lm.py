@@ -5191,7 +5191,7 @@ _SNOO_OPT_DEFAULTS: dict[str, Any] = snoo_opts_from_args(argparse.Namespace())
 
 
 def run_ocp_fp8_cache_maintenance(
-    model: nn.Module,
+    model: torch.nn.Module,
     *,
     force: bool = False,
     verify_weight_scales: bool = True,
@@ -7229,24 +7229,6 @@ def _main_body(
                 model.cplm_head.set_unigram_counts(counts_vec, smoothing=1.0)
                 print(
                     f"CPLM PMI unigram log-prior populated from {len(shard_paths)} train shard(s) "
-                    f"({counted_toks:,} tokens counted, Laplace +1.0 smoothing)",
-                    flush=True,
-                )
-        elif train_data:
-            raw_counts = torch.zeros(int(cfg.vocab_size), dtype=torch.float64)
-            counted_toks = 0
-            for text_doc in train_data[:4096]:
-                enc_ids = tokenizer.encode(text_doc, add_special_tokens=False)
-                if enc_ids:
-                    arr_t = torch.tensor(enc_ids, dtype=torch.long)
-                    valid_t = arr_t[(arr_t >= 0) & (arr_t < int(cfg.vocab_size))]
-                    if valid_t.numel() > 0:
-                        raw_counts.add_(torch.bincount(valid_t, minlength=int(cfg.vocab_size)).to(torch.float64))
-                        counted_toks += int(valid_t.numel())
-            if counted_toks > 0:
-                model.cplm_head.set_unigram_counts(raw_counts.to(torch.float32), smoothing=1.0)
-                print(
-                    f"CPLM PMI unigram log-prior populated from in-memory train corpus "
                     f"({counted_toks:,} tokens counted, Laplace +1.0 smoothing)",
                     flush=True,
                 )
