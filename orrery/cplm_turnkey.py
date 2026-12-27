@@ -52,6 +52,7 @@ from orrery.cplm_lexical import (
     fit_tree2_budget_controller,
     fit_tree2_draft_gate,
     fit_tree2_lazy_pregate,
+    load_contextual_richgate_6f_from_receipt,
     ocsr14_validate_arrays,
     score_tree2_routed_draft,
     validate_richgate_10f_noc3_receipt,
@@ -195,6 +196,8 @@ def _open_bounded_fd(
     cand_cased = _reanchor_under_root(
         p, root_real, root_pfx, root_nc, root_pfx_nc, label=label, allow_root=False
     )
+    if not cand_cased.startswith(root_pfx):
+        raise ValueError(f"{label} escapes allowed_root")
     _assert_no_symlink_or_reparse_chain(Path(cand_cased), label=label, allowed_root=root_real)
     resolved = os.path.realpath(cand_cased)
     if not resolved.startswith(root_pfx):
@@ -276,11 +279,14 @@ def _unique_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _strict_json_loads(raw: bytes | str) -> Any:
-    return json.loads(
-        raw,
-        object_pairs_hook=_unique_json_pairs,
-        parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"Non-finite JSON constant: {c}")),
-    )
+    try:
+        return json.loads(
+            raw,
+            object_pairs_hook=_unique_json_pairs,
+            parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"Non-finite JSON constant: {c}")),
+        )
+    except RecursionError as exc:
+        raise ValueError("JSON nesting limit exceeded") from exc
 
 
 def _atomic_write_confined(
@@ -299,6 +305,8 @@ def _atomic_write_confined(
     dest_cased = _reanchor_under_root(
         p, root_real, root_pfx, root_nc, root_pfx_nc, label=label, allow_root=False
     )
+    if not dest_cased.startswith(root_pfx):
+        raise ValueError(f"{label} escapes allowed_root")
     _assert_no_symlink_or_reparse_chain(Path(dest_cased), label=label, allowed_root=root_real)
     dest_real = os.path.realpath(dest_cased)
     if not dest_real.startswith(root_pfx):
@@ -1436,6 +1444,105 @@ def fit_lazy_tree2(buckets, primary, child):
     counts = np.bincount(idx, minlength=66)
     out = [(np.bincount(idx, weights=y, minlength=66) + 4 * y.mean()) / (counts + 4) for y in (p, p * c)]
     return _survival_table(np.column_stack(out).astype("<f4"))
+
+
+def fit_lazy_tree2_from_json_file(
+    json_path: Path | str,
+    *,
+    allowed_root: Path | str | None = None,
+) -> dict[str, Any]:
+    """Confined zero-mmap JSON calibration loader that fits Lazy TREE2 survival tables via ``fit_lazy_tree2``."""
+    if allowed_root is None:
+        raise ValueError("allowed_root is required")
+    p = Path(json_path)
+    raw_str = str(p)
+    if "\x00" in raw_str:
+        raise ValueError("NUL byte in lazy-tree2 calibration JSON")
+    if ".." in p.parts:
+        raise ValueError("Parent traversal '..' not allowed in lazy-tree2 calibration JSON")
+    root_real, root_pfx, root_nc, root_pfx_nc = resolve_root_dir(allowed_root, label="allowed_root")
+    reanchored_abs = reanchor_under_root(
+        p,
+        root_real,
+        root_pfx,
+        root_nc,
+        root_pfx_nc,
+        label="lazy-tree2 calibration JSON",
+        allow_root=False,
+    )
+    if not reanchored_abs.startswith(root_pfx):
+        raise ValueError("lazy-tree2 calibration JSON escapes allowed_root")
+    assert_no_symlink_or_reparse_chain(
+        Path(reanchored_abs), label="lazy-tree2 calibration JSON", allowed_root=root_real
+    )
+    resolved = os.path.realpath(reanchored_abs)
+    if not resolved.startswith(root_pfx):
+        raise ValueError("lazy-tree2 calibration JSON resolves outside allowed_root")
+    if not os.path.normcase(resolved).startswith(root_pfx_nc):
+        raise ValueError("lazy-tree2 calibration JSON resolves outside allowed_root")
+
+    raw_bytes = _read_verified_bytes(
+        resolved,
+        allowed_root=root_real,
+        cap_bytes=MAX_FILE_BYTES,
+        label="lazy-tree2 calibration JSON",
+    )
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Invalid UTF-8 in lazy-tree2 calibration JSON: {exc}") from exc
+    doc = _strict_json_loads(text)
+    if not isinstance(doc, Mapping):
+        raise ValueError("lazy-tree2 calibration JSON root must be an object")
+    for req_key in ("buckets", "primary", "child"):
+        if req_key not in doc:
+            raise ValueError(f"lazy-tree2 calibration JSON missing required key {req_key!r}")
+    buckets_raw = doc["buckets"]
+    primary_raw = doc["primary"]
+    child_raw = doc["child"]
+    if not isinstance(buckets_raw, list) or not buckets_raw or not all(
+        type(v) is int and 0 <= v < 66 for v in buckets_raw
+    ):
+        raise ValueError("buckets must be a non-empty JSON list of integers in [0, 65]")
+    if not isinstance(primary_raw, list) or not primary_raw:
+        raise ValueError("primary must be a non-empty JSON list of numbers")
+    if not isinstance(child_raw, list) or not child_raw:
+        raise ValueError("child must be a non-empty JSON list of numbers")
+    primary_vals: list[float] = []
+    for v in primary_raw:
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise ValueError("primary must be a non-empty JSON list of numbers")
+        try:
+            fv = float(v)
+        except OverflowError as exc:
+            raise ValueError("non-finite probability") from exc
+        if not math.isfinite(fv):
+            raise ValueError("non-finite probability")
+        primary_vals.append(fv)
+    child_vals: list[float] = []
+    for v in child_raw:
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise ValueError("child must be a non-empty JSON list of numbers")
+        try:
+            fv = float(v)
+        except OverflowError as exc:
+            raise ValueError("non-finite probability") from exc
+        if not math.isfinite(fv):
+            raise ValueError("non-finite probability")
+        child_vals.append(fv)
+    buckets_arr = np.asarray(buckets_raw, dtype=np.int64)
+    primary_arr = np.asarray(primary_vals, dtype=np.float64)
+    child_arr = np.asarray(child_vals, dtype=np.float64)
+    table = fit_lazy_tree2(buckets_arr, primary_arr, child_arr)
+    counts = np.bincount(buckets_arr, minlength=66)
+    return {
+        "schema": "orrery_lazy_tree2_fit_v1",
+        "sample_count": int(len(buckets_arr)),
+        "bucket_count": 66,
+        "nonzero_buckets": int(np.count_nonzero(counts)),
+        "counts": [int(c) for c in counts.tolist()],
+        "table": [[float(row[0]), float(row[1])] for row in table.tolist()],
+    }
 
 
 def lazy_tree2_actions(table, counts, prices_us, root_us, preview_us):
@@ -2655,6 +2762,9 @@ def verify_deployable_cplm_companion(
             raise ValueError(f"Invalid morph_gate_proj.bias shape/dtype: {mb_dt}{mb_sh}; expected F32 (1,)")
 
     env = _strict_json_loads(meta[ACTIVATION_META_KEY]) if ACTIVATION_META_KEY in meta else {}
+    if not isinstance(env, Mapping):
+        raise ValueError(f"{ACTIVATION_META_KEY} must be a JSON object")
+    rg6_gate = load_contextual_richgate_6f_from_receipt(env)
     receipt_schemas: list[str] = []
     if isinstance(env.get("contextual_richgate_10f_noc3"), dict):
         rg10 = validate_richgate_10f_noc3_receipt(env["contextual_richgate_10f_noc3"])
@@ -2830,6 +2940,7 @@ def verify_deployable_cplm_companion(
         "novel_lex_gate_in_features": expected_gate_in,
         "tensor_count": len(tensors),
         "receipt_schemas": receipt_schemas,
+        "contextual_richgate_6f_active": rg6_gate is not None,
         "cross_repo_rans_v1_vocab_ok": bool(vocab_size == 32768 and meta.get("orrery_cplm_use_skip_bigram") == "1"),
         "w2_repack_verified": w2_sidecar_verified,
         "w2_bundle_verified": bool(w2_sidecar_verified),
@@ -2947,6 +3058,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=Path,
         help="Evaluate embedded Lazy TREE2 policy from a deployable companion (zero mmap)",
     )
+    grp.add_argument(
+        "--fit-lazy-tree2-json",
+        type=Path,
+        help="Fit Lazy TREE2 survival tables from a confined JSON calibration file (zero mmap)",
+    )
     parser.add_argument("--result", type=Path, default=None, help="Optional JSON result output path")
     parser.add_argument("--allowed-root", type=Path, default=None, help="Root confinement directory")
     parser.add_argument("--seed", type=int, default=17)
@@ -2971,6 +3087,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         or args.verify_w2_bundle
         or args.verify_companion
         or args.evaluate_lazy_tree2_policy
+        or args.fit_lazy_tree2_json
         or args.config
         or "cplm_turnkey"
     )
@@ -3037,6 +3154,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 temperature_mode=args.lazy_temperature_mode,
                 root_us=args.lazy_root_us,
                 preview_us=args.lazy_preview_us,
+            )
+            printed_result = result
+        elif args.fit_lazy_tree2_json is not None:
+            if args.allowed_root is None:
+                parser.error("--allowed-root is required with --fit-lazy-tree2-json")
+            result = fit_lazy_tree2_from_json_file(
+                args.fit_lazy_tree2_json,
+                allowed_root=args.allowed_root,
             )
             printed_result = result
         else:

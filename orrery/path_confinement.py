@@ -63,6 +63,8 @@ def reanchor_under_root(
         raise ValueError(f"{label} escapes allowed_root")
     if len(root_pfx) != len(root_pfx_nc):
         raise ValueError(f"{label} root case-fold length mismatch")
+    if os.path.normcase(cand_abs[: len(root_pfx)]) != root_pfx_nc:
+        raise ValueError(f"{label} prefix case-fold length mismatch")
     rel_suffix = cand_abs[len(root_pfx) :].lstrip("\\/")
     if not rel_suffix:
         if not allow_root:

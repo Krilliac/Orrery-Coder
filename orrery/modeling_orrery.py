@@ -11764,6 +11764,11 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
             summary["pkm_table_params"] = pkm_table
         return summary
 
+    def pkm_dead_slot_summary(self) -> dict[str, Any]:
+        """Aggregate PKM dead-slot statistics across all ``ProductKeyMicroMemory`` submodules."""
+        dc = _load_delta_core(self.config)
+        return dc.collect_pkm_dead_slot_stats(self)
+
     # --- LM-head seam ----------------------------------------------------------------------------------------------
 
     def _lm_ce_terms(

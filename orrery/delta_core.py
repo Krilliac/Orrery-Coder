@@ -1047,6 +1047,43 @@ class ProductKeyMicroMemory(nn.Module):
         return hidden_states + delta
 
 
+def collect_pkm_dead_slot_stats(module: nn.Module) -> dict[str, Any]:
+    """Aggregate ``dead_slot_stats()`` across all ``ProductKeyMicroMemory`` submodules."""
+    if not isinstance(module, nn.Module):
+        raise TypeError(f"Expected nn.Module, got {type(module).__name__}")
+    modules = 0
+    skipped_meta = 0
+    total_slots = 0
+    active_slots = 0
+    dead_slots = 0
+    per_layer: dict[str, dict[str, int | float]] = {}
+    for name, sub in module.named_modules():
+        if not isinstance(sub, ProductKeyMicroMemory):
+            continue
+        if sub.slot_hit_counts.device.type == "meta":
+            skipped_meta += 1
+            continue
+        st = sub.dead_slot_stats()
+        sub_total = int(st["total_slots"])
+        sub_active = int(st["active_slots"])
+        sub_dead = int(st["dead_slots"])
+        modules += 1
+        total_slots += sub_total
+        active_slots += sub_active
+        dead_slots += sub_dead
+        per_layer[name or "<root>"] = st
+    dead_pct = round(100.0 * dead_slots / max(1, total_slots), 2) if modules > 0 else 0.0
+    return {
+        "modules": modules,
+        "skipped_meta_modules": skipped_meta,
+        "total_slots": total_slots,
+        "active_slots": active_slots,
+        "dead_slots": dead_slots,
+        "dead_slot_pct": dead_pct,
+        "per_layer": per_layer,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Pillar 4: Built-In "Mental Compiler" WASI Execution Value Head
 # ---------------------------------------------------------------------------

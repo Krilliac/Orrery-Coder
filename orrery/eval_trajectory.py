@@ -653,10 +653,28 @@ def compare_eval_trajectories(
         latest_eval_step = _strict_int_or_none(latest_pt.get("step")) if latest_pt is not None else None
         latest_val_bpb = _finite_float_or_none(latest_pt.get("val_bpb")) if latest_pt is not None else None
         latest_val_ppl = _finite_float_or_none(latest_pt.get("val_ppl")) if latest_pt is not None else None
-        est_tok = _strict_int_or_none(latest_pt.get("estimated_tokens")) if latest_pt is not None else None
-        if est_tok is None:
-            est_tok = _strict_int_or_none(report.get("latest_tokens"))
-        pct_target = round(100.0 * float(est_tok) / float(target_tokens), 4) if est_tok is not None else None
+        eval_est_tok = _strict_int_or_none(latest_pt.get("estimated_tokens")) if latest_pt is not None else None
+        rep_latest_tok = _strict_int_or_none(report.get("latest_tokens"))
+        if eval_est_tok is not None and rep_latest_tok is not None:
+            est_tok = max(eval_est_tok, rep_latest_tok)
+        elif eval_est_tok is not None:
+            est_tok = eval_est_tok
+        else:
+            est_tok = rep_latest_tok
+        rep_latest_step = _strict_int_or_none(report.get("latest_step"))
+        if latest_eval_step is not None and rep_latest_step is not None:
+            live_step = max(latest_eval_step, rep_latest_step)
+        elif latest_eval_step is not None:
+            live_step = latest_eval_step
+        else:
+            live_step = rep_latest_step
+        eval_pct_target = (
+            round(100.0 * float(eval_est_tok) / float(target_tokens), 4) if eval_est_tok is not None else None
+        )
+        live_pct_target = (
+            round(100.0 * float(est_tok) / float(target_tokens), 4) if est_tok is not None else None
+        )
+        pct_target = live_pct_target
 
         best_val_bpb: float | None = None
         best_eval_step: int | None = None
@@ -840,9 +858,13 @@ def compare_eval_trajectories(
 
         run_summaries[label] = {
             "latest_eval_step": latest_eval_step,
+            "live_step": live_step,
             "eval_count": eval_count,
             "estimated_tokens": est_tok,
+            "live_tokens": est_tok,
             "pct_target_tokens": pct_target,
+            "eval_pct_target": eval_pct_target,
+            "live_pct_target": live_pct_target,
             "latest_val_bpb": _round_or_none(latest_val_bpb),
             "best_val_bpb": _round_or_none(best_val_bpb),
             "best_eval_step": best_eval_step,
@@ -1010,10 +1032,30 @@ def format_eval_comparison_markdown(report: Mapping[str, Any]) -> str:
         r = runs[label]
         ar = r.get("anneal_readiness") or {}
         proj = ar.get("checkpoint_anneal_projection") or {}
-        pct_s = f"{r['pct_target_tokens']:.2f}%" if r.get("pct_target_tokens") is not None else "n/a"
+        eval_step = r.get("latest_eval_step")
+        live_step = r.get("live_step")
+        live_pct = r.get("live_pct_target")
+        if live_pct is None:
+            live_pct = r.get("pct_target_tokens")
+        eval_pct = r.get("eval_pct_target")
+        live_ahead = (
+            (live_step is not None and (eval_step is None or live_step > eval_step))
+            or (live_pct is not None and eval_pct is not None and live_pct > eval_pct + 1e-6)
+        )
+        eval_step_s = "n/a" if eval_step is None else f"{eval_step}"
+        if live_ahead and live_step is not None:
+            step_s = f"{eval_step_s} (live {live_step})"
+        else:
+            step_s = eval_step_s
+        if live_pct is None:
+            pct_s = "n/a"
+        elif live_ahead and eval_pct is not None and live_pct > eval_pct + 1e-6:
+            pct_s = f"{live_pct:.2f}% (eval {eval_pct:.2f}%)"
+        else:
+            pct_s = f"{live_pct:.2f}%"
         best_s = f"{r['best_val_bpb']} ({r['best_eval_step']})" if r.get("best_val_bpb") is not None else "n/a"
         lines.append(
-            f"| {label} | {r.get('latest_eval_step')} | {r.get('eval_count')} | {pct_s} | "
+            f"| {label} | {step_s} | {r.get('eval_count')} | {pct_s} | "
             f"{r.get('latest_val_bpb')} | {best_s} | {r.get('recent_bpb_per_100m_tokens')} | "
             f"{r.get('sign_flip_count')} | {'yes' if r.get('constant_lr_macro_bounce') else 'no'} | "
             f"{proj.get('max_family_atl_streak')} | {proj.get('steps_to_anneal_window')} | "
@@ -1049,8 +1091,20 @@ def format_eval_comparison_text(report: Mapping[str, Any]) -> str:
     for label, r in sorted((report.get("runs") or {}).items()):
         ar = r.get("anneal_readiness") or {}
         proj = ar.get("checkpoint_anneal_projection") or {}
+        eval_step = r.get("latest_eval_step")
+        live_step = r.get("live_step")
+        live_pct = r.get("live_pct_target")
+        if live_pct is None:
+            live_pct = r.get("pct_target_tokens")
+        eval_pct = r.get("eval_pct_target")
+        live_ahead = (
+            (live_step is not None and (eval_step is None or live_step > eval_step))
+            or (live_pct is not None and eval_pct is not None and live_pct > eval_pct + 1e-6)
+        )
+        eval_step_s = "n/a" if eval_step is None else f"{eval_step}"
+        live_suffix = f" live_step={live_step} live_pct={live_pct}" if live_ahead else ""
         lines.append(
-            f"  {label}: step={r.get('latest_eval_step')} bpb={r.get('latest_val_bpb')} "
+            f"  {label}: step={eval_step_s}{live_suffix} bpb={r.get('latest_val_bpb')} "
             f"best={r.get('best_val_bpb')}@{r.get('best_eval_step')} "
             f"per_100m={r.get('recent_bpb_per_100m_tokens')} pct={r.get('pct_target_tokens')} "
             f"flips={r.get('sign_flip_count')} bounce={r.get('constant_lr_macro_bounce')} "

@@ -1282,6 +1282,17 @@ class CheckpointRotator:
         """Rolling states present in this run's directory, lowest step first."""
         return run_states(self.run_dir, self._suffix)
 
+    def rotation_summary(self) -> dict[str, Any]:
+        """Read-only summary of rolling states in this run directory (zero ``.pt`` opens, zero ``mmap``)."""
+        states = self.rolling_states()
+        return {
+            "run_dir": self.run_dir.name,
+            "keep_last": self.keep_last,
+            "rolling_count": len(states),
+            "steps": [s for s, _ in states],
+            "latest_step": states[-1][0] if states else None,
+        }
+
     def begin_run(self) -> Path:
         """Create this run's directory and ``run.json`` (idempotent); return the directory.
 
