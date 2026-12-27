@@ -101,10 +101,19 @@ def main():
         p.error("Choose a fresh output directory")
 
     if args.stream_no_mmap:
+        root_real, root_pfx, root_nc, root_pfx_nc = resolve_root_dir(
+            args.allowed_root, label="allowed_root"
+        )
+        assert_no_symlink_or_reparse_chain(state_path, label="state", allowed_root=root_real)
+        state_s = reanchor_under_root(
+            state_path, root_real, root_pfx, root_nc, root_pfx_nc, label="state"
+        )
+        if not state_s.startswith(root_pfx):
+            raise ValueError("state escapes allowed_root")
         with ScopedNoMmapGuard():
             fingerprint = compute_tokenizer_sha256(tokenizer_path)
             tokenizer = PreTrainedTokenizerFast.from_pretrained(tokenizer_path, local_files_only=True)
-            with StreamingPtZipStore(state_path) as store:
+            with StreamingPtZipStore(state_s, root_pfx=root_pfx) as store:
                 if store.tokenizer_sha256 != fingerprint:
                     p.error("Tokenizer hash differs from the training state")
                 if store.model_config is None:

@@ -46,8 +46,10 @@ import ast
 import fnmatch
 import hashlib
 import json
+import os
 import posixpath
 import re
+import stat
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -730,7 +732,7 @@ def validate_episode(
     )
     m = _LEAK_RE.search(combined)
     if m is not None:
-        return False, f"secret_or_personal_path_detected:{m.group(0)[:16]}"
+        return False, "secret_or_personal_path_detected"
     if is_contaminated_fn is not None and is_contaminated_fn(combined):
         return False, "eval_contaminated"
     return True, "ok"
@@ -1068,18 +1070,69 @@ def _load_episodes_jsonl_confined(path: Path | str, *, allowed_root: Path | str)
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Confined CLI exposing ``--audit-episodes`` using ``extract_diff_paths`` and ``validate_episode``."""
+    """Confined CLI exposing ``--audit-episodes`` and optional ``consolidate_episodes`` output."""
     import argparse
     import os
     import sys
 
+    from orrery.path_confinement import (
+        assert_no_symlink_or_reparse_chain,
+        reanchor_under_root,
+        resolve_root_dir,
+    )
+
     parser = argparse.ArgumentParser(description="Audit and consolidate verified failure->repair episodes.")
     parser.add_argument("--audit-episodes", type=Path, required=True, help="Path to episodes JSONL file")
     parser.add_argument("--allowed-root", type=Path, required=True, help="Root confinement directory")
+    parser.add_argument(
+        "--consolidate-out",
+        type=Path,
+        default=None,
+        help="Optional output JSONL path (confined under --allowed-root) to run consolidate_episodes",
+    )
+    parser.add_argument(
+        "--ledger-path",
+        type=Path,
+        default=None,
+        help="Optional provenance ledger JSONL path (required with --consolidate-out, confined under --allowed-root)",
+    )
     args = parser.parse_args(argv)
+    if (args.consolidate_out is None) != (args.ledger_path is None):
+        parser.error("--consolidate-out and --ledger-path must be provided together")
     try:
         episodes = _load_episodes_jsonl_confined(args.audit_episodes, allowed_root=args.allowed_root)
-        summary = summarize_consolidated_episodes(episodes)
+        if args.consolidate_out is not None and args.ledger_path is not None:
+            root_real, root_pfx, root_nc, root_pfx_nc = resolve_root_dir(
+                args.allowed_root, label="allowed_root"
+            )
+            assert_no_symlink_or_reparse_chain(
+                args.consolidate_out, label="consolidate_out", allowed_root=root_real
+            )
+            out_s = reanchor_under_root(
+                args.consolidate_out, root_real, root_pfx, root_nc, root_pfx_nc, label="consolidate_out"
+            )
+            if not out_s.startswith(root_pfx):
+                raise ValueError("consolidate_out escapes allowed_root")
+            assert_no_symlink_or_reparse_chain(
+                args.ledger_path, label="ledger_path", allowed_root=root_real
+            )
+            led_s = reanchor_under_root(
+                args.ledger_path, root_real, root_pfx, root_nc, root_pfx_nc, label="ledger_path"
+            )
+            if not led_s.startswith(root_pfx):
+                raise ValueError("ledger_path escapes allowed_root")
+            if os.path.normcase(out_s) == os.path.normcase(led_s):
+                raise ValueError("--consolidate-out and --ledger-path must be distinct files")
+            raw_summary = consolidate_episodes(
+                episodes, out_jsonl=Path(out_s), ledger_path=Path(led_s), root_pfx=root_pfx
+            )
+            summary = {
+                **raw_summary,
+                "out_jsonl": os.path.relpath(out_s, root_real).replace("\\", "/"),
+                "ledger_path": os.path.relpath(led_s, root_real).replace("\\", "/"),
+            }
+        else:
+            summary = summarize_consolidated_episodes(episodes)
     except OSError as exc:
         msg = exc.strerror or type(exc).__name__
         print(f"error ({os.path.basename(str(args.audit_episodes))}): {msg}", file=sys.stderr)
@@ -1100,22 +1153,73 @@ def consolidate_episodes(
     out_jsonl: Path,
     ledger_path: Path,
     is_contaminated_fn: Callable[[str], bool] | None = None,
+    root_pfx: str | None = None,
 ) -> dict[str, Any]:
     """Validate, deduplicate, emit native training rows, and append provenance ledger entries."""
-    out_jsonl.parent.mkdir(parents=True, exist_ok=True)
-    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    reparse_flag = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400))
+    raw_out = os.fspath(out_jsonl)
+    raw_led = os.fspath(ledger_path)
+    out_abs = os.path.abspath(raw_out)
+    led_abs = os.path.abspath(raw_led)
+    if os.path.normcase(out_abs) == os.path.normcase(led_abs):
+        raise ValueError("--consolidate-out and --ledger-path must be distinct files")
+    if root_pfx is not None:
+        if not isinstance(root_pfx, str) or not root_pfx:
+            raise ValueError("Invalid root_pfx for consolidation confinement")
+        if "\x00" in raw_out or ".." in Path(raw_out).parts:
+            raise ValueError(f"consolidate_out escapes allowed_root: {Path(raw_out).name}")
+        if "\x00" in raw_led or ".." in Path(raw_led).parts:
+            raise ValueError(f"ledger_path escapes allowed_root: {Path(raw_led).name}")
+        if not out_abs.startswith(root_pfx):
+            raise ValueError(f"consolidate_out escapes allowed_root: {Path(out_abs).name}")
+        if not led_abs.startswith(root_pfx):
+            raise ValueError(f"ledger_path escapes allowed_root: {Path(led_abs).name}")
+        seps = (os.sep, os.altsep) if os.altsep else (os.sep,)
+        if not root_pfx.endswith(seps):
+            if len(out_abs) <= len(root_pfx) or out_abs[len(root_pfx)] not in seps:
+                raise ValueError(f"consolidate_out escapes allowed_root: {Path(out_abs).name}")
+            if len(led_abs) <= len(root_pfx) or led_abs[len(root_pfx)] not in seps:
+                raise ValueError(f"ledger_path escapes allowed_root: {Path(led_abs).name}")
 
+    def _assert_regular_if_exists(path_s: str, label: str) -> None:
+        try:
+            st_pre = os.lstat(path_s)
+        except FileNotFoundError:
+            return
+        if stat.S_ISLNK(st_pre.st_mode) or (int(getattr(st_pre, "st_file_attributes", 0) or 0) & reparse_flag):
+            raise ValueError(f"Refusing symlink/reparse in {label}: {Path(path_s).name}")
+        if not stat.S_ISREG(st_pre.st_mode):
+            raise ValueError(f"{label} must be a regular file: {Path(path_s).name}")
+
+    _assert_regular_if_exists(out_abs, "consolidate_out")
+    _assert_regular_if_exists(led_abs, "ledger_path")
+    Path(out_abs).parent.mkdir(parents=True, exist_ok=True)
+    Path(led_abs).parent.mkdir(parents=True, exist_ok=True)
+
+    rd_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     seen_shas: set[str] = set()
-    if ledger_path.is_file():
-        for line in ledger_path.read_text(encoding="utf-8", errors="replace").splitlines():
-            if not line.strip():
-                continue
-            try:
-                rec = json.loads(line)
-                if rec.get("status") == "accepted" and rec.get("content_sha256"):
-                    seen_shas.add(str(rec["content_sha256"]))
-            except json.JSONDecodeError:
-                continue
+    try:
+        rfd = os.open(led_abs, rd_flags)
+    except FileNotFoundError:
+        rfd = -1
+    if rfd >= 0:
+        try:
+            if not stat.S_ISREG(os.fstat(rfd).st_mode):
+                raise ValueError(f"ledger_path must be a regular file: {Path(led_abs).name}")
+            with os.fdopen(rfd, "r", encoding="utf-8", errors="replace") as f_read:
+                rfd = -1
+                for line in f_read:
+                    if not line.strip():
+                        continue
+                    try:
+                        rec = json.loads(line)
+                        if rec.get("status") == "accepted" and rec.get("content_sha256"):
+                            seen_shas.add(str(rec["content_sha256"]))
+                    except json.JSONDecodeError:
+                        continue
+        finally:
+            if rfd >= 0:
+                os.close(rfd)
 
     accepted = 0
     rejected = 0
@@ -1123,9 +1227,30 @@ def consolidate_episodes(
     reasons: dict[str, int] = {}
     ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
-    with out_jsonl.open("a", encoding="utf-8", newline="\n") as f_out, ledger_path.open(
-        "a", encoding="utf-8", newline="\n"
-    ) as f_led:
+    wr_flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    out_fd = os.open(out_abs, wr_flags, 0o600)
+    led_fd = -1
+    try:
+        if not stat.S_ISREG(os.fstat(out_fd).st_mode):
+            raise ValueError(f"consolidate_out must be a regular file: {Path(out_abs).name}")
+        led_fd = os.open(led_abs, wr_flags, 0o600)
+        if not stat.S_ISREG(os.fstat(led_fd).st_mode):
+            raise ValueError(f"ledger_path must be a regular file: {Path(led_abs).name}")
+        f_out_cm = os.fdopen(out_fd, "a", encoding="utf-8", newline="\n")
+        out_fd = -1
+        try:
+            f_led_cm = os.fdopen(led_fd, "a", encoding="utf-8", newline="\n")
+            led_fd = -1
+        except BaseException:
+            f_out_cm.close()
+            raise
+    finally:
+        if out_fd >= 0:
+            os.close(out_fd)
+        if led_fd >= 0:
+            os.close(led_fd)
+
+    with f_out_cm as f_out, f_led_cm as f_led:
         for ep in episodes:
             csha = ep.content_sha256()
             if csha in seen_shas:

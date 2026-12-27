@@ -2532,15 +2532,17 @@ class HybridMuonAdamW(Optimizer):
                 seed=self._next_sr_triton_seed(p.device),
             )
             return
-        p32 = p.float()
-        upd32 = orth.float()
-        if wd != 0.0:
-            if self.cautious_wd:
-                _cautious_decay_(p32, upd32, lr * wd)
-            else:
-                p32.mul_(1.0 - lr * wd)
-        p32.add_(upd32, alpha=-lr * scale)
-        store_state_(p, p32, self._sr_generator(p.device))
+        from .lowprec_training import sr_weight_update_
+
+        sr_weight_update_(
+            p,
+            orth,
+            lr=lr,
+            step_scale=scale,
+            weight_decay=wd,
+            cautious_wd=self.cautious_wd,
+            generator=self._sr_generator(p.device),
+        )
 
     def _init_int8_momentum_state(self, st: dict[str, Any], p: torch.nn.Parameter) -> None:
         n_blocks = (p.numel() + self.int8_block_size - 1) // self.int8_block_size

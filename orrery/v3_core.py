@@ -1737,8 +1737,14 @@ def generate_v3_tree_search(
             if not return_details:
                 return out_batch
             seq_mask = torch.zeros(out_batch.shape, dtype=torch.bool, device=out_batch.device)
+            has_attn_mask = attention_mask is not None and attention_mask.shape[0] == out_batch.shape[0]
             for b, row in enumerate(rows_out):
                 seq_mask[b, : row.shape[0]] = True
+                if has_attn_mask:
+                    prefix_len = min(int(attention_mask.shape[1]), int(row.shape[0]))
+                    seq_mask[b, :prefix_len] = attention_mask[b, :prefix_len].to(
+                        device=out_batch.device, dtype=torch.bool
+                    )
             details_out: dict[str, Any] = rows_meta[0] if bsz == 1 else {"rows": rows_meta}
             return out_batch, _attach_span_proposals(out_batch, seq_mask, details_out)
     finally:

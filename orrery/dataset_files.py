@@ -63,5 +63,5 @@ def split_generation_dir(split_dir: Path, manifest: dict[str, Any]) -> Path:
         info = path.lstat()
         type_check = stat.S_ISDIR if path in directories else stat.S_ISREG
         if not type_check(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-            raise ValueError(f"unsafe split generation entry: {path}")
+            raise ValueError(f"unsafe split generation entry: {path.name}")
     return physical

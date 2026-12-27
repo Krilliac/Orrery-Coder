@@ -367,7 +367,13 @@ def _validate_metadata_str(raw: Any, *, label: str, max_chars: int) -> str:
 class StreamingPtZipStore:
     """Zero-mmap lazy ZIP reader for ``model_state_dict`` inside a PyTorch ``.pt`` archive."""
 
-    def __init__(self, pt_path: Path | str, *, expected_stat: os.stat_result | None = None):
+    def __init__(
+        self,
+        pt_path: Path | str,
+        *,
+        expected_stat: os.stat_result | None = None,
+        root_pfx: str | None = None,
+    ):
         self.pt_path = Path(pt_path)
         self._fh: Any = None
         self._zf: zipfile.ZipFile | None = None
@@ -379,7 +385,22 @@ class StreamingPtZipStore:
         self._prefix = ""
 
         try:
-            pt_str = os.fspath(self.pt_path)
+            raw_pt_str = os.fspath(self.pt_path)
+            if root_pfx is not None:
+                if not isinstance(root_pfx, str) or not root_pfx:
+                    raise ValueError("Invalid root_pfx for checkpoint confinement")
+                if "\x00" in raw_pt_str or ".." in self.pt_path.parts:
+                    raise ValueError(f"Checkpoint path escapes allowed_root: {self.pt_path.name}")
+                pt_str = os.path.abspath(raw_pt_str)
+                if not pt_str.startswith(root_pfx):
+                    raise ValueError(f"Checkpoint path escapes allowed_root: {self.pt_path.name}")
+                seps = (os.sep, os.altsep) if os.altsep else (os.sep,)
+                if not root_pfx.endswith(seps) and (
+                    len(pt_str) <= len(root_pfx) or pt_str[len(root_pfx)] not in seps
+                ):
+                    raise ValueError(f"Checkpoint path escapes allowed_root: {self.pt_path.name}")
+            else:
+                pt_str = raw_pt_str
             st_pre = expected_stat if expected_stat is not None else os.lstat(pt_str)
             if _is_symlink_or_reparse_stat(st_pre):
                 raise ValueError(f"Refusing symlink/reparse in checkpoint: {self.pt_path.name}")
@@ -1384,7 +1405,7 @@ def find_latest_checkpoint_metadata(
         assert_no_symlink_or_reparse_chain(latest_pt, label="latest_checkpoint", allowed_root=root_real)
         st_latest = _lstat_confined_regular_file(latest_pt, root_pfx=root_pfx, label="latest_checkpoint")
 
-        with StreamingPtZipStore(latest_pt, expected_stat=st_latest) as pt_store:
+        with StreamingPtZipStore(latest_pt, expected_stat=st_latest, root_pfx=root_pfx) as pt_store:
             tensor_keys = list(pt_store.keys())
             mapped_gguf_tensor_count: int | None = None
             if isinstance(pt_store.model_config, dict):
@@ -1510,7 +1531,9 @@ def export_checkpoint_to_cpu_gguf(
     if not os.path.isdir(resolved_tok_dir):
         raise FileNotFoundError(f"Tokenizer directory not found: {Path(resolved_tok_dir).name}")
 
-    with ScopedNoMmapGuard(), StreamingPtZipStore(resolved_state, expected_stat=st_state) as pt_store:
+    with ScopedNoMmapGuard(), StreamingPtZipStore(
+        resolved_state, expected_stat=st_state, root_pfx=root_pfx
+    ) as pt_store:
         tok_sha = compute_tokenizer_sha256(Path(resolved_tok_dir))
         if pt_store.tokenizer_sha256 and tok_sha != pt_store.tokenizer_sha256:
             raise ValueError(
