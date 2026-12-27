@@ -144,9 +144,7 @@ def _assert_no_symlink_or_reparse_chain(
         root_pfx_nc = os.path.normcase(root_pfx)
         cand_abs = os.path.abspath(raw_str)
         cand_nc = os.path.normcase(cand_abs)
-        if (cand_abs != root_real and not cand_abs.startswith(root_pfx)) or (
-            cand_nc != root_nc and not cand_nc.startswith(root_pfx_nc)
-        ):
+        if cand_nc != root_nc and not cand_nc.startswith(root_pfx_nc):
             raise ValueError(f"{label} resolves outside {root_real}: {raw_path}")
         _visit(root_real)
         rel = os.path.relpath(cand_abs, root_real)
@@ -158,7 +156,10 @@ def _assert_no_symlink_or_reparse_chain(
                 if part == "..":
                     raise ValueError(f"{label} contains traversal outside {root_real}: {raw_path}")
                 cur_s = os.path.join(cur_s, part)
-                _visit(cur_s)
+                cur_abs = os.path.abspath(cur_s)
+                if not cur_abs.startswith(root_pfx) or not os.path.normcase(cur_abs).startswith(root_pfx_nc):
+                    raise ValueError(f"{label} resolves outside {root_real}: {raw_path}")
+                _visit(cur_abs)
         return
 
     candidates: list[str] = []
@@ -4743,6 +4744,50 @@ def _extract_pickle_keys_safe(pkl_bytes: bytes) -> list[str]:
     return list(stack[0].keys)
 
 
+def _validate_confined_checkpoint_shard(
+    ckpt_dir: Path,
+    shard_name: str,
+    *,
+    label: str = "checkpoint shard",
+    require_exists: bool = False,
+) -> str:
+    """Validate that ``shard_name`` is a plain local basename confined inside ``ckpt_dir`` without symlinks/reparse."""
+    import stat as _stat
+
+    _assert_no_symlink_or_reparse_chain(ckpt_dir, label="checkpoint directory")
+    if (
+        not isinstance(shard_name, str)
+        or not shard_name
+        or shard_name in (".", "..")
+        or any(ch in shard_name for ch in ("/", "\\", ":", "\x00"))
+        or Path(shard_name).name != shard_name
+    ):
+        raise ValueError(f"Unsafe {label} name: {shard_name!r}")
+    ckpt_real = os.path.realpath(str(ckpt_dir))
+    ckpt_pfx = ckpt_real if ckpt_real.endswith(os.sep) else (ckpt_real + os.sep)
+    ckpt_pfx_nc = os.path.normcase(ckpt_pfx)
+    raw_abs = os.path.abspath(os.path.join(ckpt_real, shard_name))
+    if not raw_abs.startswith(ckpt_pfx) or not os.path.normcase(raw_abs).startswith(ckpt_pfx_nc):
+        raise ValueError(f"{label} escapes checkpoint directory: {shard_name!r}")
+    reparse_flag = int(getattr(_stat, "FILE_ATTRIBUTE_REPARSE_POINT", _FILE_ATTRIBUTE_REPARSE_POINT))
+    if os.path.lexists(raw_abs):
+        st = os.lstat(raw_abs)
+        if _stat.S_ISLNK(st.st_mode) or bool(int(getattr(st, "st_file_attributes", 0) or 0) & reparse_flag):
+            raise ValueError(f"Refusing symlink/reparse {label}: {shard_name!r}")
+        if not _stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{label} is not a regular file: {shard_name!r}")
+    elif require_exists:
+        raise FileNotFoundError(f"Missing {label}: {raw_abs}")
+    shard_real = os.path.realpath(raw_abs)
+    if (
+        not shard_real.startswith(ckpt_pfx)
+        or not os.path.normcase(shard_real).startswith(ckpt_pfx_nc)
+        or os.path.normcase(os.path.dirname(shard_real)) != os.path.normcase(ckpt_real)
+    ):
+        raise ValueError(f"{label} resolves outside checkpoint directory: {shard_name!r}")
+    return shard_real
+
+
 def _checkpoint_dir_has_fused_keys(ckpt_dir: Path) -> bool:
     """Cheap header-only, zero-mmap check: True iff a local checkpoint dir holds fused qkv_proj or gate_up_proj."""
     import stat as _stat
@@ -4814,7 +4859,21 @@ def _checkpoint_dir_has_fused_keys(ckpt_dir: Path) -> bool:
         if not isinstance(idx, dict):
             raise ValueError(f"Invalid checkpoint index root in {index_path}: expected dict")
         weight_map = idx.get("weight_map")
-        keys = [k for k in weight_map.keys() if isinstance(k, str)] if isinstance(weight_map, dict) else []
+        if weight_map is not None:
+            if not isinstance(weight_map, dict):
+                raise ValueError(f"Invalid checkpoint index weight_map in {index_path}: expected dict")
+            seen_shards: set[str] = set()
+            for wm_key, wm_shard in weight_map.items():
+                if not isinstance(wm_key, str) or not isinstance(wm_shard, str):
+                    raise ValueError(f"Invalid checkpoint index weight_map entry in {index_path}")
+                if wm_shard not in seen_shards:
+                    _validate_confined_checkpoint_shard(
+                        ckpt_dir, wm_shard, label="indexed checkpoint shard", require_exists=False
+                    )
+                    seen_shards.add(wm_shard)
+            keys = list(weight_map.keys())
+        else:
+            keys = []
     elif os.path.lexists(single_st):
         _assert_no_symlink_or_reparse_chain(single_st, label="checkpoint safetensors")
         st_real = os.path.normcase(os.path.realpath(str(single_st)))
@@ -4907,37 +4966,135 @@ def _checkpoint_dir_has_fused_keys(ckpt_dir: Path) -> bool:
 
 
 def _load_local_checkpoint_state_dict(ckpt_dir: Path) -> dict[str, torch.Tensor]:
+    import stat as _stat
+
+    _max_index_bytes = 16 * 1024 * 1024
+    _rd_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    _assert_no_symlink_or_reparse_chain(ckpt_dir, label="checkpoint directory")
+    ckpt_real = os.path.realpath(str(ckpt_dir))
+    ckpt_pfx = ckpt_real if ckpt_real.endswith(os.sep) else (ckpt_real + os.sep)
+    ckpt_pfx_nc = os.path.normcase(ckpt_pfx)
     index_path = ckpt_dir / "model.safetensors.index.json"
     single_st = ckpt_dir / "model.safetensors"
     single_bin = ckpt_dir / "pytorch_model.bin"
     raw_sd: dict[str, torch.Tensor] = {}
-    if index_path.is_file():
+    st_abs = os.path.abspath(os.path.join(ckpt_real, "model.safetensors"))
+    if not st_abs.startswith(ckpt_pfx) or not os.path.normcase(st_abs).startswith(ckpt_pfx_nc):
+        raise ValueError(f"Checkpoint model.safetensors escapes {ckpt_real}")
+    bin_abs = os.path.abspath(os.path.join(ckpt_real, "pytorch_model.bin"))
+    if not bin_abs.startswith(ckpt_pfx) or not os.path.normcase(bin_abs).startswith(ckpt_pfx_nc):
+        raise ValueError(f"Checkpoint pytorch_model.bin escapes {ckpt_real}")
+    if os.path.lexists(index_path):
         from safetensors import safe_open
 
-        idx = json.loads(index_path.read_text(encoding="utf-8"))
+        idx_real = _validate_confined_checkpoint_shard(
+            ckpt_dir, "model.safetensors.index.json", label="checkpoint index", require_exists=True
+        )
+        if not idx_real.startswith(ckpt_pfx) or not os.path.normcase(idx_real).startswith(ckpt_pfx_nc):
+            raise ValueError(f"Checkpoint index resolves outside {ckpt_real}")
+        idx_fd = os.open(idx_real, _rd_flags)
+        try:
+            idx_st = os.fstat(idx_fd)
+            if not _stat.S_ISREG(idx_st.st_mode):
+                raise ValueError(f"Checkpoint index is not a regular file: {index_path}")
+            if int(idx_st.st_size) > _max_index_bytes:
+                raise ValueError(f"Checkpoint index exceeds 16 MiB cap: {index_path}")
+            with os.fdopen(idx_fd, "rb", closefd=False) as idx_fh:
+                idx_bytes = idx_fh.read(_max_index_bytes + 1)
+        finally:
+            os.close(idx_fd)
+        if len(idx_bytes) > _max_index_bytes:
+            raise ValueError(f"Checkpoint index exceeds 16 MiB cap: {index_path}")
+        idx = json.loads(idx_bytes.decode("utf-8"))
+        if not isinstance(idx, dict) or not isinstance(idx.get("weight_map"), dict):
+            raise ValueError(f"Invalid checkpoint index weight_map in {index_path}")
         weight_map: dict[str, str] = idx["weight_map"]
         by_shard: dict[str, list[str]] = {}
         for k, shard in weight_map.items():
+            if not isinstance(k, str) or not isinstance(shard, str):
+                raise ValueError(f"Invalid checkpoint index weight_map entry in {index_path}")
             by_shard.setdefault(shard, []).append(k)
-        ckpt_root = os.path.normpath(str(ckpt_dir.resolve()))
-        ckpt_prefix = ckpt_root if ckpt_root.endswith(os.sep) else (ckpt_root + os.sep)
+        validated_shards: dict[str, str] = {}
+        for shard in by_shard:
+            validated_shards[shard] = _validate_confined_checkpoint_shard(
+                ckpt_dir, shard, label="indexed checkpoint shard", require_exists=True
+            )
         for shard, shard_keys in by_shard.items():
-            shard_path = os.path.normpath(os.path.join(ckpt_root, shard))
-            if not shard_path.startswith(ckpt_prefix):
-                raise ValueError(f"Shard path escapes checkpoint directory: {shard!r}")
-            with safe_open(shard_path, framework="pt", device="cpu", backend="pread") as h:
-                for k in shard_keys:
-                    clean = ".".join(part for part in k.split(".") if part != "_orig_mod")
-                    raw_sd[clean] = h.get_tensor(k)
-    elif single_st.is_file():
+            shard_path = os.path.realpath(validated_shards[shard])
+            if not shard_path.startswith(ckpt_pfx) or not os.path.normcase(shard_path).startswith(ckpt_pfx_nc):
+                raise ValueError(f"Indexed checkpoint shard resolves outside {ckpt_real}: {shard!r}")
+            raw_shard_abs = os.path.abspath(os.path.join(ckpt_real, shard))
+            if not raw_shard_abs.startswith(ckpt_pfx) or not os.path.normcase(raw_shard_abs).startswith(ckpt_pfx_nc):
+                raise ValueError(f"Indexed checkpoint shard escapes {ckpt_real}: {shard!r}")
+            lstat_shard = os.lstat(raw_shard_abs)
+            pin_fd = os.open(shard_path, _rd_flags)
+            try:
+                fstat_shard = os.fstat(pin_fd)
+                if not _stat.S_ISREG(fstat_shard.st_mode) or (fstat_shard.st_dev, fstat_shard.st_ino) != (
+                    lstat_shard.st_dev,
+                    lstat_shard.st_ino,
+                ):
+                    raise ValueError(f"Indexed checkpoint shard changed during validation: {shard!r}")
+                with safe_open(shard_path, framework="pt", device="cpu", backend="pread") as h:
+                    post_open_st = os.stat(shard_path)
+                    if (post_open_st.st_dev, post_open_st.st_ino) != (fstat_shard.st_dev, fstat_shard.st_ino):
+                        raise ValueError(f"Indexed checkpoint shard swapped during safe_open: {shard!r}")
+                    for k in shard_keys:
+                        clean = ".".join(part for part in k.split(".") if part != "_orig_mod")
+                        raw_sd[clean] = h.get_tensor(k)
+            finally:
+                os.close(pin_fd)
+    elif os.path.lexists(st_abs):
         from safetensors import safe_open
 
-        with safe_open(str(single_st), framework="pt", device="cpu", backend="pread") as h:
-            for k in h.keys():
-                clean = ".".join(part for part in k.split(".") if part != "_orig_mod")
-                raw_sd[clean] = h.get_tensor(k)
-    elif single_bin.is_file():
-        loaded = torch.load(single_bin, map_location="cpu", weights_only=True)
+        st_real = os.path.realpath(
+            _validate_confined_checkpoint_shard(
+                ckpt_dir, "model.safetensors", label="checkpoint safetensors", require_exists=True
+            )
+        )
+        if not st_real.startswith(ckpt_pfx) or not os.path.normcase(st_real).startswith(ckpt_pfx_nc):
+            raise ValueError(f"Checkpoint model.safetensors resolves outside {ckpt_real}")
+        lstat_st = os.lstat(st_abs)
+        pin_fd = os.open(st_real, _rd_flags)
+        try:
+            fstat_st = os.fstat(pin_fd)
+            if not _stat.S_ISREG(fstat_st.st_mode) or (fstat_st.st_dev, fstat_st.st_ino) != (
+                lstat_st.st_dev,
+                lstat_st.st_ino,
+            ):
+                raise ValueError("Checkpoint model.safetensors changed during validation")
+            with safe_open(st_real, framework="pt", device="cpu", backend="pread") as h:
+                post_open_st = os.stat(st_real)
+                if (post_open_st.st_dev, post_open_st.st_ino) != (fstat_st.st_dev, fstat_st.st_ino):
+                    raise ValueError("Checkpoint model.safetensors swapped during safe_open")
+                for k in h.keys():
+                    clean = ".".join(part for part in k.split(".") if part != "_orig_mod")
+                    raw_sd[clean] = h.get_tensor(k)
+        finally:
+            os.close(pin_fd)
+    elif os.path.lexists(bin_abs):
+        bin_real = os.path.realpath(
+            _validate_confined_checkpoint_shard(
+                ckpt_dir, "pytorch_model.bin", label="checkpoint pytorch_model.bin", require_exists=True
+            )
+        )
+        if not bin_real.startswith(ckpt_pfx) or not os.path.normcase(bin_real).startswith(ckpt_pfx_nc):
+            raise ValueError(f"Checkpoint pytorch_model.bin resolves outside {ckpt_real}")
+        lstat_bin = os.lstat(bin_abs)
+        pin_fd = os.open(bin_real, _rd_flags)
+        try:
+            fstat_bin = os.fstat(pin_fd)
+            if not _stat.S_ISREG(fstat_bin.st_mode) or (fstat_bin.st_dev, fstat_bin.st_ino) != (
+                lstat_bin.st_dev,
+                lstat_bin.st_ino,
+            ):
+                raise ValueError("Checkpoint pytorch_model.bin changed during validation")
+            with os.fdopen(pin_fd, "rb") as bin_fh:
+                pin_fd = -1
+                loaded = torch.load(bin_fh, map_location="cpu", weights_only=True, mmap=False)
+        finally:
+            if pin_fd >= 0:
+                os.close(pin_fd)
         for k, v in loaded.items():
             clean = ".".join(part for part in k.split(".") if part != "_orig_mod")
             raw_sd[clean] = v

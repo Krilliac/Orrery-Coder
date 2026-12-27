@@ -267,39 +267,48 @@ def test_lane13_rank1_gguf_keep_unquantized_rollback(tmp_path: Path) -> None:
         "committed_all": False,
         "_assert_no_symlink_or_reparse_chain": lambda *a, **k: None,
         "nonce": "n",
+        "vocab_size": 32,
+        "lex_top_k_cfg": 4,
     }
-    code = compile(ast.Module(body=[publish_try], type_ignores=[]), "export_gguf.py", "exec")
-    with pytest.raises(OSError, match="injected retained-base publish failure"):
-        exec(code, ns)
+    import orrery.cplm_lexical as _cplm_lex_mod
 
-    assert out_path.read_bytes() == b"OLD_GGUF"
-    assert sidecar.read_bytes() == b"OLD_SIDE"
-    assert base_gguf.read_bytes() == b"OLD_BASE"
-    assert not any(p.exists() for p in (tmp_base, tmp_quant, tmp_sidecar))
+    orig_load_sc = _cplm_lex_mod.load_cplm_lexical_sidecar
+    _cplm_lex_mod.load_cplm_lexical_sidecar = lambda *a, **k: ({}, {}, {})
+    try:
+        code = compile(ast.Module(body=[publish_try], type_ignores=[]), "export_gguf.py", "exec")
+        with pytest.raises(OSError, match="injected retained-base publish failure"):
+            exec(code, ns)
 
-    # Post-commit backup unlink OSError must NOT roll back or delete committed out_path.
-    orig_unlink = Path.unlink
+        assert out_path.read_bytes() == b"OLD_GGUF"
+        assert sidecar.read_bytes() == b"OLD_SIDE"
+        assert base_gguf.read_bytes() == b"OLD_BASE"
+        assert not any(p.exists() for p in (tmp_base, tmp_quant, tmp_sidecar))
 
-    def _fail_sidecar_bak_unlink(self: Path, *args, **kwargs):
-        if self.name.startswith(sidecar.name) and self.name.endswith(".bak"):
-            raise OSError("injected backup unlink failure")
-        return orig_unlink(self, *args, **kwargs)
+        # Post-commit backup unlink OSError must NOT roll back or delete committed out_path.
+        orig_unlink = Path.unlink
 
-    ns2 = dict(ns)
-    ns2.update(
-        os=os,
-        created_tmps=[],
-        backup_gguf=None,
-        backup_sidecar=None,
-        backup_base_gguf=None,
-        published_gguf=False,
-        published_sidecar=False,
-        published_base_gguf=False,
-        committed_all=False,
-        nonce="n2",
-    )
-    with patch.object(Path, "unlink", _fail_sidecar_bak_unlink):
-        exec(code, ns2)
+        def _fail_sidecar_bak_unlink(self: Path, *args, **kwargs):
+            if self.name.startswith(sidecar.name) and self.name.endswith(".bak"):
+                raise OSError("injected backup unlink failure")
+            return orig_unlink(self, *args, **kwargs)
+
+        ns2 = dict(ns)
+        ns2.update(
+            os=os,
+            created_tmps=[],
+            backup_gguf=None,
+            backup_sidecar=None,
+            backup_base_gguf=None,
+            published_gguf=False,
+            published_sidecar=False,
+            published_base_gguf=False,
+            committed_all=False,
+            nonce="n2",
+        )
+        with patch.object(Path, "unlink", _fail_sidecar_bak_unlink):
+            exec(code, ns2)
+    finally:
+        _cplm_lex_mod.load_cplm_lexical_sidecar = orig_load_sc
     assert out_path.read_bytes() == b"NEW_QUANT"
     assert sidecar.read_bytes() == b"NEW_SIDE"
     assert base_gguf.read_bytes() == b"NEW_BASE"

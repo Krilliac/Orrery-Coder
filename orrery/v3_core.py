@@ -478,6 +478,114 @@ class SpanDeltaHead(_dc.DeltaOutputHead):
         return 0.25 * gate_bce + 0.5 * (s_loss + e_loss)
 
 
+@torch.no_grad()
+def evaluate_span_delta_proposals(
+    span_head: SpanDeltaHead,
+    h_q_norm: torch.Tensor,
+    h_ctx_norm: torch.Tensor,
+    kv_mask: torch.Tensor,
+    q_abs_positions: torch.Tensor,
+    *,
+    enable_span_proposals: bool = False,
+    target_start_idx: torch.Tensor | None = None,
+    target_end_idx: torch.Tensor | None = None,
+    target_gate: torch.Tensor | None = None,
+    gate_threshold: float = 0.5,
+) -> dict[str, Any]:
+    """Opt-in evaluation helper around ``SpanDeltaHead.predict_span`` with strict causal/shape guards.
+
+    When ``enable_span_proposals`` is ``False``, returns immediately without invoking ``predict_span``
+    so disabled evaluation paths remain byte-identical.
+    """
+    if not enable_span_proposals:
+        return {"enabled": False, "proposals_evaluated": 0}
+    if not isinstance(span_head, SpanDeltaHead):
+        raise TypeError(f"span_head must be a SpanDeltaHead, got {type(span_head).__name__}")
+    if not (0.0 <= float(gate_threshold) <= 1.0) or not math.isfinite(float(gate_threshold)):
+        raise ValueError(f"gate_threshold must be finite in [0.0, 1.0], got {gate_threshold!r}")
+    if h_q_norm.ndim != 3 or h_ctx_norm.ndim != 3:
+        raise ValueError(
+            f"Expected 3D query/context tensors, got h_q_norm={tuple(h_q_norm.shape)} h_ctx_norm={tuple(h_ctx_norm.shape)}"
+        )
+    bsz, t_q, h_q = h_q_norm.shape
+    bsz_c, kv_len, h_c = h_ctx_norm.shape
+    if bsz < 1 or t_q < 1 or kv_len < 1:
+        raise ValueError(f"Empty batch/query/context buffer rejected: B={bsz}, T_q={t_q}, KV={kv_len}")
+    if bsz != bsz_c or h_q != span_head.hidden_size or h_c != span_head.hidden_size:
+        raise ValueError(
+            f"Shape mismatch for SpanDeltaHead(hidden_size={span_head.hidden_size}): "
+            f"h_q_norm={tuple(h_q_norm.shape)}, h_ctx_norm={tuple(h_ctx_norm.shape)}"
+        )
+    if kv_mask.ndim != 2 or tuple(kv_mask.shape) != (bsz, kv_len):
+        raise ValueError(f"kv_mask must have shape {(bsz, kv_len)}, got {tuple(kv_mask.shape)}")
+    mask_bool = kv_mask.to(dtype=torch.bool)
+    if q_abs_positions.ndim != 1 or q_abs_positions.shape[0] != t_q:
+        raise ValueError(f"q_abs_positions must have shape {(t_q,)}, got {tuple(q_abs_positions.shape)}")
+    if q_abs_positions.dtype == torch.bool or q_abs_positions.is_floating_point():
+        raise ValueError(f"q_abs_positions must be an integer tensor, got {q_abs_positions.dtype}")
+    q_pos = q_abs_positions.to(dtype=torch.long)
+    if bool((q_pos < 0).any().item()) or bool((q_pos >= kv_len).any().item()):
+        raise ValueError(f"q_abs_positions out of bounds for KV length {kv_len}")
+
+    k_idx = torch.arange(kv_len, device=h_q_norm.device, dtype=torch.long).view(1, 1, kv_len)
+    causal_valid = (k_idx <= q_pos.view(1, t_q, 1)) & mask_bool.view(bsz, 1, kv_len)
+    if not bool(causal_valid.any(dim=-1).all().item()):
+        raise ValueError("One or more queries have zero valid causal keys in kv_mask")
+
+    preds = span_head.predict_span(h_q_norm, h_ctx_norm, mask_bool, q_pos)
+    span_prob = preds["span_prob"].float()
+    start_idx = preds["start_idx"].to(dtype=torch.long)
+    end_idx = preds["end_idx"].to(dtype=torch.long)
+    if not bool(torch.isfinite(span_prob).all().item()):
+        raise ValueError("SpanDeltaHead.predict_span produced non-finite gate probabilities")
+    q_pos_grid = q_pos.view(1, t_q).expand(bsz, t_q)
+    if bool((start_idx < 0).any().item()) or bool((start_idx > q_pos_grid).any().item()):
+        raise ValueError("Predicted start_idx violates causal query boundary")
+    if bool((end_idx < start_idx).any().item()) or bool((end_idx > q_pos_grid).any().item()):
+        raise ValueError("Predicted end_idx violates causal/start boundary")
+
+    n_total = int(bsz * t_q)
+    span_lens = (end_idx - start_idx + 1).float()
+    out: dict[str, Any] = {
+        "enabled": True,
+        "proposals_evaluated": n_total,
+        "mean_gate_prob": float(span_prob.mean().item()),
+        "gate_positive_rate": float((span_prob >= float(gate_threshold)).float().mean().item()),
+        "mean_span_len": float(span_lens.mean().item()),
+    }
+
+    if target_start_idx is not None:
+        if tuple(target_start_idx.shape) != (bsz, t_q):
+            raise ValueError(f"target_start_idx must have shape {(bsz, t_q)}, got {tuple(target_start_idx.shape)}")
+        t_s = target_start_idx.to(device=start_idx.device, dtype=torch.long)
+        s_match = start_idx == t_s
+        out["start_match_rate"] = float(s_match.float().mean().item())
+    else:
+        s_match = None
+
+    if target_end_idx is not None:
+        if tuple(target_end_idx.shape) != (bsz, t_q):
+            raise ValueError(f"target_end_idx must have shape {(bsz, t_q)}, got {tuple(target_end_idx.shape)}")
+        t_e = target_end_idx.to(device=end_idx.device, dtype=torch.long)
+        e_match = end_idx == t_e
+        out["end_match_rate"] = float(e_match.float().mean().item())
+        if s_match is not None:
+            out["exact_span_match_rate"] = float((s_match & e_match).float().mean().item())
+
+    if target_gate is not None:
+        if tuple(target_gate.shape) != (bsz, t_q):
+            raise ValueError(f"target_gate must have shape {(bsz, t_q)}, got {tuple(target_gate.shape)}")
+        t_g = target_gate.to(device=span_prob.device, dtype=torch.float32)
+        if not bool(torch.isfinite(t_g).all().item()):
+            raise ValueError("target_gate contains non-finite values")
+        out["gate_brier"] = float(((span_prob - t_g) ** 2).mean().item())
+        out["gate_accuracy"] = float(((span_prob >= float(gate_threshold)) == (t_g >= 0.5)).float().mean().item())
+        out["gate_mean_pred"] = float(span_prob.mean().item())
+        out["gate_mean_true"] = float(t_g.mean().item())
+
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Pillar 2: BoundaryDeliberationLoop (ACT Statement-Boundary Recurrence)
 # ---------------------------------------------------------------------------

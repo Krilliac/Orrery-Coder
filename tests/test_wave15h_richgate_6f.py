@@ -600,7 +600,7 @@ def test_cli_richgate_6f_npz_and_jsonl_roundtrip_and_confinement(
     _struct.pack_into("<I", spoof_raw, cd_off + 24, 16)
     spoof_p = root / "spoof_bomb.npz"
     spoof_p.write_bytes(bytes(spoof_raw))
-    with pytest.raises(ValueError, match="uncompressed stream exceeds cap|Bad CRC-32"):
+    with pytest.raises(ValueError, match="uncompressed stream exceeds cap|Bad CRC-32|local/CD metadata mismatch"):
         lex.main([
             "--fit-richgate-6f", str(spoof_p),
             "--richgate-out", str(root / "spoof_out.json"),

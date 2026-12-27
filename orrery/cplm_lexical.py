@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import ast
+import base64
 import hashlib
 import io
 import json
@@ -95,7 +96,30 @@ CONTEXTUAL_RICHGATE_10F_NOC3_FEATURES: tuple[str, ...] = (
     "base_top1_prob",
 )
 CPLM_LEX_ACTIVATION_SCHEMA = "orrery_cplm_lex_activation_v1"
-MAX_ACTIVATION_ENVELOPE_BYTES = 4096
+TREE2_DRAFT_GATE_SCHEMA = "cplm_tree2_draft_gate_2x16_v1"
+TREE2_DRAFT_GATE_FEATURES: tuple[str, ...] = (
+    "bias",
+    "length/32",
+    "distinct_successors/32",
+    "ind_hit",
+    "ind_fraction",
+    "ptr_top",
+    "ptr_next",
+    "lex_hit",
+    "lex_top",
+    "lex_next",
+    "bi_hit",
+    "skip_hit",
+    "log1p_bi",
+    "log1p_skip_half",
+    "log(.001+ptr_top)",
+    "log(.001+lex_top)",
+)
+TREE2_DRAFT_EXPERT_ORDER: tuple[str, ...] = ("pointer", "lexical")
+TREE2_DRAFT_PARAM_BYTES = 128
+DEFAULT_TREE2_DRAFT_L2 = 1e-3
+TREE2_STOP_TOKEN_IDS: tuple[int, ...] = (2, 15)
+MAX_ACTIVATION_ENVELOPE_BYTES = 8192
 _F32_MAX = 3.4028234e38
 _F32_STD_MIN = 1e-12
 DEFAULT_LEGACY_LEX_GATE_CAP = 0.70
@@ -743,25 +767,13 @@ def _assert_no_symlink_or_reparse_chain(
         _check_single_lstat_no_reparse(candidate, label=label)
 
     if allowed_root is not None:
-        # Walk raw parts left-to-right first so `symlink_dir/..` cannot be collapsed away before inspection.
-        raw_parts = raw_path.parts
-        if raw_parts:
-            acc = raw_parts[0]
-            _visit(acc)
-            for part in raw_parts[1:]:
-                if part in ("", "."):
-                    continue
-                acc = os.path.join(acc, part)
-                _visit(acc)
         root_real = os.path.realpath(str(allowed_root))
         root_pfx = root_real if root_real.endswith(os.sep) else root_real + os.sep
         root_nc = os.path.normcase(root_real)
         root_pfx_nc = os.path.normcase(root_pfx)
         cand_abs = os.path.abspath(raw_str)
         cand_nc = os.path.normcase(cand_abs)
-        if (cand_abs != root_real and not cand_abs.startswith(root_pfx)) or (
-            cand_nc != root_nc and not cand_nc.startswith(root_pfx_nc)
-        ):
+        if cand_nc != root_nc and not cand_nc.startswith(root_pfx_nc):
             raise ValueError(f"{label} resolves outside {root_real}: {raw_path}")
         _visit(root_real)
         rel = os.path.relpath(cand_abs, root_real)
@@ -773,7 +785,10 @@ def _assert_no_symlink_or_reparse_chain(
                 if part == "..":
                     raise ValueError(f"{label} contains traversal outside {root_real}: {raw_path}")
                 cur = os.path.join(cur, part)
-                _visit(cur)
+                cur_abs = os.path.abspath(cur)
+                if not cur_abs.startswith(root_pfx) or not os.path.normcase(cur_abs).startswith(root_pfx_nc):
+                    raise ValueError(f"{label} resolves outside {root_real}: {raw_path}")
+                _visit(cur_abs)
         return
 
     # Walk raw parts left-to-right first so `symlink_dir/..` cannot be collapsed away before inspection.
@@ -803,7 +818,7 @@ def read_json_file_bounded(
 ) -> Any:
     """Safely read a JSON file via pre-``realpath`` ``lstat`` checks, ``O_NOFOLLOW``, ``S_ISREG``, and size bound."""
     raw_path = Path(path)
-    _assert_no_symlink_or_reparse_chain(raw_path, label=label)
+    _assert_no_symlink_or_reparse_chain(raw_path, label=label, allowed_root=allowed_root)
     real_p = os.path.normcase(os.path.realpath(str(raw_path)))
     if allowed_root is not None:
         root_base = os.path.normcase(os.path.realpath(str(allowed_root)))
@@ -4416,13 +4431,484 @@ def validate_richgate_10f_noc3_receipt(payload: Mapping[str, Any]) -> dict[str, 
     return gate.to_receipt_dict()
 
 
+def _validate_tree2_weights_f32(raw_weights: Any, *, label: str = "weights_f32") -> np.ndarray:
+    """Validate a finite (2, 16) IEEE-754 float32 draft gate matrix (exact 128 bytes)."""
+    if isinstance(raw_weights, np.ndarray):
+        arr_obj = raw_weights.tolist()
+    elif isinstance(raw_weights, (list, tuple)):
+        arr_obj = list(raw_weights)
+    else:
+        raise ValueError(f"{label} must be a 2x16 sequence, got {type(raw_weights).__name__}")
+    if len(arr_obj) != 2:
+        raise ValueError(f"{label} must have 2 rows (pointer, lexical), got {len(arr_obj)}")
+    rows: list[list[float]] = []
+    for r_idx, row in enumerate(arr_obj):
+        vals = _require_finite_float_tuple(row, expected_len=16, label=f"{label}[{r_idx}]", require_float32=True)
+        rows.append(list(vals))
+    w_f32 = np.asarray(rows, dtype="<f4")
+    if w_f32.shape != (2, 16) or len(w_f32.tobytes()) != TREE2_DRAFT_PARAM_BYTES:
+        raise ValueError(f"{label} failed 128-byte float32 packing check")
+    if not bool(np.all(np.isfinite(w_f32))) or bool(np.any(np.abs(w_f32.astype(np.float64)) > _F32_MAX)):
+        raise ValueError(f"{label} contains non-finite or out-of-range float32 value")
+    return w_f32
+
+
+def validate_tree2_draft_gate_receipt(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate a ``cplm_tree2_draft_gate_2x16_v1`` 128-byte 2-head draft gate receipt (direct or wrapped)."""
+    if not isinstance(payload, Mapping):
+        raise ValueError(f"tree2 draft gate receipt must be a mapping, got {type(payload).__name__}")
+    if "schema_version" in payload:
+        doc = payload
+    elif "tree2_draft_gate" in payload:
+        raw = payload["tree2_draft_gate"]
+        if not isinstance(raw, Mapping):
+            raise ValueError(f"tree2_draft_gate entry must be a mapping, got {type(raw).__name__}")
+        doc = raw
+    else:
+        raise ValueError("tree2 draft gate receipt missing schema_version/tree2_draft_gate")
+
+    schema = doc.get("schema_version")
+    if schema != TREE2_DRAFT_GATE_SCHEMA:
+        raise ValueError(
+            f"Invalid tree2 draft gate schema_version {schema!r}; expected {TREE2_DRAFT_GATE_SCHEMA!r}"
+        )
+    fnames = doc.get("feature_names")
+    if not isinstance(fnames, list) or tuple(fnames) != TREE2_DRAFT_GATE_FEATURES:
+        raise ValueError(
+            f"Invalid tree2 draft gate feature_names {fnames!r}; expected {list(TREE2_DRAFT_GATE_FEATURES)!r}"
+        )
+    experts = doc.get("expert_order")
+    if not isinstance(experts, list) or tuple(experts) != TREE2_DRAFT_EXPERT_ORDER:
+        raise ValueError(
+            f"Invalid tree2 draft gate expert_order {experts!r}; expected {list(TREE2_DRAFT_EXPERT_ORDER)!r}"
+        )
+    pb = _require_strict_nonneg_int(doc.get("param_bytes"), label="param_bytes")
+    if pb != TREE2_DRAFT_PARAM_BYTES:
+        raise ValueError(f"Invalid tree2 draft gate param_bytes {pb}; expected {TREE2_DRAFT_PARAM_BYTES}")
+    target_schema = doc.get("target_schema")
+    if not isinstance(target_schema, str) or not target_schema.strip():
+        raise ValueError(f"tree2 draft gate target_schema must be a non-empty string, got {target_schema!r}")
+    stoch = doc.get("stochastic_enabled_default")
+    if stoch is not False:
+        raise ValueError(
+            f"tree2 draft gate stochastic_enabled_default must be False, got {stoch!r}"
+        )
+    payload_b64 = doc.get("payload_b64")
+    if not isinstance(payload_b64, str) or not payload_b64:
+        raise ValueError("tree2 draft gate missing payload_b64")
+    try:
+        blob = base64.b64decode(payload_b64.encode("ascii"), validate=True)
+    except Exception as exc:
+        raise ValueError(f"tree2 draft gate payload_b64 is invalid base64: {exc}") from exc
+    if len(blob) != TREE2_DRAFT_PARAM_BYTES:
+        raise ValueError(
+            f"tree2 draft gate decoded payload length {len(blob)} != {TREE2_DRAFT_PARAM_BYTES}"
+        )
+    if base64.b64encode(blob).decode("ascii") != payload_b64:
+        raise ValueError("tree2 draft gate payload_b64 is not canonical base64")
+    actual_sha = hashlib.sha256(blob).hexdigest()
+    recorded_sha = doc.get("payload_sha256")
+    if not isinstance(recorded_sha, str) or not _LOWER_SHA256_RE.fullmatch(recorded_sha):
+        raise ValueError(f"tree2 draft gate payload_sha256 must be lowercase 64-hex, got {recorded_sha!r}")
+    if recorded_sha != actual_sha:
+        raise ValueError(
+            f"tree2 draft gate payload_sha256 mismatch: recorded={recorded_sha}, computed={actual_sha}"
+        )
+    w_f32 = np.frombuffer(blob, dtype="<f4").reshape(2, 16)
+    if not bool(np.all(np.isfinite(w_f32))) or bool(np.any(np.abs(w_f32.astype(np.float64)) > _F32_MAX)):
+        raise ValueError("tree2 draft gate payload contains non-finite or out-of-range float32 value")
+    if "weights_f32" in doc and doc["weights_f32"] is not None:
+        w_listed = _validate_tree2_weights_f32(doc["weights_f32"], label="weights_f32")
+        if w_listed.tobytes() != blob:
+            raise ValueError("tree2 draft gate weights_f32 does not round-trip identically to payload_b64")
+    l2_val = _require_strict_finite_float(doc.get("l2", DEFAULT_TREE2_DRAFT_L2), label="l2")
+    if l2_val < 0.0:
+        raise ValueError(f"tree2 draft gate l2 must be >= 0.0, got {l2_val!r}")
+    fit_rows = _require_strict_nonneg_int(doc.get("fit_rows", 0), label="fit_rows")
+    converged = doc.get("converged", True)
+    if not isinstance(converged, bool):
+        raise ValueError(f"tree2 draft gate converged must be bool, got {type(converged).__name__}")
+    out: dict[str, Any] = {
+        "schema_version": TREE2_DRAFT_GATE_SCHEMA,
+        "feature_names": list(TREE2_DRAFT_GATE_FEATURES),
+        "expert_order": list(TREE2_DRAFT_EXPERT_ORDER),
+        "target_schema": target_schema,
+        "param_bytes": TREE2_DRAFT_PARAM_BYTES,
+        "payload_b64": payload_b64,
+        "payload_sha256": actual_sha,
+        "l2": l2_val,
+        "fit_rows": fit_rows,
+        "converged": converged,
+        "stochastic_enabled_default": False,
+        "weights_f32": [[float(v) for v in row] for row in w_f32],
+    }
+    if "positives" in doc and doc["positives"] is not None:
+        pos = _require_finite_float_tuple(doc["positives"], expected_len=2, label="positives")
+        if pos[0] < 0.0 or pos[1] < 0.0:
+            raise ValueError(f"tree2 draft gate positives must be >= 0, got {pos!r}")
+        out["positives"] = [float(pos[0]), float(pos[1])]
+    if "gradient_inf" in doc and doc["gradient_inf"] is not None:
+        grads = _require_finite_float_tuple(doc["gradient_inf"], expected_len=2, label="gradient_inf")
+        out["gradient_inf"] = [float(grads[0]), float(grads[1])]
+    return out
+
+
+def _lookup_tree2_group(
+    table: Mapping[Any, Sequence[tuple[int, float]]] | Sequence[tuple[int, float]] | None,
+    *,
+    key: int,
+    pair_key: tuple[int, int] | None = None,
+) -> Sequence[tuple[int, float]]:
+    if table is None:
+        return ()
+    if isinstance(table, Mapping):
+        if key in table:
+            return table[key]
+        if pair_key is not None and pair_key in table:
+            return table[pair_key]
+        return ()
+    return table
+
+
+def _top2_candidates(scores: Mapping[int, float]) -> tuple[tuple[int, int], tuple[float, float]]:
+    """Return top-2 (token_id, weight) pairs ranked by descending weight, tie-breaking smaller token ID."""
+    ids = [-1, -1]
+    ws = [0.0, 0.0]
+    for tok, w in scores.items():
+        if tok < 0 or not math.isfinite(w) or w <= 0.0:
+            continue
+        for i in range(2):
+            if w > ws[i] or (w == ws[i] and (ids[i] < 0 or tok < ids[i])):
+                if i == 0:
+                    ids[1], ws[1] = ids[0], ws[0]
+                ids[i], ws[i] = int(tok), float(w)
+                break
+    return (ids[0], ids[1]), (ws[0], ws[1])
+
+
+def extract_tree2_draft_16f(
+    prefix_ids: Sequence[int] | np.ndarray,
+    *,
+    uni_successors: Mapping[Any, Sequence[tuple[int, float]]] | Sequence[tuple[int, float]] | None = None,
+    bi_successors: Mapping[Any, Sequence[tuple[int, float]]] | Sequence[tuple[int, float]] | None = None,
+    skip_successors: Mapping[Any, Sequence[tuple[int, float]]] | Sequence[tuple[int, float]] | None = None,
+    context_window: int = 32,
+) -> dict[str, Any]:
+    """Extract Wave-22 lane04 causal 16-feature vector and pointer/lexical top-2 candidates."""
+    if isinstance(context_window, bool) or not isinstance(context_window, int) or context_window < 1:
+        raise ValueError(f"context_window must be >= 1, got {context_window!r}")
+    if isinstance(prefix_ids, np.ndarray):
+        if prefix_ids.ndim != 1 or prefix_ids.size == 0:
+            raise ValueError(f"prefix_ids must be a non-empty 1D array, got shape {prefix_ids.shape}")
+        h_all = [int(x) for x in prefix_ids.tolist()]
+    else:
+        h_all = [int(x) for x in prefix_ids]
+        if not h_all:
+            raise ValueError("prefix_ids must be non-empty")
+    if any(x < 0 for x in h_all):
+        raise ValueError("prefix_ids must contain non-negative token IDs")
+    h = h_all[-context_window:]
+    n = len(h)
+    last = h[n - 1]
+
+    seen: set[int] = set()
+    sym_by_tok: dict[int, float] = {}
+    ind_by_tok: dict[int, float] = {}
+    sym_total = 0.0
+    ind_total = 0.0
+    for j in range(1, n):
+        tok = h[j]
+        seen.add(tok)
+        m = 1.0 / math.sqrt(float(n - j))
+        sym_total += m
+        sym_by_tok[tok] = sym_by_tok.get(tok, 0.0) + m
+        if h[j - 1] == last:
+            ind_total += m
+            ind_by_tok[tok] = ind_by_tok.get(tok, 0.0) + m
+
+    ptr_scores: dict[int, float] = {}
+    for tok in seen:
+        s_val = 0.12 * sym_by_tok[tok] / sym_total if sym_total > 0.0 else 0.0
+        i_val = 0.18 * ind_by_tok.get(tok, 0.0) / ind_total if ind_total > 0.0 else 0.0
+        ptr_scores[tok] = s_val + i_val
+    ptr_ids, ptr_w = _top2_candidates(ptr_scores)
+
+    lex_by_tok: dict[int, float] = {}
+    mass = [0.0, 0.0, 0.0]
+    total_lex = 0.0
+    group_specs = (
+        (0, uni_successors, 1.0),
+        (1, bi_successors, 1.0),
+        (2, skip_successors, 0.5),
+    )
+    for a, table, scale in group_specs:
+        if a >= n:
+            continue
+        if a == 0:
+            key = last
+            pair_key = None
+        else:
+            prev = h[n - 1 - a]
+            key = (prev << 15) | last
+            pair_key = (prev, last)
+        for tok_raw, wt_raw in _lookup_tree2_group(table, key=key, pair_key=pair_key):
+            tok = int(tok_raw)
+            wt = float(wt_raw)
+            if tok < 0 or tok in seen or not math.isfinite(wt) or wt <= 0.0:
+                continue
+            m = wt * scale
+            lex_by_tok[tok] = lex_by_tok.get(tok, 0.0) + m
+            mass[a] += m
+            total_lex += m
+
+    lex_scores = {tok: m / total_lex for tok, m in lex_by_tok.items()} if total_lex > 0.0 else {}
+    lex_ids, lex_w = _top2_candidates(lex_scores)
+
+    feat = np.array(
+        [
+            1.0,
+            n / 32.0,
+            len(seen) / 32.0,
+            1.0 if ind_total > 0.0 else 0.0,
+            (ind_total / sym_total) if sym_total > 0.0 else 0.0,
+            ptr_w[0],
+            ptr_w[1],
+            1.0 if total_lex > 0.0 else 0.0,
+            lex_w[0],
+            lex_w[1],
+            1.0 if mass[1] > 0.0 else 0.0,
+            1.0 if mass[2] > 0.0 else 0.0,
+            math.log1p(mass[1]),
+            math.log1p(mass[2]),
+            math.log(0.001 + ptr_w[0]),
+            math.log(0.001 + lex_w[0]),
+        ],
+        dtype=np.float64,
+    )
+    return {
+        "features": feat,
+        "ptr_ids": ptr_ids,
+        "ptr_weights": ptr_w,
+        "lex_ids": lex_ids,
+        "lex_weights": lex_w,
+    }
+
+
+def fit_tree2_draft_gate(
+    features: np.ndarray,
+    labels: np.ndarray,
+    *,
+    target_schema: str = CONTEXTUAL_RICHGATE_10F_NOC3_SCHEMA,
+    l2: float = DEFAULT_TREE2_DRAFT_L2,
+    max_iter: int = 60,
+    grad_tol: float = 1e-9,
+    std_floor: float = DEFAULT_RICHGATE_STD_FLOOR,
+) -> dict[str, Any]:
+    """Fit Wave-22 lane04 2-head logistic TREE2 draft gate (128-byte folded float32 receipt)."""
+    l2_val = _require_strict_finite_float(l2, label="l2")
+    if l2_val < 0.0:
+        raise ValueError(f"l2 must be >= 0.0, got {l2_val!r}")
+    if isinstance(max_iter, bool) or int(max_iter) < 1:
+        raise ValueError(f"max_iter must be >= 1, got {max_iter!r}")
+    tol_val = _require_strict_finite_float(grad_tol, label="grad_tol")
+    if tol_val <= 0.0:
+        raise ValueError(f"grad_tol must be > 0.0, got {tol_val!r}")
+    sf_val = _require_strict_finite_float(std_floor, label="std_floor")
+    if sf_val <= 0.0:
+        raise ValueError(f"std_floor must be > 0.0, got {sf_val!r}")
+    if not isinstance(target_schema, str) or not target_schema.strip():
+        raise ValueError(f"target_schema must be a non-empty string, got {target_schema!r}")
+
+    x = np.asarray(features, dtype=np.float64)
+    if x.ndim != 2 or x.shape[1] != 16 or x.shape[0] == 0:
+        raise ValueError(f"features must have shape (N>=1, 16), got {x.shape}")
+    if not bool(np.all(np.isfinite(x))):
+        raise ValueError("features contains non-finite values")
+    if not bool(np.allclose(x[:, 0], 1.0, atol=1e-12, rtol=0.0)):
+        raise ValueError("features column 0 (bias) must be identically 1.0")
+
+    y = np.asarray(labels, dtype=np.float64)
+    if y.ndim != 2 or y.shape != (x.shape[0], 2):
+        raise ValueError(f"labels must have shape ({x.shape[0]}, 2), got {y.shape}")
+    if not bool(np.all(np.isfinite(y))) or not bool(np.all((y == 0.0) | (y == 1.0))):
+        raise ValueError("labels must contain binary {0, 1} values only")
+
+    n = x.shape[0]
+    mu = x[:, 1:].mean(axis=0)
+    sd = np.maximum(x[:, 1:].std(axis=0), sf_val)
+    z = np.empty_like(x, dtype=np.float64)
+    z[:, 0] = 1.0
+    z[:, 1:] = (x[:, 1:] - mu) / sd
+    penalty = np.diag([0.0] + [l2_val] * 15)
+
+    out_rows: list[np.ndarray] = []
+    grads: list[float] = []
+    all_converged = True
+    eye_16 = np.eye(16, dtype=np.float64)
+
+    for col in range(2):
+        y_col = y[:, col]
+        b = np.zeros(16, dtype=np.float64)
+        g = np.zeros(16, dtype=np.float64)
+        converged = False
+        for _ in range(int(max_iter)):
+            logits = z @ b
+            p = _stable_sigmoid(logits)
+            g = (z.T @ (p - y_col)) / n + penalty @ b
+            g_inf = float(np.max(np.abs(g)))
+            if not math.isfinite(g_inf):
+                raise ValueError(f"tree2 draft gate head {col} gradient became non-finite")
+            if g_inf < tol_val:
+                converged = True
+                break
+            w_diag = p * (1.0 - p)
+            hess = (z.T @ (w_diag[:, None] * z)) / n + penalty
+            try:
+                step_vec = np.linalg.solve(hess, g)
+            except np.linalg.LinAlgError:
+                step_vec = np.linalg.solve(hess + 1e-10 * eye_16, g)
+            # Backtracking line search against regularized BCE objective.
+            f_cur = float(np.mean(np.logaddexp(0.0, logits) - y_col * logits)) + 0.5 * l2_val * float(np.sum(b[1:] ** 2))
+            step = 1.0
+            accepted = False
+            while step > 1e-10:
+                cand = b - step * step_vec
+                if bool(np.all(np.isfinite(cand))):
+                    c_logits = z @ cand
+                    f_cand = float(np.mean(np.logaddexp(0.0, c_logits) - y_col * c_logits)) + 0.5 * l2_val * float(np.sum(cand[1:] ** 2))
+                    if math.isfinite(f_cand) and f_cand <= f_cur + 1e-12:
+                        b = cand
+                        accepted = True
+                        break
+                step *= 0.5
+            if not accepted:
+                converged = g_inf < max(tol_val * 100.0, 1e-6)
+                break
+        g_final = float(np.max(np.abs(g)))
+        grads.append(g_final)
+        all_converged = all_converged and converged
+        folded = b.copy()
+        folded[1:] /= sd
+        folded[0] -= float(mu @ folded[1:])
+        if not bool(np.all(np.isfinite(folded))) or bool(np.any(np.abs(folded) > _F32_MAX)):
+            raise ValueError(f"tree2 draft gate head {col} folded weights overflow IEEE-754 float32")
+        out_rows.append(folded)
+
+    w_f32 = np.asarray(out_rows, dtype="<f4")
+    if w_f32.shape != (2, 16) or not bool(np.all(np.isfinite(w_f32))):
+        raise ValueError("tree2 draft gate float32 packing produced invalid weights")
+    blob = w_f32.tobytes()
+    if len(blob) != TREE2_DRAFT_PARAM_BYTES:
+        raise ValueError(f"tree2 draft gate payload must be {TREE2_DRAFT_PARAM_BYTES} bytes, got {len(blob)}")
+    doc = {
+        "schema_version": TREE2_DRAFT_GATE_SCHEMA,
+        "feature_names": list(TREE2_DRAFT_GATE_FEATURES),
+        "expert_order": list(TREE2_DRAFT_EXPERT_ORDER),
+        "target_schema": target_schema,
+        "param_bytes": TREE2_DRAFT_PARAM_BYTES,
+        "payload_b64": base64.b64encode(blob).decode("ascii"),
+        "payload_sha256": hashlib.sha256(blob).hexdigest(),
+        "l2": l2_val,
+        "fit_rows": int(n),
+        "positives": [float(y[:, 0].sum()), float(y[:, 1].sum())],
+        "gradient_inf": grads,
+        "converged": bool(all_converged),
+        "stochastic_enabled_default": False,
+        "weights_f32": [[float(v) for v in row] for row in w_f32],
+    }
+    return validate_tree2_draft_gate_receipt(doc)
+
+
+def score_tree2_routed_draft(
+    gate_doc: Mapping[str, Any],
+    prefix_ids: Sequence[int] | np.ndarray,
+    *,
+    uni_successors: Mapping[Any, Sequence[tuple[int, float]]] | Sequence[tuple[int, float]] | None = None,
+    bi_successors: Mapping[Any, Sequence[tuple[int, float]]] | Sequence[tuple[int, float]] | None = None,
+    skip_successors: Mapping[Any, Sequence[tuple[int, float]]] | Sequence[tuple[int, float]] | None = None,
+    children: int = 2,
+    stop_token_ids: Sequence[int] = TREE2_STOP_TOKEN_IDS,
+    context_window: int = 32,
+    routed: bool = True,
+) -> dict[str, Any]:
+    """Score Wave-22 lane04 ``D2_routed`` (or fixed) TREE2 root siblings and continuation child."""
+    validated = validate_tree2_draft_gate_receipt(gate_doc)
+    w_f32 = np.frombuffer(base64.b64decode(validated["payload_b64"].encode("ascii"), validate=True), dtype="<f4").reshape(2, 16)
+    w_f64 = w_f32.astype(np.float64)
+
+    def _predict_pair(state: dict[str, Any]) -> tuple[float, float]:
+        feat = state["features"]
+        p_ptr = 0.0 if state["ptr_ids"][0] < 0 else float(_stable_sigmoid(np.array([float(feat @ w_f64[0])]))[0])
+        p_lex = 0.0 if state["lex_ids"][0] < 0 else float(_stable_sigmoid(np.array([float(feat @ w_f64[1])]))[0])
+        return p_ptr, p_lex
+
+    root_state = extract_tree2_draft_16f(
+        prefix_ids,
+        uni_successors=uni_successors,
+        bi_successors=bi_successors,
+        skip_successors=skip_successors,
+        context_window=context_window,
+    )
+    p_ptr, p_lex = _predict_pair(root_state)
+    ptr_ids = root_state["ptr_ids"]
+    lex_ids = root_state["lex_ids"]
+
+    if ptr_ids[0] < 0:
+        root_ids = lex_ids
+        root_weights = root_state["lex_weights"]
+        primary_expert = "lexical" if lex_ids[0] >= 0 else "none"
+    elif lex_ids[0] < 0:
+        root_ids = ptr_ids
+        root_weights = root_state["ptr_weights"]
+        primary_expert = "pointer"
+    else:
+        lex_first = bool(routed and (p_lex > p_ptr))
+        if lex_first:
+            root_ids = (lex_ids[0], ptr_ids[0])
+            root_weights = (p_lex, p_ptr)
+            primary_expert = "lexical"
+        else:
+            root_ids = (ptr_ids[0], lex_ids[0])
+            root_weights = (p_ptr, p_lex)
+            primary_expert = "pointer"
+
+    stops = {int(t) for t in stop_token_ids}
+    child_ids = [-1, -1]
+    base_prefix = [int(x) for x in (prefix_ids.tolist() if isinstance(prefix_ids, np.ndarray) else prefix_ids)]
+    for i in range(min(max(0, int(children)), 2)):
+        tok = root_ids[i]
+        if tok < 0 or tok in stops:
+            continue
+        ext_prefix = (base_prefix + [tok])[-context_window:]
+        u_state = extract_tree2_draft_16f(
+            ext_prefix,
+            uni_successors=uni_successors,
+            bi_successors=bi_successors,
+            skip_successors=skip_successors,
+            context_window=context_window,
+        )
+        cp_ptr, cp_lex = _predict_pair(u_state)
+        child_ids[i] = u_state["lex_ids"][0] if cp_lex > cp_ptr else u_state["ptr_ids"][0]
+
+    return {
+        "root_ids": root_ids,
+        "root_weights": root_weights,
+        "child_ids": (child_ids[0], child_ids[1]),
+        "confidence": (p_ptr, p_lex),
+        "primary_expert": primary_expert,
+        "routed": bool(routed),
+        "features": root_state["features"],
+    }
+
+
 def build_cplm_lex_activation_envelope(
     lex_receipt_sha256: str | None,
     richgate_fit_doc: Mapping[str, Any] | None = None,
     *,
     richgate_10f_noc3_doc: Mapping[str, Any] | None = None,
+    tree2_draft_doc: Mapping[str, Any] | None = None,
 ) -> str:
-    """Build bounded (<= 4096 B) compact JSON for ``orrery_cplm_lex_receipt_json`` metadata."""
+    """Build bounded (<= 8192 B) compact JSON for ``orrery_cplm_lex_receipt_json`` metadata."""
     norm_lex_sha: str | None = None
     if lex_receipt_sha256 is not None:
         if not isinstance(lex_receipt_sha256, str) or not _LOWER_SHA256_RE.fullmatch(lex_receipt_sha256):
@@ -4462,6 +4948,11 @@ def build_cplm_lex_activation_envelope(
         canonical_10f = json.dumps(gate_10f, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
         envelope["contextual_richgate_10f_noc3"] = gate_10f
         envelope["richgate_10f_noc3_sha256"] = hashlib.sha256(canonical_10f).hexdigest()
+    if tree2_draft_doc is not None:
+        validated_t2 = validate_tree2_draft_gate_receipt(tree2_draft_doc)
+        canonical_t2 = json.dumps(validated_t2, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        envelope["tree2_draft_gate"] = validated_t2
+        envelope["tree2_draft_sha256"] = hashlib.sha256(canonical_t2).hexdigest()
 
     encoded = json.dumps(envelope, sort_keys=True, separators=(",", ":"), allow_nan=False)
     if len(encoded.encode("utf-8")) > MAX_ACTIVATION_ENVELOPE_BYTES:
@@ -4883,112 +5374,324 @@ def evaluate_richgate_6f_metrics(
     }
 
 
+def _validate_strict_zip_bytes(raw: bytes, zf: zipfile.ZipFile, *, label: str) -> None:
+    """Enforce zero prepended bytes, empty archive comment, and EOCD ending exactly at EOF."""
+    if len(raw) < 22:
+        raise ValueError(f"{label} ZIP archive truncated ({len(raw)} bytes)")
+    if zf.comment != b"":
+        raise ValueError(f"{label} ZIP archive contains non-empty comment ({len(zf.comment)} bytes)")
+    if raw[-22:-18] != b"PK\x05\x06":
+        raise ValueError(f"{label} ZIP archive contains trailing bytes after EOCD or non-canonical EOCD")
+    (comment_len,) = struct.unpack_from("<H", raw, len(raw) - 2)
+    if comment_len != 0:
+        raise ValueError(f"{label} ZIP archive EOCD declares non-zero comment length ({comment_len})")
+    cd_size, cd_offset = struct.unpack_from("<II", raw, len(raw) - 10)
+    if cd_offset + cd_size != len(raw) - 22 or int(zf.start_dir) != cd_offset:
+        raise ValueError(f"{label} ZIP archive central directory layout is non-canonical")
+    members = zf.infolist()
+    if members:
+        first_offset = min(int(info.header_offset) for info in members)
+        if first_offset != 0 or raw[:4] != b"PK\x03\x04":
+            raise ValueError(f"{label} ZIP archive contains prepended bytes before first local file header")
+        # Enforce strict contiguous packing of local file headers + payloads (+ optional data descriptor)
+        # from offset 0 through cd_offset so zero polyglot gap bytes can hide between entries or before CD.
+        cursor = 0
+        for info in sorted(members, key=lambda m: int(m.header_offset)):
+            hdr_off = int(info.header_offset)
+            if hdr_off != cursor:
+                raise ValueError(
+                    f"{label} ZIP archive contains {hdr_off - cursor} polyglot gap bytes before {info.filename!r}"
+                )
+            if hdr_off + 30 > cd_offset or raw[hdr_off : hdr_off + 4] != b"PK\x03\x04":
+                raise ValueError(f"{label} ZIP archive has invalid local file header for {info.filename!r}")
+            (
+                lfh_sig,
+                _lfh_ver,
+                lfh_flags,
+                lfh_method,
+                _lfh_time,
+                _lfh_date,
+                lfh_crc,
+                lfh_csz,
+                lfh_usz,
+                fname_len,
+                extra_len,
+            ) = struct.unpack_from("<4s5H3I2H", raw, hdr_off)
+            if lfh_sig != b"PK\x03\x04":
+                raise ValueError(f"{label} ZIP archive has invalid local file header for {info.filename!r}")
+            if lfh_flags != int(info.flag_bits):
+                raise ValueError(
+                    f"{label} ZIP archive local/CD flag_bits mismatch for {info.filename!r}: "
+                    f"local={lfh_flags:#x} cd={int(info.flag_bits):#x}"
+                )
+            if lfh_method != int(info.compress_type):
+                raise ValueError(
+                    f"{label} ZIP archive local/CD method mismatch for {info.filename!r}: "
+                    f"local={lfh_method} cd={int(info.compress_type)}"
+                )
+            data_off = hdr_off + 30 + fname_len + extra_len
+            if data_off > cd_offset:
+                raise ValueError(
+                    f"{label} ZIP archive local header extra field for {info.filename!r} extends past central directory"
+                )
+            if (lfh_flags & 0x8) == 0:
+                if lfh_crc != (int(info.CRC) & 0xFFFFFFFF):
+                    raise ValueError(
+                        f"{label} ZIP archive local/CD CRC mismatch for {info.filename!r}"
+                    )
+                if lfh_csz == 0xFFFFFFFF or lfh_usz == 0xFFFFFFFF:
+                    # np.savez writes force_zip64=True LFH entries with 0xFFFFFFFF placeholders
+                    # and real 64-bit (uncompressed_size, compressed_size) in extra tag 0x0001.
+                    ex_pos = hdr_off + 30 + fname_len
+                    ex_end = data_off
+                    found_z64 = False
+                    while ex_pos + 4 <= ex_end:
+                        tag, sz = struct.unpack_from("<HH", raw, ex_pos)
+                        ex_pos += 4
+                        if ex_pos + sz > ex_end:
+                            raise ValueError(f"{label} ZIP archive truncated extra field for {info.filename!r}")
+                        if tag == 0x0001:
+                            need = (8 if lfh_usz == 0xFFFFFFFF else 0) + (8 if lfh_csz == 0xFFFFFFFF else 0)
+                            if sz < need:
+                                raise ValueError(f"{label} ZIP archive truncated ZIP64 extra field for {info.filename!r}")
+                            off = ex_pos
+                            z_usz = struct.unpack_from("<Q", raw, off)[0] if lfh_usz == 0xFFFFFFFF else lfh_usz
+                            if lfh_usz == 0xFFFFFFFF:
+                                off += 8
+                            z_csz = struct.unpack_from("<Q", raw, off)[0] if lfh_csz == 0xFFFFFFFF else lfh_csz
+                            if z_usz != int(info.file_size) or z_csz != int(info.compress_size):
+                                raise ValueError(
+                                    f"{label} ZIP archive local ZIP64/CD size mismatch for {info.filename!r}"
+                                )
+                            found_z64 = True
+                            break
+                        ex_pos += sz
+                    if not found_z64:
+                        raise ValueError(f"{label} ZIP archive missing ZIP64 extra field for {info.filename!r}")
+                elif lfh_csz != (int(info.compress_size) & 0xFFFFFFFF) or lfh_usz != (int(info.file_size) & 0xFFFFFFFF):
+                    raise ValueError(
+                        f"{label} ZIP archive local/CD metadata mismatch for {info.filename!r}"
+                    )
+            data_end = data_off + int(info.compress_size)
+            if data_end > cd_offset:
+                raise ValueError(f"{label} ZIP archive local entry {info.filename!r} extends past central directory")
+            cursor = data_end
+            if int(info.flag_bits) & 0x8:
+                if cursor + 16 <= cd_offset and raw[cursor : cursor + 4] == b"PK\x07\x08":
+                    dd_crc, dd_csz, dd_usz = struct.unpack_from("<III", raw, cursor + 4)
+                    cursor += 16
+                elif cursor + 12 <= cd_offset:
+                    dd_crc, dd_csz, dd_usz = struct.unpack_from("<III", raw, cursor)
+                    cursor += 12
+                else:
+                    raise ValueError(f"{label} ZIP archive truncated data descriptor for {info.filename!r}")
+                if (
+                    dd_crc != (int(info.CRC) & 0xFFFFFFFF)
+                    or dd_csz != (int(info.compress_size) & 0xFFFFFFFF)
+                    or dd_usz != (int(info.file_size) & 0xFFFFFFFF)
+                ):
+                    raise ValueError(f"{label} ZIP archive data descriptor mismatch for {info.filename!r}")
+        if cursor != cd_offset:
+            raise ValueError(
+                f"{label} ZIP archive contains {cd_offset - cursor} polyglot gap bytes before central directory"
+            )
+    elif cd_offset != 0:
+        raise ValueError(f"{label} empty ZIP archive contains prepended bytes before central directory")
+
+
+def _read_npy_member_strict(member_bytes: bytes, *, member_name: str, key: str, label: str, allow_bool_keys: frozenset[str], projected_f64_bytes: int) -> tuple[np.ndarray, int]:
+    """Read a single `.npy` v1/v2/v3 member (C or Fortran order) with zero trailing bytes allowed."""
+    bio_m = io.BytesIO(member_bytes)
+    ver = np.lib.format.read_magic(bio_m)
+    if ver == (1, 0):
+        shape, _fortran, dtype = np.lib.format.read_array_header_1_0(bio_m)
+    elif ver == (2, 0):
+        shape, _fortran, dtype = np.lib.format.read_array_header_2_0(bio_m)
+    elif ver == (3, 0):
+        raw_hlen = bio_m.read(4)
+        if len(raw_hlen) != 4:
+            raise ValueError(f"{label} member {member_name!r} truncated NPY v3.0 header length")
+        (hdr_len,) = struct.unpack("<I", raw_hlen)
+        if hdr_len == 0 or hdr_len > 65536:
+            raise ValueError(
+                f"{label} member {member_name!r} invalid NPY v3.0 header length {hdr_len}"
+            )
+        hdr_bytes = bio_m.read(hdr_len)
+        if len(hdr_bytes) != hdr_len:
+            raise ValueError(f"{label} member {member_name!r} truncated NPY v3.0 header")
+        try:
+            hdr_str = hdr_bytes.decode("utf-8")
+            hdr_dict = ast.literal_eval(hdr_str)
+        except (UnicodeDecodeError, SyntaxError, ValueError, TypeError, MemoryError, RecursionError) as exc:
+            raise ValueError(
+                f"{label} member {member_name!r} malformed NPY v3.0 header: {exc}"
+            ) from exc
+        if (
+            not isinstance(hdr_dict, dict)
+            or set(hdr_dict.keys()) != {"descr", "fortran_order", "shape"}
+            or type(hdr_dict["fortran_order"]) is not bool
+        ):
+            raise ValueError(f"{label} member {member_name!r} invalid NPY v3.0 header dict")
+        try:
+            dtype = np.lib.format.descr_to_dtype(hdr_dict["descr"])
+        except Exception as exc:
+            raise ValueError(
+                f"{label} member {member_name!r} invalid NPY v3.0 dtype descriptor: {exc}"
+            ) from exc
+        shape = hdr_dict["shape"]
+    else:
+        raise ValueError(f"{label} member {member_name!r} has unsupported .npy version {ver!r}")
+    if not isinstance(shape, tuple) or not all(type(d) is int and d >= 0 for d in shape):
+        raise ValueError(f"{label} member {member_name!r} has invalid shape {shape!r}")
+    if dtype.kind == "b":
+        if key not in allow_bool_keys:
+            raise ValueError(f"{label} continuous column {key!r} must not have bool dtype")
+    elif dtype.kind not in ("i", "u", "f"):
+        raise ValueError(f"{label} array {key!r} has non-numeric dtype {dtype}")
+    elem_count = math.prod(shape) if shape else 1
+    proj_bytes = int(elem_count) * 8
+    if projected_f64_bytes + proj_bytes > _MAX_RICHGATE_FEATURES_BYTES:
+        raise ValueError(
+            f"{label} projected float64 size ({projected_f64_bytes + proj_bytes} B) "
+            f"exceeds cap ({_MAX_RICHGATE_FEATURES_BYTES} B)"
+        )
+    bio_m.seek(0)
+    arr = np.lib.format.read_array(bio_m, allow_pickle=False)
+    trailing_pos = bio_m.tell()
+    if trailing_pos != len(member_bytes) or bio_m.read(1):
+        raise ValueError(
+            f"{label} member {member_name!r} contains {len(member_bytes) - trailing_pos} trailing bytes after NPY payload"
+        )
+    return np.asarray(arr, dtype=np.float64), projected_f64_bytes + proj_bytes
+
+
+def _load_npz_strict_no_mmap(raw: bytes, *, label: str, allow_bool_keys: frozenset[str]) -> dict[str, np.ndarray]:
+    """Load bounded `.npz` strictly enforcing ZIP/NPY zero-trailing-bytes canonicality and no pickle/mmap."""
+    arrays: dict[str, np.ndarray] = {}
+    seen_names: set[str] = set()
+    total_read = 0
+    projected_f64_bytes = 0
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw), mode="r") as zf:
+            _validate_strict_zip_bytes(raw, zf, label=label)
+            members = zf.infolist()
+            if len(members) > _MAX_RICHGATE_NPZ_MEMBERS:
+                raise ValueError(f"{label} contains too many archive members ({len(members)})")
+            for info in members:
+                if info.is_dir():
+                    raise ValueError(f"{label} contains unexpected directory member {info.filename!r}")
+                if info.flag_bits & 0x1:
+                    raise ValueError(f"{label} contains encrypted archive member {info.filename!r}")
+                if info.filename in seen_names:
+                    raise ValueError(f"{label} contains duplicate archive member {info.filename!r}")
+                seen_names.add(info.filename)
+                if not info.filename.endswith(".npy") or "/" in info.filename or "\\" in info.filename:
+                    raise ValueError(f"{label} contains invalid archive member {info.filename!r}")
+                key = info.filename[:-4]
+                if not key or key in arrays:
+                    raise ValueError(f"{label} contains empty or duplicate array key {key!r}")
+                with zf.open(info, mode="r") as member_fp:
+                    remaining = _MAX_RICHGATE_FEATURES_BYTES - total_read
+                    chunks: list[bytes] = []
+                    while True:
+                        buf = member_fp.read(min(65536, remaining + 1))
+                        if not buf:
+                            break
+                        total_read += len(buf)
+                        remaining -= len(buf)
+                        if total_read > _MAX_RICHGATE_FEATURES_BYTES:
+                            raise ValueError(
+                                f"{label} uncompressed stream exceeds cap ({_MAX_RICHGATE_FEATURES_BYTES} B)"
+                            )
+                        chunks.append(buf)
+                    member_bytes = b"".join(chunks)
+                if len(member_bytes) != int(info.file_size):
+                    raise ValueError(
+                        f"{label} member {info.filename!r} decompressed length {len(member_bytes)} != declared {info.file_size}"
+                    )
+                arr, projected_f64_bytes = _read_npy_member_strict(
+                    member_bytes,
+                    member_name=info.filename,
+                    key=key,
+                    label=label,
+                    allow_bool_keys=allow_bool_keys,
+                    projected_f64_bytes=projected_f64_bytes,
+                )
+                arrays[key] = arr
+    except ValueError:
+        raise
+    except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError) as exc:
+        raise ValueError(f"Invalid .npz archive in {label}: {exc}") from exc
+    return arrays
+
+
+def _parse_tree2_draft_dataset_bytes(raw: bytes, *, suffix: str, label: str) -> tuple[np.ndarray, np.ndarray]:
+    """Decode bounded `.npz` or `.jsonl` dataset for TREE2 draft gate fitting/eval (zero mmap)."""
+    low_suffix = suffix.lower()
+    if low_suffix == ".npz":
+        parsed = _load_npz_strict_no_mmap(raw, label=label, allow_bool_keys=frozenset({"labels"}))
+        if "features" not in parsed or "labels" not in parsed:
+            raise ValueError(f"{label} missing required 'features' and/or 'labels' arrays")
+        features = parsed["features"]
+        labels = parsed["labels"]
+    elif low_suffix in (".jsonl", ".ndjson"):
+        rows_x: list[list[float]] = []
+        rows_y: list[list[float]] = []
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"Non-UTF-8 content in {label}: {exc}") from exc
+        for lineno, line in enumerate(text.splitlines(), 1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                obj = json.loads(stripped)
+            except (json.JSONDecodeError, RecursionError) as exc:
+                raise ValueError(f"Invalid JSON at {label}:{lineno}: {exc}") from exc
+            if not isinstance(obj, dict):
+                raise ValueError(f"Expected JSON object at {label}:{lineno}")
+            fx = _require_finite_float_tuple(obj.get("features"), expected_len=16, label=f"row[{lineno}].features")
+            raw_lbl = obj.get("labels")
+            if not isinstance(raw_lbl, list) or len(raw_lbl) != 2:
+                raise ValueError(f"row[{lineno}].labels must be a length-2 list")
+            ly: list[float] = []
+            for j, v in enumerate(raw_lbl):
+                if isinstance(v, bool):
+                    ly.append(1.0 if v else 0.0)
+                else:
+                    fv = _require_strict_finite_float(v, label=f"row[{lineno}].labels[{j}]")
+                    if fv not in (0.0, 1.0):
+                        raise ValueError(f"row[{lineno}].labels[{j}] must be binary 0/1, got {fv!r}")
+                    ly.append(fv)
+            rows_x.append(list(fx))
+            rows_y.append(ly)
+            if len(rows_x) > _MAX_RICHGATE_ROWS:
+                raise ValueError(f"{label} exceeds maximum row count ({_MAX_RICHGATE_ROWS})")
+        if not rows_x:
+            raise ValueError(f"{label} contains zero rows")
+        features = np.asarray(rows_x, dtype=np.float64)
+        labels = np.asarray(rows_y, dtype=np.float64)
+    else:
+        raise ValueError(f"Unsupported tree2 draft dataset format {suffix!r} (expected .npz or .jsonl)")
+    if features.ndim != 2 or features.shape[1] != 16 or features.shape[0] == 0:
+        raise ValueError(f"{label} features must have shape (N>=1, 16), got {features.shape}")
+    if labels.ndim != 2 or labels.shape != (features.shape[0], 2):
+        raise ValueError(f"{label} labels must have shape ({features.shape[0]}, 2), got {labels.shape}")
+    if not bool(np.all(np.isfinite(features))) or not bool(np.all(np.isfinite(labels))):
+        raise ValueError(f"{label} contains non-finite values")
+    if not bool(np.all((labels == 0.0) | (labels == 1.0))):
+        raise ValueError(f"{label} labels must contain binary {{0, 1}} values only")
+    return features, labels
+
+
 def _parse_richgate_features_bytes(
     raw: bytes, *, suffix: str, label: str, expected_cols: int = 6
 ) -> dict[str, np.ndarray]:
-    """Decode bounded `.npz` (no pickle, no mmap, zip-bomb checked) or `.jsonl` richgate dataset."""
+    """Decode bounded `.npz` (no pickle, no mmap, zip-bomb & zero-trailing-bytes checked) or `.jsonl` richgate dataset."""
     low_suffix = suffix.lower()
     if low_suffix == ".npz":
-        arrays: dict[str, np.ndarray] = {}
-        seen_names: set[str] = set()
-        total_read = 0
-        projected_f64_bytes = 0
-        try:
-            with zipfile.ZipFile(io.BytesIO(raw), mode="r") as zf:
-                members = zf.infolist()
-                if len(members) > _MAX_RICHGATE_NPZ_MEMBERS:
-                    raise ValueError(f"{label} contains too many archive members ({len(members)})")
-                for info in members:
-                    if info.is_dir():
-                        raise ValueError(f"{label} contains unexpected directory member {info.filename!r}")
-                    if info.flag_bits & 0x1:
-                        raise ValueError(f"{label} contains encrypted archive member {info.filename!r}")
-                    if info.filename in seen_names:
-                        raise ValueError(f"{label} contains duplicate archive member {info.filename!r}")
-                    seen_names.add(info.filename)
-                    if not info.filename.endswith(".npy") or "/" in info.filename or "\\" in info.filename:
-                        raise ValueError(f"{label} contains invalid archive member {info.filename!r}")
-                    key = info.filename[:-4]
-                    if not key or key in arrays:
-                        raise ValueError(f"{label} contains empty or duplicate array key {key!r}")
-                    with zf.open(info, mode="r") as member_fp:
-                        remaining = _MAX_RICHGATE_FEATURES_BYTES - total_read
-                        chunks: list[bytes] = []
-                        while True:
-                            buf = member_fp.read(min(65536, remaining + 1))
-                            if not buf:
-                                break
-                            total_read += len(buf)
-                            remaining -= len(buf)
-                            if total_read > _MAX_RICHGATE_FEATURES_BYTES:
-                                raise ValueError(
-                                    f"{label} uncompressed stream exceeds cap ({_MAX_RICHGATE_FEATURES_BYTES} B)"
-                                )
-                            chunks.append(buf)
-                        member_bytes = b"".join(chunks)
-                    bio_m = io.BytesIO(member_bytes)
-                    ver = np.lib.format.read_magic(bio_m)
-                    if ver == (1, 0):
-                        shape, _fortran, dtype = np.lib.format.read_array_header_1_0(bio_m)
-                    elif ver == (2, 0):
-                        shape, _fortran, dtype = np.lib.format.read_array_header_2_0(bio_m)
-                    elif ver == (3, 0):
-                        raw_hlen = bio_m.read(4)
-                        if len(raw_hlen) != 4:
-                            raise ValueError(f"{label} member {info.filename!r} truncated NPY v3.0 header length")
-                        (hdr_len,) = struct.unpack("<I", raw_hlen)
-                        if hdr_len == 0 or hdr_len > 65536:
-                            raise ValueError(
-                                f"{label} member {info.filename!r} invalid NPY v3.0 header length {hdr_len}"
-                            )
-                        hdr_bytes = bio_m.read(hdr_len)
-                        if len(hdr_bytes) != hdr_len:
-                            raise ValueError(f"{label} member {info.filename!r} truncated NPY v3.0 header")
-                        try:
-                            hdr_str = hdr_bytes.decode("utf-8")
-                            hdr_dict = ast.literal_eval(hdr_str)
-                        except (UnicodeDecodeError, SyntaxError, ValueError, TypeError, MemoryError) as exc:
-                            raise ValueError(
-                                f"{label} member {info.filename!r} malformed NPY v3.0 header: {exc}"
-                            ) from exc
-                        if (
-                            not isinstance(hdr_dict, dict)
-                            or set(hdr_dict.keys()) != {"descr", "fortran_order", "shape"}
-                            or type(hdr_dict["fortran_order"]) is not bool
-                        ):
-                            raise ValueError(f"{label} member {info.filename!r} invalid NPY v3.0 header dict")
-                        try:
-                            dtype = np.lib.format.descr_to_dtype(hdr_dict["descr"])
-                        except Exception as exc:
-                            raise ValueError(
-                                f"{label} member {info.filename!r} invalid NPY v3.0 dtype descriptor: {exc}"
-                            ) from exc
-                        shape = hdr_dict["shape"]
-                    else:
-                        raise ValueError(f"{label} member {info.filename!r} has unsupported .npy version {ver!r}")
-                    if not isinstance(shape, tuple) or not all(type(d) is int and d >= 0 for d in shape):
-                        raise ValueError(f"{label} member {info.filename!r} has invalid shape {shape!r}")
-                    if dtype.kind == "b":
-                        if key not in _RICHGATE_BOOL_COLS:
-                            raise ValueError(f"{label} continuous column {key!r} must not have bool dtype")
-                    elif dtype.kind not in ("i", "u", "f"):
-                        raise ValueError(f"{label} array {key!r} has non-numeric dtype {dtype}")
-                    elem_count = math.prod(shape) if shape else 1
-                    proj_bytes = int(elem_count) * 8
-                    if projected_f64_bytes + proj_bytes > _MAX_RICHGATE_FEATURES_BYTES:
-                        raise ValueError(
-                            f"{label} projected float64 size ({projected_f64_bytes + proj_bytes} B) "
-                            f"exceeds cap ({_MAX_RICHGATE_FEATURES_BYTES} B)"
-                        )
-                    bio_m.seek(0)
-                    arr = np.lib.format.read_array(bio_m, allow_pickle=False)
-                    projected_f64_bytes += proj_bytes
-                    arrays[key] = np.asarray(arr, dtype=np.float64)
-        except ValueError:
-            raise
-        except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError) as exc:
-            raise ValueError(f"Invalid .npz archive in {label}: {exc}") from exc
-        parsed = arrays
+        parsed = _load_npz_strict_no_mmap(raw, label=label, allow_bool_keys=_RICHGATE_BOOL_COLS)
     elif low_suffix in (".jsonl", ".ndjson"):
         rows: list[dict[str, Any]] = []
         try:
@@ -5001,7 +5704,7 @@ def _parse_richgate_features_bytes(
                 continue
             try:
                 obj = json.loads(stripped)
-            except json.JSONDecodeError as exc:
+            except (json.JSONDecodeError, RecursionError) as exc:
                 raise ValueError(f"Invalid JSON at {label}:{lineno}: {exc}") from exc
             if not isinstance(obj, dict):
                 raise ValueError(f"Expected JSON object at {label}:{lineno}")
@@ -5123,10 +5826,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=Path,
         help="Evaluate a calibrated contextual_richgate_6f_v1 receipt on .npz or .jsonl features (zero mmap)",
     )
+    group.add_argument(
+        "--fit-tree2-draft-gate",
+        type=Path,
+        help="Fit Wave-22 lane04 D2_routed 128-byte 2-head TREE2 draft gate from .npz or .jsonl features (zero mmap)",
+    )
+    group.add_argument(
+        "--eval-tree2-draft-gate",
+        type=Path,
+        help="Evaluate a calibrated cplm_tree2_draft_gate_2x16_v1 receipt on .npz or .jsonl features (zero mmap)",
+    )
     parser.add_argument("--output", type=Path, default=None, help="Output path for --archive-csr / --unarchive-csr")
     parser.add_argument("--level", type=int, default=6, help="zlib compression level [0..9] for --archive-csr")
     parser.add_argument("--richgate-out", type=Path, default=None, help="Output receipt JSON path for --fit-richgate-6f")
     parser.add_argument("--richgate-in", type=Path, default=None, help="Input receipt JSON path for --eval-richgate-6f")
+    parser.add_argument("--tree2-out", type=Path, default=None, help="Output receipt JSON path for --fit-tree2-draft-gate")
+    parser.add_argument("--tree2-in", type=Path, default=None, help="Input receipt JSON path for --eval-tree2-draft-gate")
+    parser.add_argument("--tree2-l2", type=float, default=DEFAULT_TREE2_DRAFT_L2, help="L2 penalty on non-bias TREE2 draft gate weights")
+    parser.add_argument(
+        "--target-schema",
+        type=str,
+        default=CONTEXTUAL_RICHGATE_10F_NOC3_SCHEMA,
+        help="Target verifier schema identifier recorded in TREE2 draft gate receipts",
+    )
     parser.add_argument("--l2", type=float, default=DEFAULT_RICHGATE_L2, help="L2 penalty on non-intercept richgate weights")
     parser.add_argument(
         "--gate-arch",
@@ -5640,6 +6362,168 @@ def main(argv: Sequence[str] | None = None) -> int:
             "richgate_path": rg_real,
             "schema_version": eval_gate.schema_version,
             "metrics": eval_metrics,
+        }
+    elif args.fit_tree2_draft_gate is not None:
+        if args.tree2_out is None:
+            parser.error("--tree2-out is required with --fit-tree2-draft-gate")
+        in_path = Path(args.fit_tree2_draft_gate)
+        out_path = Path(args.tree2_out)
+        _assert_no_symlink_or_reparse_chain(in_path, label="tree2 draft features input", allowed_root=root_real)
+        _assert_no_symlink_or_reparse_chain(out_path, label="tree2 draft receipt output", allowed_root=root_real)
+        in_real = os.path.realpath(str(in_path))
+        out_real = os.path.realpath(str(out_path))
+        if not in_real.startswith(root_pfx) or not os.path.normcase(in_real).startswith(root_pfx_nc):
+            raise ValueError(f"tree2 draft features path resolves outside {root_real}: {in_path}")
+        if not out_real.startswith(root_pfx) or not os.path.normcase(out_real).startswith(root_pfx_nc):
+            raise ValueError(f"tree2 draft receipt output path resolves outside {root_real}: {out_path}")
+        if os.path.normcase(in_real) == os.path.normcase(out_real):
+            raise ValueError("Refusing in-place --fit-tree2-draft-gate overwrite of input file")
+
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(in_real, flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"tree2 draft features input is not a regular file: {in_path}")
+            file_size = int(st.st_size)
+            if file_size > _MAX_RICHGATE_FEATURES_BYTES:
+                raise ValueError(
+                    f"tree2 draft features ({file_size} bytes) exceeds max ({_MAX_RICHGATE_FEATURES_BYTES})"
+                )
+            with os.fdopen(fd, "rb", closefd=False) as fh:
+                raw_feat = fh.read(file_size + 1)
+            if len(raw_feat) != file_size:
+                raise ValueError(f"tree2 draft features size changed during read: {in_path}")
+        finally:
+            os.close(fd)
+
+        x_feat, y_lbl = _parse_tree2_draft_dataset_bytes(raw_feat, suffix=in_path.suffix, label=str(in_path))
+        gate_doc = fit_tree2_draft_gate(
+            x_feat,
+            y_lbl,
+            target_schema=args.target_schema,
+            l2=args.tree2_l2,
+        )
+        gate_bytes = (json.dumps(gate_doc, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+        out_parent_real = os.path.realpath(os.path.dirname(out_real))
+        if out_parent_real != root_real and (
+            not out_parent_real.startswith(root_pfx) or not os.path.normcase(out_parent_real).startswith(root_pfx_nc)
+        ):
+            raise ValueError(f"tree2 draft receipt parent resolves outside {root_real}")
+        os.makedirs(out_parent_real, exist_ok=True)
+        validated_tmp_real = None
+        try:
+            tfd, tmp_path = tempfile.mkstemp(prefix=".tree2draft_", suffix=".tmp", dir=out_parent_real)
+            tmp_real = os.path.realpath(tmp_path)
+            if not tmp_real.startswith(root_pfx) or not os.path.normcase(tmp_real).startswith(root_pfx_nc):
+                os.close(tfd)
+                raise ValueError(f"Temp tree2 draft receipt path escapes {root_real}")
+            validated_tmp_real = tmp_real
+            with os.fdopen(tfd, "wb") as tfh:
+                tfh.write(gate_bytes)
+                tfh.flush()
+                os.fsync(tfh.fileno())
+            os.replace(validated_tmp_real, out_real)
+            validated_tmp_real = None
+        finally:
+            if validated_tmp_real is not None and os.path.exists(validated_tmp_real):
+                try:
+                    os.unlink(validated_tmp_real)
+                except OSError:
+                    pass
+        receipt = {
+            "kind": "fit_tree2_draft_gate",
+            "input_path": in_real,
+            "output_path": out_real,
+            "input_bytes": len(raw_feat),
+            "output_bytes": len(gate_bytes),
+            "output_sha256": hashlib.sha256(gate_bytes).hexdigest(),
+            "tree2_draft_gate": gate_doc,
+        }
+    elif args.eval_tree2_draft_gate is not None:
+        if args.tree2_in is None:
+            parser.error("--tree2-in is required with --eval-tree2-draft-gate")
+        feat_path = Path(args.eval_tree2_draft_gate)
+        t2_path = Path(args.tree2_in)
+        _assert_no_symlink_or_reparse_chain(feat_path, label="tree2 eval features", allowed_root=root_real)
+        _assert_no_symlink_or_reparse_chain(t2_path, label="tree2 draft receipt input", allowed_root=root_real)
+        feat_real = os.path.realpath(str(feat_path))
+        t2_real = os.path.realpath(str(t2_path))
+        if not feat_real.startswith(root_pfx) or not os.path.normcase(feat_real).startswith(root_pfx_nc):
+            raise ValueError(f"tree2 eval features path resolves outside {root_real}: {feat_path}")
+        if not t2_real.startswith(root_pfx) or not os.path.normcase(t2_real).startswith(root_pfx_nc):
+            raise ValueError(f"tree2 draft receipt input path resolves outside {root_real}: {t2_path}")
+
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd_f = os.open(feat_real, flags)
+        try:
+            st_f = os.fstat(fd_f)
+            if not stat.S_ISREG(st_f.st_mode):
+                raise ValueError(f"tree2 eval features is not a regular file: {feat_path}")
+            f_size = int(st_f.st_size)
+            if f_size > _MAX_RICHGATE_FEATURES_BYTES:
+                raise ValueError(
+                    f"tree2 eval features ({f_size} bytes) exceeds max ({_MAX_RICHGATE_FEATURES_BYTES})"
+                )
+            with os.fdopen(fd_f, "rb", closefd=False) as fh_f:
+                raw_feat = fh_f.read(f_size + 1)
+            if len(raw_feat) != f_size:
+                raise ValueError(f"tree2 eval features size changed during read: {feat_path}")
+        finally:
+            os.close(fd_f)
+
+        fd_r = os.open(t2_real, flags)
+        try:
+            st_r = os.fstat(fd_r)
+            if not stat.S_ISREG(st_r.st_mode):
+                raise ValueError(f"tree2 draft receipt is not a regular file: {t2_path}")
+            r_size = int(st_r.st_size)
+            if r_size > _MAX_RICHGATE_RECEIPT_BYTES:
+                raise ValueError(
+                    f"tree2 draft receipt ({r_size} bytes) exceeds max ({_MAX_RICHGATE_RECEIPT_BYTES})"
+                )
+            with os.fdopen(fd_r, "rb", closefd=False) as fh_r:
+                raw_t2 = fh_r.read(r_size + 1)
+            if len(raw_t2) != r_size:
+                raise ValueError(f"tree2 draft receipt size changed during read: {t2_path}")
+        finally:
+            os.close(fd_r)
+
+        try:
+            t2_doc = json.loads(raw_t2.decode("utf-8"))
+        except Exception as exc:
+            raise ValueError(f"Corrupt JSON in tree2 draft receipt {t2_path}: {exc}") from exc
+        validated_t2 = validate_tree2_draft_gate_receipt(t2_doc)
+        w_f32 = np.frombuffer(
+            base64.b64decode(validated_t2["payload_b64"].encode("ascii"), validate=True),
+            dtype="<f4",
+        ).reshape(2, 16)
+        x_feat, y_lbl = _parse_tree2_draft_dataset_bytes(raw_feat, suffix=feat_path.suffix, label=str(feat_path))
+        if not bool(np.allclose(x_feat[:, 0], 1.0, atol=1e-12, rtol=0.0)):
+            raise ValueError("tree2 eval features column 0 (bias) must be identically 1.0")
+        probs = np.column_stack([_stable_sigmoid(x_feat @ w_f32[0].astype(np.float64)), _stable_sigmoid(x_feat @ w_f32[1].astype(np.float64))])
+        brier = np.mean((probs - y_lbl) ** 2, axis=0)
+        choose_lex = probs[:, 1] > probs[:, 0]
+        routed_hits = np.where(choose_lex, y_lbl[:, 1], y_lbl[:, 0])
+        receipt = {
+            "kind": "eval_tree2_draft_gate",
+            "features_path": feat_real,
+            "tree2_receipt_path": t2_real,
+            "schema_version": validated_t2["schema_version"],
+            "target_schema": validated_t2["target_schema"],
+            "payload_sha256": validated_t2["payload_sha256"],
+            "param_bytes": TREE2_DRAFT_PARAM_BYTES,
+            "metrics": {
+                "n_rows": int(x_feat.shape[0]),
+                "pred_pointer_mean": float(np.mean(probs[:, 0])),
+                "pred_lexical_mean": float(np.mean(probs[:, 1])),
+                "actual_pointer_mean": float(np.mean(y_lbl[:, 0])),
+                "actual_lexical_mean": float(np.mean(y_lbl[:, 1])),
+                "brier_pointer": float(brier[0]),
+                "brier_lexical": float(brier[1]),
+                "routed_lexical_fraction": float(np.mean(choose_lex)),
+                "routed_first_hit_rate": float(np.mean(routed_hits)),
+            },
         }
     print(json.dumps(receipt, indent=2, sort_keys=True, allow_nan=False))
     return 0

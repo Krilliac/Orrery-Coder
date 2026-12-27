@@ -373,16 +373,41 @@ def _check_generation_name(name: Any) -> str:
 # reading a published family
 # --------------------------------------------------------------------------------------------------------------
 def current_generation(family_dir: Path | str) -> Path:
-    """The generation directory CURRENT.json points to, after checking the pointer's manifest digest."""
-    ptr = Path(family_dir) / POINTER_NAME
-    if not ptr.is_file():
+    """The generation directory CURRENT.json points to, after checking symlink/reparse and manifest digest."""
+    fam_dir = Path(family_dir)
+    _assert_no_link_or_reparse_chain(fam_dir, label="family_dir", allowed_root=str(fam_dir))
+    fam_real = os.path.realpath(str(fam_dir))
+    fam_pfx = fam_real if fam_real.endswith(os.sep) else (fam_real + os.sep)
+    fam_pfx_nc = os.path.normcase(fam_pfx)
+    ptr = fam_dir / POINTER_NAME
+    ptr_abs = os.path.realpath(_assert_no_link_or_reparse_chain(ptr, label=POINTER_NAME, allowed_root=fam_real))
+    if not ptr_abs.startswith(fam_pfx) or not os.path.normcase(ptr_abs).startswith(fam_pfx_nc):
+        raise ShardWriterError(f"{POINTER_NAME} escapes {fam_real}")
+    if not os.path.lexists(ptr_abs):
         raise ShardWriterError(f"{family_dir} has no {POINTER_NAME} (nothing published)")
-    data = json.loads(ptr.read_text(encoding="utf-8"))
-    gen = Path(family_dir) / GENERATIONS_DIR / _check_generation_name(data.get("generation"))
+    raw_ptr = _read_confined_regular_bytes(Path(ptr_abs), label=POINTER_NAME, allowed_root=fam_dir)
+    try:
+        data = json.loads(raw_ptr.decode("utf-8"))
+    except Exception as exc:
+        raise ShardWriterError(f"malformed {POINTER_NAME} in {family_dir}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ShardWriterError(f"{POINTER_NAME} must be a JSON object")
+    raw_gen = data.get("generation")
+    if not isinstance(raw_gen, str) or not raw_gen.strip():
+        raise ShardWriterError(f"{POINTER_NAME} missing valid non-empty string 'generation'")
+    gen_name = _check_generation_name(raw_gen)
+    gens_root = fam_dir / GENERATIONS_DIR
+    _assert_no_link_or_reparse_chain(gens_root, label="generations directory", allowed_root=fam_real)
+    gen = gens_root / gen_name
+    _assert_no_link_or_reparse_chain(gen, label="generation directory", allowed_root=fam_real)
     mp = gen / "manifest.json"
-    if not mp.is_file():
+    mp_abs = os.path.realpath(_assert_no_link_or_reparse_chain(mp, label="manifest.json", allowed_root=fam_real))
+    if not mp_abs.startswith(fam_pfx) or not os.path.normcase(mp_abs).startswith(fam_pfx_nc):
+        raise ShardWriterError(f"manifest.json escapes {fam_real}")
+    if not os.path.lexists(mp_abs):
         raise ShardWriterError(f"{ptr} names generation {gen.name!r}, which has no manifest.json")
-    if _file_sha256(mp) != data.get("manifest_sha256"):
+    raw_mp = _read_confined_regular_bytes(Path(mp_abs), label="manifest.json", allowed_root=fam_dir)
+    if hashlib.sha256(raw_mp).hexdigest() != data.get("manifest_sha256"):
         raise ShardWriterError(f"{gen.name}/manifest.json does not match the manifest_sha256 recorded in {POINTER_NAME}")
     return gen
 
@@ -419,13 +444,26 @@ def publish_generation(family_dir: Path | str, name: str, *, family: str) -> Pat
 
     Re-checks the generation's manifest, runs ``verify_manifest`` (every shard digest) and the doc_meta sidecars first,
     and refuses a manifest whose ``family`` is not ``family``."""
-    family_dir = Path(family_dir)
-    gen = family_dir / GENERATIONS_DIR / _check_generation_name(name)
+    fam_dir = Path(family_dir)
+    _assert_no_link_or_reparse_chain(fam_dir, label="family_dir", allowed_root=str(fam_dir))
+    fam_real = os.path.realpath(str(fam_dir))
+    fam_pfx = fam_real if fam_real.endswith(os.sep) else (fam_real + os.sep)
+    fam_pfx_nc = os.path.normcase(fam_pfx)
+    gen_name = _check_generation_name(name)
+    gens_root = fam_dir / GENERATIONS_DIR
+    _assert_no_link_or_reparse_chain(gens_root, label="generations directory", allowed_root=fam_real)
+    gen = gens_root / gen_name
+    _assert_no_link_or_reparse_chain(gen, label="generation directory", allowed_root=fam_real)
     mp = gen / "manifest.json"
-    if not mp.is_file():
+    mp_abs = os.path.realpath(_assert_no_link_or_reparse_chain(mp, label="manifest.json", allowed_root=fam_real))
+    if not mp_abs.startswith(fam_pfx) or not os.path.normcase(mp_abs).startswith(fam_pfx_nc):
+        raise ShardWriterError(f"manifest.json escapes {fam_real}")
+    if not os.path.lexists(mp_abs):
         raise ShardWriterError(f"generation {name!r} does not exist under {family_dir}")
-    _verify_generation_dir(gen, family=family)
-    _write_pointer(family_dir, name, _file_sha256(mp))
+    with _family_publish_lock(fam_dir):
+        _verify_generation_dir(gen, family=family)
+        raw_mp = _read_confined_regular_bytes(Path(mp_abs), label="manifest.json", allowed_root=fam_dir)
+        _write_pointer(fam_dir, gen_name, hashlib.sha256(raw_mp).hexdigest())
     return gen
 
 
@@ -459,22 +497,34 @@ def publish_staging(family_dir: Path | str, staging_name: str, name: Optional[st
         require_plain_shard_name(staging_name, Path("staging"))
     except ValueError as exc:
         raise ShardWriterError(f"invalid staging directory name {staging_name!r}: {exc}") from exc
+    fam_real = os.path.realpath(str(family_dir))
+    fam_pfx = fam_real if fam_real.endswith(os.sep) else (fam_real + os.sep)
+    fam_pfx_nc = os.path.normcase(fam_pfx)
     staging = family_dir / staging_name
+    _assert_no_link_or_reparse_chain(staging, label="staging directory", allowed_root=fam_real)
     mp = staging / "manifest.json"
-    if not mp.is_file():
+    mp_abs = os.path.realpath(_assert_no_link_or_reparse_chain(mp, label="manifest.json", allowed_root=fam_real))
+    if not mp_abs.startswith(fam_pfx) or not os.path.normcase(mp_abs).startswith(fam_pfx_nc):
+        raise ShardWriterError(f"manifest.json escapes {fam_real}")
+    if not os.path.lexists(mp_abs):
         raise ShardWriterError(f"{staging_name} under {family_dir} has no manifest.json (not a finished build)")
-    _verify_generation_dir(staging, family=family)
-    manifest_sha = _file_sha256(mp)
-    name = _check_generation_name(name) if name is not None else f"gen-{manifest_sha[:16]}"
-    gens = family_dir / GENERATIONS_DIR
-    gens.mkdir(exist_ok=True)
-    target = gens / name
-    if target.exists():
-        raise ShardWriterError(f"generation {name!r} already exists; {staging_name} was left in place")
-    _rename_with_retry(staging, target)
-    _strip_resume_files(target)
-    _fsync_dir(gens)
-    _write_pointer(family_dir, name, manifest_sha)
+    with _family_publish_lock(family_dir):
+        _verify_generation_dir(staging, family=family)
+        manifest_sha = hashlib.sha256(_read_confined_regular_bytes(Path(mp_abs), label="manifest.json", allowed_root=family_dir)).hexdigest()
+        name = _check_generation_name(name) if name is not None else f"gen-{manifest_sha[:16]}"
+        gens = family_dir / GENERATIONS_DIR
+        gens_real = os.path.realpath(_assert_no_link_or_reparse_chain(gens, label="generations directory", allowed_root=fam_real))
+        if not gens_real.startswith(fam_pfx) or not os.path.normcase(gens_real).startswith(fam_pfx_nc):
+            raise ShardWriterError(f"generations directory escapes {fam_real}")
+        os.makedirs(gens_real, exist_ok=True)
+        gens = Path(gens_real)
+        target = gens / name
+        if target.exists():
+            raise ShardWriterError(f"generation {name!r} already exists; {staging_name} was left in place")
+        _rename_with_retry(staging, target)
+        _strip_resume_files(target)
+        _fsync_dir(gens)
+        _write_pointer(family_dir, name, manifest_sha)
     return target
 
 
@@ -500,14 +550,18 @@ def _check_doc_meta(gen: Path, info: Mapping[str, Any]) -> Path:
 
 
 def find_documents(family_dir: Path | str, *, ids: Optional[Iterable[str]] = None,
-                   licences: Optional[Iterable[str]] = None, generation: Optional[Path | str] = None) -> list[dict[str, Any]]:
+                   licences: Optional[Iterable[str]] = None, generation: Optional[Path | str] = None,
+                   max_results: Optional[int] = None) -> list[dict[str, Any]]:
     """doc_meta rows (dicts, including the shard file name) whose id is in ``ids`` OR licence is in ``licences``.
 
     With neither argument nothing matches.  Uses the current generation unless ``generation`` is given.  Each sidecar's
-    sha256 and row count are verified before it is read."""
+    sha256 and row count are verified before it is read.  When ``max_results`` is given, stops collecting once that
+    many matching rows are gathered so broad licence queries stay bounded."""
     import pyarrow.compute as pc
     import pyarrow.parquet as pq
 
+    if max_results is not None and (isinstance(max_results, bool) or not isinstance(max_results, int) or max_results < 1):
+        raise ShardWriterError(f"max_results must be a positive integer, got {max_results!r}")
     gen = Path(generation) if generation is not None else current_generation(family_dir)
     want_ids = set(ids) if ids is not None else set()
     want_lic = set(licences) if licences is not None else set()
@@ -523,7 +577,16 @@ def find_documents(family_dir: Path | str, *, ids: Optional[Iterable[str]] = Non
         if want_lic:
             m2 = pc.is_in(table["licence"], value_set=_arrow_strings(want_lic))
             mask = m2 if mask is None else pc.or_(mask, m2)
-        out.extend(table.filter(mask).to_pylist())
+        rows = table.filter(mask).to_pylist()
+        if max_results is not None:
+            remaining = max_results - len(out)
+            if remaining <= 0:
+                break
+            out.extend(rows[:remaining])
+            if len(out) >= max_results:
+                break
+        else:
+            out.extend(rows)
     return out
 
 
@@ -1264,3 +1327,420 @@ class FamilyShardWriter:
                 f"is kept in {self.staging}: inspect or remove {target}, then finish with {self._staging_call()} (or "
                 f"pass a new name as the third argument); do not run remove_stale_staging before that")
         shutil.rmtree(self.staging)  # byte-identical manifest + verified shards = the same content
+
+
+# --------------------------------------------------------------------------------------------------------------
+# recovery & provenance CLI (Orphans #1 publish_generation, #4 find_documents)
+# --------------------------------------------------------------------------------------------------------------
+_MAX_QUERY_TERMS = 256
+_DEFAULT_MAX_RESULTS = 256
+_HARD_MAX_RESULTS = 4096
+_MAX_METADATA_JSON_BYTES = 16 * 1024 * 1024
+_MAX_RECEIPT_BYTES = 4 * 1024 * 1024
+_PUBLISH_LOCK_NAME = ".publish.lock"
+
+
+def _assert_not_link_or_reparse(path: Path, *, label: str) -> None:
+    import stat as _stat
+
+    if not os.path.lexists(path):
+        return
+    st = os.lstat(path)
+    reparse_flag = int(getattr(_stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400))
+    if _stat.S_ISLNK(st.st_mode) or bool(int(getattr(st, "st_file_attributes", 0) or 0) & reparse_flag):
+        raise ShardWriterError(f"refusing symlink/reparse {label}: {path}")
+
+
+def _assert_no_link_or_reparse_chain(raw_path: Path, *, label: str, allowed_root: str) -> str:
+    """Enforce lexical confinement inside ``allowed_root`` before ``os.lstat``, then walk relative ancestors."""
+    raw_str = str(raw_path)
+    if "\x00" in raw_str:
+        raise ShardWriterError(f"unsafe NUL byte in {label}: {raw_path!r}")
+    root_real = os.path.realpath(allowed_root)
+    root_pfx = root_real if root_real.endswith(os.sep) else (root_real + os.sep)
+    root_nc = os.path.normcase(root_real)
+    root_pfx_nc = os.path.normcase(root_pfx)
+    cand_abs = os.path.abspath(raw_str)
+    cand_nc = os.path.normcase(cand_abs)
+    if cand_nc != root_nc and not cand_nc.startswith(root_pfx_nc):
+        raise ShardWriterError(f"{label} escapes allowed_root {root_real}: {raw_path}")
+    _assert_not_link_or_reparse(Path(root_real), label=label)
+    rel = os.path.relpath(cand_abs, root_real)
+    if rel not in ("", "."):
+        cur = root_real
+        for part in Path(rel).parts:
+            if part in ("", "."):
+                continue
+            if part == "..":
+                raise ShardWriterError(f"{label} contains traversal outside {root_real}: {raw_path}")
+            cur = os.path.join(cur, part)
+            cur_abs = os.path.abspath(cur)
+            if not cur_abs.startswith(root_pfx) or not os.path.normcase(cur_abs).startswith(root_pfx_nc):
+                raise ShardWriterError(f"{label} escapes allowed_root {root_real}: {raw_path}")
+            _assert_not_link_or_reparse(Path(cur_abs), label=label)
+    cand_real = os.path.realpath(cand_abs)
+    cand_real_nc = os.path.normcase(cand_real)
+    if (cand_real != root_real and not cand_real.startswith(root_pfx)) or (
+        cand_real_nc != root_nc and not cand_real_nc.startswith(root_pfx_nc)
+    ):
+        raise ShardWriterError(f"{label} resolves outside allowed_root {root_real}: {raw_path}")
+    return cand_real
+
+
+def _read_confined_regular_bytes(
+    path: Path, *, label: str, allowed_root: Path, max_bytes: int = _MAX_METADATA_JSON_BYTES
+) -> bytes:
+    """Open regular file without following symlinks/reparse points and read bounded bytes."""
+    import stat as _stat
+
+    root_real = os.path.realpath(str(allowed_root))
+    root_pfx = root_real if root_real.endswith(os.sep) else (root_real + os.sep)
+    root_pfx_nc = os.path.normcase(root_pfx)
+    file_real = os.path.realpath(_assert_no_link_or_reparse_chain(path, label=label, allowed_root=root_real))
+    if not file_real.startswith(root_pfx) or not os.path.normcase(file_real).startswith(root_pfx_nc):
+        raise ShardWriterError(f"{label} escapes allowed_root {root_real}: {path}")
+    lstat_st = os.lstat(file_real)
+    if not _stat.S_ISREG(lstat_st.st_mode):
+        raise ShardWriterError(f"{label} is not a regular file: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(file_real, flags)
+    try:
+        st = os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode):
+            raise ShardWriterError(f"{label} is not a regular file: {path}")
+        if (st.st_dev, st.st_ino) != (lstat_st.st_dev, lstat_st.st_ino):
+            raise ShardWriterError(f"{label} changed during open: {path}")
+        if int(st.st_size) > max_bytes:
+            raise ShardWriterError(f"{label} exceeds {max_bytes} byte cap: {path}")
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            data = fh.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ShardWriterError(f"{label} exceeds {max_bytes} byte cap: {path}")
+        return data
+    finally:
+        os.close(fd)
+
+
+def _resolve_confined_family_dir(family_dir: Path, *, allowed_root: Optional[Path] = None) -> Path:
+    root_str = os.path.realpath(str(allowed_root) if allowed_root is not None else str(family_dir))
+    root_pfx = root_str if root_str.endswith(os.sep) else (root_str + os.sep)
+    root_nc = os.path.normcase(root_str)
+    root_pfx_nc = os.path.normcase(root_pfx)
+    fam_real_s = _assert_no_link_or_reparse_chain(family_dir, label="family_dir", allowed_root=root_str)
+    if (fam_real_s != root_str and not fam_real_s.startswith(root_pfx)) or (
+        os.path.normcase(fam_real_s) != root_nc and not os.path.normcase(fam_real_s).startswith(root_pfx_nc)
+    ):
+        raise ShardWriterError(f"family_dir {family_dir} escapes allowed_root {root_str}")
+    fam_real = Path(fam_real_s)
+    if not fam_real.is_dir():
+        raise ShardWriterError(f"family_dir does not exist or is not a directory: {family_dir}")
+    return fam_real
+
+
+def _resolve_confined_generation(family_dir: Path, gen_dir_or_id: str) -> tuple[str, Path]:
+    fam_real = os.path.realpath(str(family_dir))
+    gens_root = Path(fam_real) / GENERATIONS_DIR
+    gens_real_s = _assert_no_link_or_reparse_chain(gens_root, label="generations directory", allowed_root=fam_real)
+    gens_pfx = gens_real_s if gens_real_s.endswith(os.sep) else (gens_real_s + os.sep)
+    gens_pfx_nc = os.path.normcase(gens_pfx)
+    raw_arg = str(gen_dir_or_id)
+    if any(ch in raw_arg for ch in ("/", "\\", os.sep)) or (os.altsep and os.altsep in raw_arg):
+        cand = Path(raw_arg)
+        cand_real_s = _assert_no_link_or_reparse_chain(cand, label="generation path", allowed_root=gens_real_s)
+        if not cand_real_s.startswith(gens_pfx) or not os.path.normcase(cand_real_s).startswith(gens_pfx_nc):
+            raise ShardWriterError(f"generation path {gen_dir_or_id!r} escapes {gens_real_s}")
+        if os.path.normcase(os.path.dirname(cand_real_s)) != os.path.normcase(gens_real_s):
+            raise ShardWriterError(f"generation path {gen_dir_or_id!r} must be a direct child of {gens_real_s}")
+        gen_name = _check_generation_name(Path(cand_real_s).name)
+        return gen_name, Path(cand_real_s)
+    gen_name = _check_generation_name(raw_arg)
+    gen_path = Path(gens_real_s) / gen_name
+    gen_real_s = _assert_no_link_or_reparse_chain(gen_path, label="generation directory", allowed_root=gens_real_s)
+    if not gen_real_s.startswith(gens_pfx) or not os.path.normcase(gen_real_s).startswith(gens_pfx_nc):
+        raise ShardWriterError(f"generation {gen_name!r} resolves outside {gens_real_s}")
+    if os.path.normcase(os.path.dirname(gen_real_s)) != os.path.normcase(gens_real_s):
+        raise ShardWriterError(f"generation {gen_name!r} must be a direct child of {gens_real_s}")
+    return gen_name, Path(gen_real_s)
+
+
+import threading as _threading
+
+_PUBLISH_LOCK_TLS = _threading.local()
+
+
+def _family_publish_lock(family_dir: Path) -> Any:
+    import contextlib
+    import stat as _stat
+
+    @contextlib.contextmanager
+    def _ctx() -> Iterable[None]:
+        fam_real = os.path.realpath(str(family_dir))
+        fam_pfx = fam_real if fam_real.endswith(os.sep) else (fam_real + os.sep)
+        lock_key = os.path.normcase(fam_real)
+        held: set[str] = getattr(_PUBLISH_LOCK_TLS, "held", None)
+        if held is None:
+            held = set()
+            _PUBLISH_LOCK_TLS.held = held
+        if lock_key in held:
+            yield
+            return
+        lock_path = Path(fam_real) / _PUBLISH_LOCK_NAME
+        lock_real = _assert_no_link_or_reparse_chain(lock_path, label="publish lock", allowed_root=fam_real)
+        if not lock_real.startswith(fam_pfx) or not os.path.normcase(lock_real).startswith(os.path.normcase(fam_pfx)):
+            raise ShardWriterError(f"publish lock escapes {fam_real}")
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(lock_real, flags, 0o600)
+        locked = False
+        try:
+            lock_st = os.fstat(fd)
+            if not _stat.S_ISREG(lock_st.st_mode):
+                raise ShardWriterError(f"publish lock is not a regular file: {lock_path}")
+            if os.name == "nt":
+                import msvcrt
+
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            locked = True
+            held.add(lock_key)
+            yield
+        finally:
+            held.discard(lock_key)
+            if locked:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            os.close(fd)
+
+    return _ctx()
+
+
+def _write_bounded_receipt(receipt_out: Optional[Path], receipt: Mapping[str, Any], *, allowed_root: Path) -> None:
+    import tempfile as _tempfile
+
+    if receipt_out is None:
+        return
+    root_real = os.path.realpath(str(allowed_root))
+    root_pfx = root_real if root_real.endswith(os.sep) else (root_real + os.sep)
+    root_nc = os.path.normcase(root_real)
+    root_pfx_nc = os.path.normcase(root_pfx)
+    out_real = os.path.realpath(_assert_no_link_or_reparse_chain(receipt_out, label="receipt output", allowed_root=root_real))
+    if (out_real != root_real and not out_real.startswith(root_pfx)) or (
+        os.path.normcase(out_real) != root_nc and not os.path.normcase(out_real).startswith(root_pfx_nc)
+    ):
+        raise ShardWriterError(f"receipt_out {receipt_out} escapes allowed_root {allowed_root}")
+    raw_bytes = (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    if len(raw_bytes) > _MAX_RECEIPT_BYTES:
+        raise ShardWriterError(f"receipt payload ({len(raw_bytes)} B) exceeds {_MAX_RECEIPT_BYTES} B cap")
+    out_parent_real = os.path.realpath(os.path.dirname(out_real))
+    if (out_parent_real != root_real and not out_parent_real.startswith(root_pfx)) or (
+        os.path.normcase(out_parent_real) != root_nc and not os.path.normcase(out_parent_real).startswith(root_pfx_nc)
+    ):
+        raise ShardWriterError(f"receipt_out parent escapes allowed_root {allowed_root}")
+    os.makedirs(out_parent_real, exist_ok=True)
+    tfd, tmp_name = _tempfile.mkstemp(prefix=".receipt_", suffix=".tmp", dir=out_parent_real)
+    tmp_real = os.path.realpath(tmp_name)
+    if not tmp_real.startswith(root_pfx) or not os.path.normcase(tmp_real).startswith(root_pfx_nc):
+        os.close(tfd)
+        raise ShardWriterError(f"temp receipt path escapes allowed_root {allowed_root}")
+    try:
+        with os.fdopen(tfd, "wb") as fh:
+            tfd = -1
+            fh.write(raw_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _replace_with_retry(Path(tmp_real), Path(out_real))
+    except BaseException:
+        if tfd >= 0:
+            os.close(tfd)
+        try:
+            Path(tmp_real).unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """Explicit recovery & provenance lookup CLI for v5 family shard generations."""
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Orrery v5 shard generation recovery and provenance lookup CLI.")
+    op = parser.add_mutually_exclusive_group(required=True)
+    op.add_argument(
+        "--publish-generation",
+        type=str,
+        default=None,
+        help="Explicit recovery: verify and atomically point CURRENT.json at this generation ID or confined path",
+    )
+    op.add_argument(
+        "--find-documents",
+        action="store_true",
+        help="Read-only provenance lookup across verified doc_meta sidecars inside a confined family generation",
+    )
+    parser.add_argument("--family-dir", type=Path, required=True, help="Family directory containing generations/ and CURRENT.json")
+    parser.add_argument("--family", type=str, required=True, choices=list(FAMILIES), help="Expected dataset family name")
+    parser.add_argument("--allowed-root", type=Path, default=None, help="Optional confinement root (defaults to --family-dir)")
+    parser.add_argument(
+        "--expected-current",
+        type=str,
+        default=None,
+        help="Required with --publish-generation: expected CURRENT.json generation ID, or 'none' if unpublished",
+    )
+    parser.add_argument(
+        "--confirm-publish",
+        action="store_true",
+        help="Explicit operator confirmation required to update CURRENT.json via --publish-generation",
+    )
+    parser.add_argument("--generation", type=str, default=None, help="Generation ID for --find-documents (default: CURRENT.json)")
+    parser.add_argument("--doc-id", action="append", default=[], help="Document ID to match (repeatable, max 256)")
+    parser.add_argument(
+        "--license",
+        "--licence",
+        dest="licences",
+        action="append",
+        default=[],
+        help="Licence/license string to match (repeatable, max 256)",
+    )
+    parser.add_argument(
+        "--max-results",
+        type=int,
+        default=_DEFAULT_MAX_RESULTS,
+        help=f"Maximum matching rows collected by --find-documents (default {_DEFAULT_MAX_RESULTS}, cap {_HARD_MAX_RESULTS})",
+    )
+    parser.add_argument(
+        "--include-doc-meta",
+        action="store_true",
+        help="Include full per-row doc_meta in --find-documents output (default outputs counts and shard IDs only)",
+    )
+    parser.add_argument("--receipt-out", type=Path, default=None, help="Optional JSON receipt path inside --allowed-root")
+    args = parser.parse_args(argv)
+
+    root_arg = args.allowed_root if args.allowed_root is not None else args.family_dir
+    family_dir = _resolve_confined_family_dir(args.family_dir, allowed_root=root_arg)
+    fam_real = os.path.realpath(str(family_dir))
+    fam_pfx = fam_real if fam_real.endswith(os.sep) else (fam_real + os.sep)
+    fam_pfx_nc = os.path.normcase(fam_pfx)
+
+    if args.publish_generation is not None:
+        if not args.confirm_publish:
+            raise ShardWriterError("--publish-generation requires explicit --confirm-publish")
+        if args.expected_current is None:
+            raise ShardWriterError("--publish-generation requires --expected-current <id_or_none>")
+        expected_raw = args.expected_current.strip()
+        expected_cur: Optional[str] = None if expected_raw.lower() in ("none", "null") else _check_generation_name(expected_raw)
+        target_name, target_path = _resolve_confined_generation(family_dir, args.publish_generation)
+        target_real = os.path.realpath(str(target_path))
+        if not target_real.startswith(fam_pfx) or not os.path.normcase(target_real).startswith(fam_pfx_nc):
+            raise ShardWriterError(f"generation {target_name!r} escapes {fam_real}")
+        with _family_publish_lock(family_dir):
+            ptr_path = Path(fam_real) / POINTER_NAME
+            ptr_abs = os.path.realpath(_assert_no_link_or_reparse_chain(ptr_path, label=POINTER_NAME, allowed_root=fam_real))
+            if not ptr_abs.startswith(fam_pfx) or not os.path.normcase(ptr_abs).startswith(fam_pfx_nc):
+                raise ShardWriterError(f"{POINTER_NAME} escapes {fam_real}")
+            if os.path.lexists(ptr_abs):
+                ptr_raw = _read_confined_regular_bytes(Path(ptr_abs), label=POINTER_NAME, allowed_root=Path(fam_real))
+                try:
+                    ptr_data = json.loads(ptr_raw.decode("utf-8"))
+                except Exception as exc:
+                    raise ShardWriterError(f"malformed {POINTER_NAME}: {exc}") from exc
+                if not isinstance(ptr_data, dict):
+                    raise ShardWriterError(f"{POINTER_NAME} must be a JSON object")
+                actual_raw = ptr_data.get("generation")
+                if not isinstance(actual_raw, str) or not actual_raw.strip():
+                    raise ShardWriterError(f"{POINTER_NAME} missing valid non-empty string 'generation'")
+                actual_cur: Optional[str] = _check_generation_name(actual_raw)
+            else:
+                actual_cur = None
+            if actual_cur != expected_cur:
+                raise ShardWriterError(
+                    f"stale CURRENT.json: expected {expected_cur!r}, found {actual_cur!r}; refusing publish"
+                )
+            published_path = publish_generation(family_dir, target_name, family=args.family)
+            pub_mp = published_path / "manifest.json"
+            manifest_sha = hashlib.sha256(
+                _read_confined_regular_bytes(pub_mp, label="manifest.json", allowed_root=Path(fam_real))
+            ).hexdigest()
+            prior_retained = [g for g in list_generations(family_dir) if g != target_name]
+        receipt: dict[str, Any] = {
+            "action": "publish_generation",
+            "family": args.family,
+            "previous_generation": actual_cur,
+            "published_generation": target_name,
+            "manifest_sha256": manifest_sha,
+            "generation_path": str(published_path),
+            "retained_prior_generations": prior_retained,
+        }
+    else:
+        if len(args.doc_id) > _MAX_QUERY_TERMS:
+            raise ShardWriterError(f"too many --doc-id terms ({len(args.doc_id)} > {_MAX_QUERY_TERMS})")
+        if len(args.licences) > _MAX_QUERY_TERMS:
+            raise ShardWriterError(f"too many --license terms ({len(args.licences)} > {_MAX_QUERY_TERMS})")
+        if isinstance(args.max_results, bool) or not (1 <= int(args.max_results) <= _HARD_MAX_RESULTS):
+            raise ShardWriterError(f"--max-results must be in [1, {_HARD_MAX_RESULTS}], got {args.max_results!r}")
+        if args.generation is not None:
+            gen_name, gen_path = _resolve_confined_generation(family_dir, args.generation)
+        else:
+            ptr_path = Path(fam_real) / POINTER_NAME
+            _assert_no_link_or_reparse_chain(ptr_path, label=POINTER_NAME, allowed_root=fam_real)
+            gens_root = Path(fam_real) / GENERATIONS_DIR
+            _assert_no_link_or_reparse_chain(gens_root, label="generations directory", allowed_root=fam_real)
+            gen_path = current_generation(Path(fam_real))
+            gen_name, gen_path = _resolve_confined_generation(Path(fam_real), gen_path.name)
+        gen_real = os.path.realpath(str(gen_path))
+        if not gen_real.startswith(fam_pfx) or not os.path.normcase(gen_real).startswith(fam_pfx_nc):
+            raise ShardWriterError(f"generation {gen_name!r} escapes {fam_real}")
+        mp = Path(gen_real) / "manifest.json"
+        raw_mp = _read_confined_regular_bytes(mp, label="manifest.json", allowed_root=Path(fam_real))
+        manifest_sha = hashlib.sha256(raw_mp).hexdigest()
+        try:
+            manifest_obj = json.loads(raw_mp.decode("utf-8"))
+        except (json.JSONDecodeError, RecursionError, ValueError) as exc:
+            raise ShardWriterError(f"malformed manifest.json in {gen_name}: {exc}") from exc
+        if not isinstance(manifest_obj, dict) or manifest_obj.get("family") != args.family:
+            raise ShardWriterError(
+                f"{gen_name}: manifest family {manifest_obj.get('family') if isinstance(manifest_obj, dict) else None!r} is not {args.family!r}"
+            )
+        cap = int(args.max_results)
+        rows = find_documents(
+            family_dir,
+            ids=args.doc_id or None,
+            licences=args.licences or None,
+            generation=Path(gen_real),
+            max_results=cap + 1,
+        )
+        truncated = len(rows) > cap
+        bounded_rows = rows[:cap]
+        owning_shards = sorted({str(r["shard"]) for r in bounded_rows if "shard" in r})
+        receipt = {
+            "action": "find_documents",
+            "family": args.family,
+            "generation": gen_name,
+            "manifest_sha256": manifest_sha,
+            "match_count": len(bounded_rows),
+            "truncated": truncated,
+            "max_results": cap,
+            "owning_shards": owning_shards,
+            "doc_meta_included": bool(args.include_doc_meta),
+        }
+        if args.include_doc_meta:
+            receipt["documents"] = bounded_rows
+
+    _write_bounded_receipt(args.receipt_out, receipt, allowed_root=root_arg)
+    print(json.dumps(receipt, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
