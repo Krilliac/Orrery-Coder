@@ -8,8 +8,11 @@ import json
 import math
 import os
 import random
+import re
 import secrets
 import shutil
+import stat
+import struct
 import sys
 import time
 from array import array
@@ -44,8 +47,10 @@ from orrery.release_hygiene import (
 )
 from orrery.sparse_adapters import (
     base_model_identity,
+    configure_cplm_head,
     configure_routers_only,
     configure_shared_expert,
+    configure_solo_safe_c3,
     configure_sparse_expert_outputs,
     load_sparse_parameter_state,
     promote_trainable_to_fp32,
@@ -466,10 +471,12 @@ def read_examples(path: Path, tokenizer, max_length: int, limit: int, truncate_r
 
 
 def collate_examples(examples, pad_id: int, device: torch.device, causal_right_padding: bool = False, padding_multiple: int = 8):
-    width = math.ceil(max(len(row["input_ids"]) for row in examples) / padding_multiple) * padding_multiple
+    max_len = max(len(row["input_ids"]) for row in examples)
+    width = math.ceil(max_len / padding_multiple) * padding_multiple
+    all_unpadded = all(len(row["input_ids"]) == width for row in examples)
     ids = torch.full((len(examples), width), pad_id, dtype=torch.long)
     labels = torch.full_like(ids, -100)
-    mask = None if causal_right_padding else torch.zeros_like(ids)
+    mask = None if (causal_right_padding or all_unpadded) else torch.zeros_like(ids)
     for i, example in enumerate(examples):
         n = len(example["input_ids"])
         tokens = example["input_ids"]
@@ -559,8 +566,12 @@ def run_sft_microbatches(
         chunk_input_tokens = sum(len(row["input_ids"]) for row in selected)
         chunk_supervised = sum(row["target_tokens"] for row in selected)
         batch = collate_examples(selected, pad_id, device, causal_right_padding, padding_multiple)
+        # collate_examples always builds strictly right-padded prefixes with -100 pad labels,
+        # so native causal SDPA skips quadratic [B, 1, T, T] boolean masks while keeping the 2D
+        # [B, T] attention_mask intact for router load stats, CPLM state, and recurrent layers.
+        call_fwd_kw = {**extra_fwd_kw, "causal_right_padding": True} if "attention_mask" in batch else extra_fwd_kw
         with _autocast(device):
-            out = model(**batch, use_cache=False, return_pure_ce=not use_router_aux_loss, **extra_fwd_kw)
+            out = model(**batch, use_cache=False, return_pure_ce=not use_router_aux_loss, **call_fwd_kw)
             if (
                 use_router_aux_loss
                 and getattr(out, "aux_loss", None) is not None
@@ -598,8 +609,9 @@ def evaluate(model, rows, batch_size, tokenizer, device, causal_right_padding=Fa
             selected = rows[start:start + batch_size]
             targets = sum(row["target_tokens"] for row in selected)
             batch = collate_examples(selected, tokenizer.pad_token_id, device, causal_right_padding)
+            call_fwd_kw = {**extra_fwd_kw, "causal_right_padding": True} if "attention_mask" in batch else extra_fwd_kw
             with _autocast(device):
-                loss = model(**batch, use_cache=False, return_pure_ce=True, **extra_fwd_kw).loss
+                loss = model(**batch, use_cache=False, return_pure_ce=True, **call_fwd_kw).loss
             loss_sum.add_(loss.detach().float() * targets)
             count += targets
     finally:
@@ -718,19 +730,365 @@ def _export_identity(model, tokenizer, metadata):
     return json.loads(json.dumps(identity))
 
 
-def export_model(model, tokenizer, directory: Path, metadata: dict):
+_ALLOWED_LEX_RECEIPT_KEYS = (
+    "schema",
+    "io_mode",
+    "chunk_bytes",
+    "lexical_dir_name",
+    "max_tokens",
+    "skip_tokens",
+    "min_count",
+    "top_k",
+    "bos_token_id",
+    "score_encoding",
+    "use_skip_bigram",
+    "total_tokens_read",
+    "total_bytes_read",
+    "uni_contexts",
+    "bi_contexts",
+    "skip_contexts",
+    "stored_entries",
+    "slices",
+    "disjointness",
+    "lexical_table_sha256",
+    "receipt_sha256",
+)
+
+
+def _extract_live_lexical_buffers(model: object) -> dict[str, torch.Tensor]:
+    """Collect live ``cplm_head.lex_{uni,bi,skip}_{keys,ids,cnts}`` tensors from an unwrapped model."""
+    out: dict[str, torch.Tensor] = {}
+    if model is None or not hasattr(model, "state_dict"):
+        return out
+    sd = model.state_dict()
+    for raw_k, t in sd.items():
+        clean_k = ".".join(p for p in str(raw_k).split(".") if p != "_orig_mod")
+        for grp in ("uni", "bi", "skip"):
+            for sfx in ("keys", "ids", "cnts"):
+                target = f"cplm_head.lex_{grp}_{sfx}"
+                if clean_k == target and isinstance(t, torch.Tensor):
+                    out[target] = t
+    return out
+
+
+def _copy_cplm_lexical_receipt_if_present(
+    pending: Path,
+    *,
+    preferred_sources: tuple[Path, ...] = (),
+    model: object | None = None,
+) -> None:
+    """Copy a verified, sanitized ``cplm_lexical_receipt.json`` into a release dir (zero-mmap, symlink-safe)."""
+    from orrery.cplm_lexical import (
+        _assert_no_symlink_or_reparse_chain,
+        compute_lexical_receipt_body_sha256,
+        compute_lexical_table_sha256,
+        read_json_file_bounded,
+    )
+
+    _assert_no_symlink_or_reparse_chain(pending, label="export staging directory")
+    pending_base = os.path.normcase(os.path.realpath(str(pending)))
+    pending_prefix = pending_base if pending_base.endswith(os.sep) else pending_base + os.sep
+    for src_dir in preferred_sources:
+        src_root = Path(src_dir)
+        _assert_no_symlink_or_reparse_chain(src_root, label="lexical receipt source directory")
+        candidate = src_root / "cplm_lexical_receipt.json"
+        if not os.path.lexists(candidate):
+            continue
+        receipt_obj = read_json_file_bounded(
+            candidate,
+            max_bytes=1_048_576,
+            allowed_root=src_root,
+            label="cplm_lexical_receipt.json",
+        )
+        if not isinstance(receipt_obj, dict) or receipt_obj.get("schema") != "orrery_cplm_lexical_receipt_v1":
+            raise ValueError(f"Invalid CPLM lexical receipt schema in {candidate}")
+        disjoint = receipt_obj.get("disjointness")
+        if not isinstance(disjoint, dict) or disjoint.get("overlap_detected") is not False:
+            raise ValueError(f"CPLM lexical receipt missing overlap_detected=False in {candidate}")
+        tok_read = receipt_obj.get("total_tokens_read")
+        if isinstance(tok_read, bool) or not isinstance(tok_read, int) or tok_read <= 0:
+            raise ValueError(f"CPLM lexical receipt has invalid total_tokens_read={tok_read!r} in {candidate}")
+        rc_sha = receipt_obj.get("receipt_sha256")
+        expected_sha = compute_lexical_receipt_body_sha256(receipt_obj)
+        if not isinstance(rc_sha, str) or rc_sha != expected_sha:
+            raise ValueError(f"CPLM lexical receipt SHA-256 mismatch in {candidate}")
+        if "lexical_table_sha256" in receipt_obj and model is not None:
+            rc_tbl_sha = receipt_obj.get("lexical_table_sha256")
+            if not isinstance(rc_tbl_sha, str) or not _EXPORT_SHA256_RE.fullmatch(rc_tbl_sha):
+                raise ValueError(f"CPLM lexical receipt has invalid lexical_table_sha256 in {candidate}")
+            live_lex = _extract_live_lexical_buffers(model)
+            has_core_lex = all(
+                f"cplm_head.lex_{grp}_{sfx}" in live_lex
+                for grp in ("uni", "bi")
+                for sfx in ("keys", "ids", "cnts")
+            )
+            if live_lex and not has_core_lex:
+                raise ValueError(f"Partial CPLM lexical buffers on model when verifying {candidate}")
+            if not live_lex:
+                model_cfg = getattr(model, "config", None)
+                expects_lex = bool(
+                    getattr(model_cfg, "cplm_use_novel_lexical_mem", False)
+                    or getattr(model_cfg, "use_cplm_novel_lexical_mem", False)
+                )
+                if expects_lex:
+                    raise ValueError(f"Missing expected CPLM lexical buffers on model when verifying {candidate}")
+                return
+            if any(t.is_meta for t in live_lex.values()):
+                raise ValueError(f"Cannot verify lexical_table_sha256 against meta tensors for {candidate}")
+            live_tbl_sha = compute_lexical_table_sha256(live_lex)
+            if rc_tbl_sha != live_tbl_sha:
+                raise ValueError(
+                    f"CPLM lexical receipt table digest mismatch in {candidate}: "
+                    f"receipt={rc_tbl_sha}, model={live_tbl_sha}"
+                )
+        sanitized = {k: receipt_obj[k] for k in _ALLOWED_LEX_RECEIPT_KEYS if k in receipt_obj}
+        sanitized["receipt_sha256"] = compute_lexical_receipt_body_sha256(sanitized)
+        out_path = pending / "cplm_lexical_receipt.json"
+        if os.path.lexists(out_path):
+            _assert_no_symlink_or_reparse_chain(out_path, label="destination cplm_lexical_receipt.json")
+        out_real = os.path.normcase(os.path.realpath(str(out_path)))
+        if not out_real.startswith(pending_prefix) or os.path.dirname(out_real) != pending_base:
+            raise ValueError(f"Receipt destination path resolves outside {pending_base}: {out_path}")
+        tmp_path = pending / f".cplm_lexical_receipt.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+        tmp_real = os.path.normcase(os.path.realpath(str(tmp_path)))
+        if not tmp_real.startswith(pending_prefix) or os.path.dirname(tmp_real) != pending_base:
+            raise ValueError(f"Receipt staging path resolves outside {pending_base}: {tmp_path}")
+        payload_bytes = (json.dumps(sanitized, indent=2) + "\n").encode("utf-8")
+        wr_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        wr_fd = os.open(tmp_real, wr_flags, 0o644)
+        replaced = False
+        try:
+            try:
+                with os.fdopen(wr_fd, "wb", closefd=False) as fh:
+                    fh.write(payload_bytes)
+            finally:
+                os.close(wr_fd)
+            os.replace(tmp_real, out_real)
+            replaced = True
+        finally:
+            if not replaced:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_real)
+        return
+
+
+_EXPORT_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _validate_export_receipt_files(receipt: object, directory: Path) -> dict[str, str]:
+    """Validate ``export_integrity.json`` root and ``files`` string-to-SHA256 map."""
+    if not isinstance(receipt, dict):
+        raise ValueError(f"Existing export integrity receipt is not a JSON object: {directory}")
+    files = receipt.get("files")
+    if not isinstance(files, dict):
+        raise ValueError(f"Existing export integrity receipt 'files' must be a dict: {directory}")
+    out: dict[str, str] = {}
+    for name, digest in files.items():
+        if (
+            not isinstance(name, str)
+            or not name
+            or "\x00" in name
+            or "/" in name
+            or "\\" in name
+            or ":" in name
+            or name in (".", "..", "export_integrity.json")
+        ):
+            raise ValueError(f"Invalid filename in export integrity receipt: {name!r}")
+        if not isinstance(digest, str) or not _EXPORT_SHA256_RE.fullmatch(digest):
+            raise ValueError(f"Invalid SHA-256 digest for {name!r} in export integrity receipt")
+        out[name] = digest
+    return out
+
+
+def _verify_exported_weights_match_model(directory: Path, model: object, receipt_files: dict[str, str]) -> None:
+    """Authenticate on-disk safetensors weights against the live model (zero-``mmap``, streaming)."""
+    from orrery.cplm_lexical import _assert_no_symlink_or_reparse_chain
+    from orrery.modeling_orrery import _ST_DTYPE_TO_TORCH_MAP, unfuse_projection_state_dict
+
+    if model is None or not hasattr(model, "state_dict"):
+        raise ValueError(f"Cannot authenticate existing export weights without live model state: {directory}")
+    dir_real = os.path.normcase(os.path.realpath(str(directory)))
+    dir_prefix = dir_real if dir_real.endswith(os.sep) else dir_real + os.sep
+
+    def _confine(name: str) -> str:
+        raw_p = directory / name
+        _assert_no_symlink_or_reparse_chain(raw_p, label="export artifact")
+        real_p = os.path.normcase(os.path.realpath(str(raw_p)))
+        if not real_p.startswith(dir_prefix) or os.path.dirname(real_p) != dir_real:
+            raise ValueError(f"Export artifact {name!r} resolves outside {dir_real}")
+        return real_p
+
+    if "model.safetensors.index.json" in receipt_files:
+        idx_real = _confine("model.safetensors.index.json")
+        idx_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        idx_fd = os.open(idx_real, idx_flags)
+        try:
+            if not stat.S_ISREG(os.fstat(idx_fd).st_mode):
+                raise ValueError("Export shard index is not a regular file")
+            with os.fdopen(idx_fd, "rb", closefd=False) as fh:
+                raw_idx = fh.read(16 * 1024 * 1024 + 1)
+        finally:
+            os.close(idx_fd)
+        if len(raw_idx) > 16 * 1024 * 1024:
+            raise ValueError("Export shard index exceeds 16 MiB cap")
+        idx_obj = json.loads(raw_idx.decode("utf-8"))
+        wm = idx_obj.get("weight_map") if isinstance(idx_obj, dict) else None
+        if not isinstance(wm, dict) or not wm:
+            raise ValueError("Invalid or empty weight_map in export shard index")
+        shard_names: set[str] = set()
+        for k_wm, v_wm in wm.items():
+            if not isinstance(k_wm, str) or not isinstance(v_wm, str) or v_wm not in receipt_files:
+                raise ValueError(f"Invalid or missing shard entry in export weight_map: {k_wm!r} -> {v_wm!r}")
+            shard_names.add(v_wm)
+        shards = [(sn, _confine(sn)) for sn in sorted(shard_names)]
+    elif "model.safetensors" in receipt_files:
+        wm = None
+        shards = [("model.safetensors", _confine("model.safetensors"))]
+    else:
+        raise ValueError(f"Existing export lacks safetensors weights to verify: {directory}")
+
+    raw_model = unwrap_compiled_model(model)
+    live_state = extract_clean_model_state_dict(model, to_cpu=False)
+    raw_cfg = getattr(raw_model, "config", None)
+    if raw_cfg is not None and any(
+        k.endswith(".mixer.qkv_proj.weight") or k.endswith(".gate_up_proj.weight")
+        for k in live_state
+    ):
+        live_state = unfuse_projection_state_dict(live_state, raw_cfg)
+    tied_lm_head = False
+    if (
+        getattr(getattr(raw_model, "config", None), "tie_word_embeddings", True)
+        and "lm_head.weight" in live_state
+        and "model.embed_tokens.weight" in live_state
+        and live_state["lm_head.weight"].data_ptr() == live_state["model.embed_tokens.weight"].data_ptr()
+    ):
+        tied_lm_head = True
+
+    seen_keys: set[str] = set()
+    rd_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    for shard_name, shard_real in shards:
+        # Inline realpath confinement barrier directly before os.open for CodeQL taint hygiene.
+        confined_shard = os.path.normcase(os.path.realpath(shard_real))
+        if not confined_shard.startswith(dir_prefix) or os.path.dirname(confined_shard) != dir_real:
+            raise ValueError(f"Export shard {shard_name!r} resolves outside {dir_real}")
+        fd = os.open(confined_shard, rd_flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Export shard is not a regular file: {shard_name}")
+            fsize = int(st.st_size)
+            with os.fdopen(fd, "rb", closefd=False) as fh:
+                hlen_b = fh.read(8)
+                if len(hlen_b) != 8:
+                    raise ValueError(f"Truncated safetensors header in export shard {shard_name}")
+                hlen = int(struct.unpack("<Q", hlen_b)[0])
+                if hlen <= 0 or hlen > 100 * 1024 * 1024 or 8 + hlen > fsize:
+                    raise ValueError(f"Invalid safetensors header length in export shard {shard_name}")
+                hdr = json.loads(fh.read(hlen).decode("utf-8"))
+                if not isinstance(hdr, dict):
+                    raise ValueError(f"Invalid safetensors header root in export shard {shard_name}")
+                data_start = 8 + hlen
+                for tkey, tmeta in hdr.items():
+                    if tkey == "__metadata__":
+                        continue
+                    if wm is not None and (tkey not in wm or os.path.normcase(wm[tkey]) != os.path.normcase(shard_name)):
+                        continue
+                    if not isinstance(tmeta, dict):
+                        raise ValueError(f"Invalid tensor metadata for {tkey!r} in export shard {shard_name}")
+                    dt_name = tmeta.get("dtype")
+                    if not isinstance(dt_name, str) or dt_name not in _ST_DTYPE_TO_TORCH_MAP:
+                        raise ValueError(f"Unsupported dtype {dt_name!r} for {tkey!r} in export shard {shard_name}")
+                    raw_shape = tmeta.get("shape")
+                    if not isinstance(raw_shape, list) or not all(isinstance(d, int) and not isinstance(d, bool) and d >= 0 for d in raw_shape):
+                        raise ValueError(f"Invalid shape for {tkey!r} in export shard {shard_name}")
+                    raw_offs = tmeta.get("data_offsets")
+                    if not isinstance(raw_offs, list) or len(raw_offs) != 2 or not all(isinstance(o, int) and not isinstance(o, bool) for o in raw_offs):
+                        raise ValueError(f"Invalid data_offsets for {tkey!r} in export shard {shard_name}")
+                    begin, end = raw_offs
+                    if begin < 0 or end < begin or data_start + end > fsize:
+                        raise ValueError(f"Out-of-bounds data_offsets for {tkey!r} in export shard {shard_name}")
+                    if tkey not in live_state:
+                        raise ValueError(f"Existing export contains unexpected tensor {tkey!r}: {directory}")
+                    if live_state[tkey].is_meta:
+                        raise ValueError(f"Cannot verify export tensor {tkey!r} against meta live tensor: {directory}")
+                    live_t = live_state[tkey].detach().cpu().contiguous()
+                    disk_dt = _ST_DTYPE_TO_TORCH_MAP[dt_name]
+                    if live_t.dtype != disk_dt or list(live_t.shape) != raw_shape:
+                        raise ValueError(f"Existing export tensor {tkey!r} shape/dtype mismatch: {directory}")
+                    nbytes = end - begin
+                    live_bytes = live_t.numel() * live_t.element_size()
+                    if nbytes != live_bytes:
+                        raise ValueError(f"Existing export tensor {tkey!r} byte length mismatch: {directory}")
+                    disk_h = hashlib.sha256()
+                    if nbytes > 0:
+                        fh.seek(data_start + begin)
+                        rem = nbytes
+                        while rem > 0:
+                            chunk = fh.read(min(4 * 1024 * 1024, rem))
+                            if not chunk:
+                                raise ValueError(f"Unexpected EOF reading {tkey!r} from export shard {shard_name}")
+                            disk_h.update(chunk)
+                            rem -= len(chunk)
+                    live_h = hashlib.sha256(memoryview(live_t.reshape(-1).view(torch.uint8).numpy()).cast("B"))
+                    if disk_h.hexdigest() != live_h.hexdigest():
+                        raise ValueError(f"Existing export tensor {tkey!r} content does not match live model: {directory}")
+                    seen_keys.add(tkey)
+        finally:
+            os.close(fd)
+
+    expected_keys = set(live_state)
+    if tied_lm_head and "lm_head.weight" not in seen_keys:
+        expected_keys.discard("lm_head.weight")
+    if seen_keys != expected_keys:
+        raise ValueError(f"Existing export tensor set mismatch against live model: {directory}")
+
+
+def export_model(model, tokenizer, directory: Path, metadata: dict, *, lexical_receipt_sources: tuple[Path, ...] = ()):
     """Publish once, or verify and adopt the same durable export after interruption."""
+    from orrery.cplm_lexical import _assert_no_symlink_or_reparse_chain, read_json_file_bounded
+
     identity = _export_identity(model, tokenizer, metadata)
     if directory.exists():
+        _assert_no_symlink_or_reparse_chain(directory, label="existing export directory")
+        dir_real = os.path.normcase(os.path.realpath(str(directory)))
+        dir_prefix = dir_real if dir_real.endswith(os.sep) else dir_real + os.sep
         receipt_path = directory / "export_integrity.json"
         if not receipt_path.is_file():
             raise ValueError(f"Existing export lacks an integrity receipt: {directory}")
-        receipt = json.loads(receipt_path.read_text(encoding="utf8"))
-        actual_files = {path.name for path in directory.iterdir() if path.is_file() and path.name != receipt_path.name}
-        if receipt.get("identity") != identity or actual_files != set(receipt.get("files", {})):
+        receipt = read_json_file_bounded(
+            receipt_path,
+            max_bytes=1_048_576,
+            allowed_root=directory,
+            label="export_integrity.json",
+        )
+        receipt_files = _validate_export_receipt_files(receipt, directory)
+        actual_files = {
+            path.name
+            for path in directory.iterdir()
+            if not path.is_symlink() and path.is_file() and path.name != receipt_path.name
+        }
+        if receipt.get("identity") != identity or actual_files != set(receipt_files):
             raise ValueError(f"Existing export belongs to different weights or training state: {directory}")
-        if any(file_sha256(directory / name) != digest for name, digest in receipt["files"].items()):
-            raise ValueError(f"Existing export failed integrity verification: {directory}")
+        rd_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        for name, digest in receipt_files.items():
+            cand = directory / name
+            _assert_no_symlink_or_reparse_chain(cand, label="export artifact")
+            real_target = os.path.normcase(os.path.realpath(str(cand)))
+            if not real_target.startswith(dir_prefix) or os.path.dirname(real_target) != dir_real:
+                raise ValueError(f"Export artifact {name!r} resolves outside {dir_real}")
+            fd = os.open(real_target, rd_flags)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise ValueError(f"Export artifact is not a regular file: {name}")
+                h = hashlib.sha256()
+                with os.fdopen(fd, "rb", closefd=False) as fh:
+                    while chunk := fh.read(1024 * 1024):
+                        h.update(chunk)
+            finally:
+                os.close(fd)
+            if h.hexdigest() != digest:
+                raise ValueError(f"Existing export failed integrity verification: {directory}")
+        _verify_exported_weights_match_model(directory, model, receipt_files)
         return
     if find_non_finite_tensors(model):
         raise ValueError("Refusing to export nonfinite model weights")
@@ -740,6 +1098,8 @@ def export_model(model, tokenizer, directory: Path, metadata: dict):
         raw = unwrap_compiled_model(model)
         raw.save_pretrained(pending, safe_serialization=True)
         tokenizer.save_pretrained(pending)
+        if lexical_receipt_sources:
+            _copy_cplm_lexical_receipt_if_present(pending, preferred_sources=lexical_receipt_sources, model=raw)
         copy_remote_code(pending)
         scrub_release_files(pending)
         problems = audit_release_json(pending)
@@ -826,8 +1186,44 @@ def build_parser():
     p.add_argument("--padding-multiple", type=int, default=8, help="Round physical training widths to this multiple")
     p.add_argument("--allow-agent-markers", action="store_true",
                    help="Allow Orrery agent/coding content markers (<think>, <tool_call>, <tool_response>, <|file_sep|>, FIM) in SFT examples while banning turn-forging/reserved tokens (note: --tool-dialogues still validates assistant actions with tool_protocol.parse_action; chat-mode SFT accepts <think>...</think> + <tool_call>).")
-    p.add_argument("--tune", choices=("full", "sparse-expert-outputs", "sparse-low-rank", "shared-expert", "shared-expert-outputs", "routers-only"), default="full",
-                   help="Tune the full model, routed output matrices, routed low-rank factors plus routers, MoE shared_expert (SEAL), or MoE routers only.")
+    p.add_argument("--tune", choices=("full", "sparse-expert-outputs", "sparse-low-rank", "shared-expert", "shared-expert-outputs", "routers-only", "cplm-head", "solo-safe-c3"), default="full",
+                   help="Tune the full model, routed output matrices, routed low-rank factors plus routers, MoE shared_expert (SEAL), MoE routers only, CPLM pointer head only, or solo-safe C3 ordinary-dispatch params.")
+    p.add_argument("--use-cplm-head", action="store_true",
+                   help="Attach or enable opt-in <|file_sep|>-isolated CPLM / Bifocal ICPLM pointer output head.")
+    p.add_argument("--cplm-dim", type=int, default=64,
+                   help="Pointer projection dimension when attaching --use-cplm-head.")
+    p.add_argument("--no-cplm-induction", action="store_true",
+                   help="Use symbol-only CPLM+RoPE instead of Bifocal Symbol+Induction ICPLM when attaching --use-cplm-head.")
+    p.add_argument("--use-cplm-pmi-prior", action="store_true",
+                   help="Enable Output Embedding Centering + unigram log-prior buffer when attaching --use-cplm-head.")
+    p.add_argument("--use-cplm-uncertainty-gate", action="store_true",
+                   help="Enable Wave-7 10-feature stop-grad uncertainty + match-margin CPLM mixture gate when attaching --use-cplm-head.")
+    p.add_argument("--use-cplm-support-tilt", action="store_true",
+                   help="Enable 12-feature zero-init active-support log-odds partition tilt (+13 params) inside CPLM head.")
+    p.add_argument("--use-cplm-novel-lexical-mem", action="store_true",
+                   help="Enable exclusive novel-token 1/2-gram train-only lexical memory branch inside CPLM head.")
+    p.add_argument("--use-cplm-dirichlet-backoff", action="store_true",
+                   help="Enable empirical-Bayes Dirichlet-smoothed lexical backoff inside CPLM head (mutually exclusive with MKN).")
+    p.add_argument("--use-cplm-mkn-backoff", action="store_true",
+                   help="Enable Modified Kneser-Ney U16 lexical backoff inside CPLM head (mutually exclusive with Dirichlet).")
+    p.add_argument("--use-cplm-skip-bigram", action="store_true",
+                   help="Enable skip-bigram (t-2 -> t) lexical memory branch inside CPLM head.")
+    p.add_argument("--use-cplm-rich-lex-gate", action="store_true",
+                   help="Enable zero-byte runtime lexical confidence features in CPLM novel_lex_gate_proj.")
+    p.add_argument("--use-cplm-subword-morphology", action="store_true",
+                   help="Enable static ByteLevel subword morphology stem CSR transfer inside CPLM head.")
+    p.add_argument("--cplm-morphology-tokenizer-json", type=Path, default=None,
+                   help="Path to tokenizer.json used to build the static subword morphology stem CSR graph.")
+    p.add_argument("--cplm-lexical-data-dir", type=Path, default=None,
+                   help="Directory of disjoint uint16 .bin shard(s) (or manifest.json) for CPLM novel lexical memory (zero-mmap streaming).")
+    p.add_argument("--cplm-lexical-max-tokens", type=int, default=6_000_000,
+                   help="Maximum tokens streamed from --cplm-lexical-data-dir for CPLM novel lexical memory.")
+    p.add_argument("--cplm-lexical-top-k", type=int, default=32,
+                   help="Top-K successors kept per 1-gram/2-gram context in CPLM novel lexical memory.")
+    p.add_argument("--cplm-lexical-min-count", type=int, default=2,
+                   help="Minimum occurrence count required to retain a successor entry in CPLM novel lexical memory.")
+    p.add_argument("--cplm-lexical-disjoint-skip-tokens", type=int, default=0,
+                   help="Leading tokens skipped in --cplm-lexical-data-dir to keep lexical counts disjoint from train.")
     p.add_argument("--use-aux-loss-free-router", action="store_true",
                    help="Enable DeepSeek-V3 / GLM-4.5 aux-loss-free router bias balancing (`exp_probs_b`)")
     p.add_argument("--router-bias-update-speed", type=float, default=None,
@@ -904,9 +1300,182 @@ def main(argv=None):
     low_rank_tuning = args.tune == "sparse-low-rank"
     shared_expert_tuning = args.tune in ("shared-expert", "shared-expert-outputs")
     routers_only_tuning = args.tune == "routers-only"
-    use_native_dtype = low_rank_tuning or ((shared_expert_tuning or routers_only_tuning) and device.type == "cuda")
+    cplm_head_tuning = args.tune == "cplm-head"
+    solo_safe_c3_tuning = args.tune == "solo-safe-c3"
+    use_native_dtype = low_rank_tuning or ((shared_expert_tuning or routers_only_tuning or cplm_head_tuning or solo_safe_c3_tuning) and device.type == "cuda")
     model = OrreryForCausalLM.from_pretrained(args.model, local_files_only=True,
                                              **({"dtype": "auto"} if use_native_dtype else {"dtype": torch.float32}))
+    if getattr(args, "use_cplm_mkn_backoff", False) and getattr(args, "use_cplm_dirichlet_backoff", False):
+        raise ValueError("--use-cplm-mkn-backoff is mutually exclusive with --use-cplm-dirichlet-backoff")
+    if (
+        getattr(args, "use_cplm_uncertainty_gate", False)
+        or getattr(args, "use_cplm_support_tilt", False)
+        or getattr(args, "use_cplm_novel_lexical_mem", False)
+        or getattr(args, "use_cplm_dirichlet_backoff", False)
+        or getattr(args, "use_cplm_mkn_backoff", False)
+        or getattr(args, "use_cplm_skip_bigram", False)
+        or getattr(args, "use_cplm_rich_lex_gate", False)
+        or getattr(args, "use_cplm_subword_morphology", False)
+    ) and bool(getattr(args, "no_cplm_induction", False)):
+        raise ValueError("CPLM gating/lexical/morphology flags cannot be combined with --no-cplm-induction")
+    if getattr(args, "use_cplm_novel_lexical_mem", False):
+        if int(getattr(args, "cplm_lexical_max_tokens", 6_000_000)) < 1:
+            raise ValueError(f"--cplm-lexical-max-tokens must be >= 1, got {args.cplm_lexical_max_tokens}")
+        if not (1 <= int(getattr(args, "cplm_lexical_top_k", 32)) <= 256):
+            raise ValueError(f"--cplm-lexical-top-k must be in [1, 256], got {args.cplm_lexical_top_k}")
+        if int(getattr(args, "cplm_lexical_min_count", 2)) < 1:
+            raise ValueError(f"--cplm-lexical-min-count must be >= 1, got {args.cplm_lexical_min_count}")
+        if int(getattr(args, "cplm_lexical_disjoint_skip_tokens", 0)) < 0:
+            raise ValueError(f"--cplm-lexical-disjoint-skip-tokens must be >= 0, got {args.cplm_lexical_disjoint_skip_tokens}")
+        if args.cplm_lexical_data_dir is not None and not Path(args.cplm_lexical_data_dir).is_dir():
+            raise ValueError(f"--cplm-lexical-data-dir does not exist or is not a directory: {args.cplm_lexical_data_dir}")
+        if not getattr(args, "use_cplm_head", False) and model.cplm_head is None:
+            raise ValueError("--use-cplm-novel-lexical-mem requires --use-cplm-head or a checkpoint with use_cplm_head=True")
+    elif getattr(args, "cplm_lexical_data_dir", None) is not None:
+        raise ValueError("--cplm-lexical-data-dir requires --use-cplm-novel-lexical-mem")
+    if (
+        getattr(args, "use_cplm_dirichlet_backoff", False)
+        or getattr(args, "use_cplm_mkn_backoff", False)
+        or getattr(args, "use_cplm_skip_bigram", False)
+        or getattr(args, "use_cplm_rich_lex_gate", False)
+    ) and not (
+        getattr(args, "use_cplm_novel_lexical_mem", False)
+        or bool(getattr(model.config, "cplm_use_novel_lexical_mem", False))
+    ):
+        raise ValueError(
+            "Dirichlet/MKN/skip-bigram/rich-lex-gate require --use-cplm-novel-lexical-mem "
+            "or a checkpoint with cplm_use_novel_lexical_mem=True"
+        )
+    _cli_args = sys.argv[1:] if argv is None else list(argv)
+    _wants_any_cplm = bool(
+        getattr(args, "use_cplm_head", False)
+        or getattr(args, "use_cplm_pmi_prior", False)
+        or getattr(args, "use_cplm_uncertainty_gate", False)
+        or getattr(args, "use_cplm_support_tilt", False)
+        or getattr(args, "use_cplm_novel_lexical_mem", False)
+        or getattr(args, "use_cplm_dirichlet_backoff", False)
+        or getattr(args, "use_cplm_mkn_backoff", False)
+        or getattr(args, "use_cplm_skip_bigram", False)
+        or getattr(args, "use_cplm_rich_lex_gate", False)
+        or getattr(args, "use_cplm_subword_morphology", False)
+    )
+    if _wants_any_cplm:
+        had_cplm = model.cplm_head is not None
+        explicit_cplm_dim = any(a == "--cplm-dim" or a.startswith("--cplm-dim=") for a in _cli_args)
+        explicit_lex_k = any(a == "--cplm-lexical-top-k" or a.startswith("--cplm-lexical-top-k=") for a in _cli_args)
+        model.enable_cplm_head(
+            cplm_dim=int(getattr(args, "cplm_dim", 64)) if (not had_cplm or explicit_cplm_dim) else None,
+            use_induction=False if bool(getattr(args, "no_cplm_induction", False)) else (True if not had_cplm else None),
+            use_pmi_prior=True if bool(getattr(args, "use_cplm_pmi_prior", False)) else None,
+            use_uncertainty_gate=(
+                True
+                if (
+                    getattr(args, "use_cplm_uncertainty_gate", False)
+                    or getattr(args, "use_cplm_support_tilt", False)
+                    or getattr(args, "use_cplm_novel_lexical_mem", False)
+                    or getattr(args, "use_cplm_dirichlet_backoff", False)
+                    or getattr(args, "use_cplm_mkn_backoff", False)
+                    or getattr(args, "use_cplm_skip_bigram", False)
+                    or getattr(args, "use_cplm_rich_lex_gate", False)
+                    or getattr(args, "use_cplm_subword_morphology", False)
+                )
+                else None
+            ),
+            use_support_tilt=True if getattr(args, "use_cplm_support_tilt", False) else None,
+            use_novel_lexical_mem=True if getattr(args, "use_cplm_novel_lexical_mem", False) else None,
+            use_dirichlet_backoff=True if getattr(args, "use_cplm_dirichlet_backoff", False) else None,
+            use_mkn_backoff=True if getattr(args, "use_cplm_mkn_backoff", False) else None,
+            use_skip_bigram=True if getattr(args, "use_cplm_skip_bigram", False) else None,
+            use_rich_lex_gate=True if getattr(args, "use_cplm_rich_lex_gate", False) else None,
+            use_subword_morphology=True if getattr(args, "use_cplm_subword_morphology", False) else None,
+            lexical_top_k=(
+                int(getattr(args, "cplm_lexical_top_k", 32))
+                if (getattr(args, "use_cplm_novel_lexical_mem", False) and (not had_cplm or explicit_lex_k))
+                else None
+            ),
+        )
+    if (
+        model.cplm_head is not None
+        and model.cplm_head.use_subword_morphology
+        and int(model.cplm_head.morph_indptr.numel()) <= 1
+    ):
+        from orrery.cplm_lexical import build_subword_morphology_csr
+
+        tok_json_path: Path | None = getattr(args, "cplm_morphology_tokenizer_json", None)
+        tok_allowed_root: Path | None = None
+        if tok_json_path is None:
+            for cand_dir in (args.tokenizer, args.model):
+                if cand_dir is not None and (Path(cand_dir) / "tokenizer.json").is_file():
+                    tok_allowed_root = Path(cand_dir)
+                    tok_json_path = tok_allowed_root / "tokenizer.json"
+                    break
+        if tok_json_path is None:
+            raise ValueError(
+                "--use-cplm-subword-morphology requires --cplm-morphology-tokenizer-json or a tokenizer.json "
+                "under --tokenizer / --model"
+            )
+        morph_stem, morph_indptr, morph_members = build_subword_morphology_csr(
+            tok_json_path,
+            vocab_size=int(model.config.vocab_size),
+            sep_token_id=getattr(model.config, "bos_token_id", None),
+            allowed_root=tok_allowed_root,
+        )
+        model.cplm_head.set_subword_morphology_csr(
+            stem_of_tok=morph_stem, indptr=morph_indptr, members=morph_members
+        )
+        print(
+            json.dumps(
+                {
+                    "event": "cplm_morphology_built",
+                    "num_classes": int(morph_indptr.numel()) - 1,
+                    "eligible_tokens": int(morph_members.numel()),
+                    "total_bytes": int((morph_stem.numel() + morph_indptr.numel() + morph_members.numel()) * 2),
+                }
+            ),
+            flush=True,
+        )
+    _needs_post_resume_lex = False
+    if model.cplm_head is not None and model.cplm_head.use_novel_lexical_mem:
+        had_populated_lex = bool(
+            model.cplm_head.lex_uni_keys.numel() > 0 or model.cplm_head.lex_bi_keys.numel() > 0
+        )
+        if not had_populated_lex and args.cplm_lexical_data_dir is None:
+            raise ValueError(
+                "CPLM novel lexical memory is enabled with empty buffers; pass --cplm-lexical-data-dir "
+                "pointing to a disjoint uint16 .bin shard directory."
+            )
+        if args.cplm_lexical_data_dir is not None and (not had_populated_lex or args.resume is None):
+            if args.resume is not None and args.tune == "full":
+                # Defer until after resume state_dict is loaded so we never write a stale receipt before overwrite.
+                _needs_post_resume_lex = True
+            else:
+                from orrery.cplm_lexical import build_cplm_lexical_memory_from_dir
+
+                lex_receipt = build_cplm_lexical_memory_from_dir(
+                    model.cplm_head,
+                    lexical_data_dir=args.cplm_lexical_data_dir,
+                    max_tokens=int(args.cplm_lexical_max_tokens),
+                    min_count=int(args.cplm_lexical_min_count),
+                    skip_tokens=int(args.cplm_lexical_disjoint_skip_tokens),
+                    bos_token_id=getattr(model.config, "bos_token_id", None),
+                    train_source_paths=[args.train],
+                    val_source_paths=[args.validation],
+                    receipt_path=args.out / "cplm_lexical_receipt.json",
+                )
+                print(
+                    json.dumps(
+                        {
+                            "event": "cplm_lexical_built",
+                            "total_tokens_read": lex_receipt["total_tokens_read"],
+                            "uni_contexts": lex_receipt["uni_contexts"],
+                            "bi_contexts": lex_receipt["bi_contexts"],
+                            "stored_entries": lex_receipt["stored_entries"],
+                            "overlap_detected": lex_receipt["disjointness"]["overlap_detected"],
+                            "receipt_sha256": lex_receipt["receipt_sha256"],
+                        }
+                    ),
+                    flush=True,
+                )
     if (
         getattr(args, "use_aux_loss_free_router", False)
         or getattr(args, "router_bias_update_speed", None) is not None
@@ -935,6 +1504,8 @@ def main(argv=None):
         "shared-expert",
         "shared-expert-outputs",
         "routers-only",
+        "cplm-head",
+        "solo-safe-c3",
     )
     if low_rank_tuning and device.type == "cuda" and next(model.parameters()).dtype != torch.bfloat16:
         raise ValueError("Sparse low-rank CUDA training requires a BF16 source export")
@@ -955,13 +1526,17 @@ def main(argv=None):
             tuning_counts = configure_shared_expert(model, outputs_only=(args.tune == "shared-expert-outputs"))
         elif routers_only_tuning:
             tuning_counts = configure_routers_only(model)
+        elif cplm_head_tuning:
+            tuning_counts = configure_cplm_head(model)
+        elif solo_safe_c3_tuning:
+            tuning_counts = configure_solo_safe_c3(model)
         else:
             tuning_counts = configure_sparse_expert_outputs(model)
         # This transfer temporarily detaches the CPU lookup table so it never
         # allocates a GPU copy. Every routed expert participates in this mode.
         from orrery.train_lm import place_model_on_device
         place_model_on_device(model, device, "cpu" if model.model.engram is not None else "off")
-        if (shared_expert_tuning or routers_only_tuning) and device.type == "cuda":
+        if (shared_expert_tuning or routers_only_tuning or cplm_head_tuning or solo_safe_c3_tuning) and device.type == "cuda":
             promoted_dtypes = promote_trainable_to_fp32(model)
     else:
         model.to(device)
@@ -1000,7 +1575,7 @@ def main(argv=None):
     if sparse_tuning:
         objective = (
             "assistant_token_cross_entropy"
-            if shared_expert_tuning
+            if (shared_expert_tuning or cplm_head_tuning or solo_safe_c3_tuning)
             else "assistant_token_cross_entropy_plus_router_load_balance"
         )
         config.update(base_model=(lowrank_base_identity(args.model) if low_rank_tuning else base_model_identity(args.model)), trainable_parameters=tuning_counts,
@@ -1054,8 +1629,41 @@ def main(argv=None):
                 raise ValueError("Sparse tuning requires an adapter checkpoint from the same mode")
             load_sparse_parameter_state(model, saved["model"])
         else:
+            from orrery.cplm_lexical import sync_dynamic_lexical_buffers
+
+            sync_dynamic_lexical_buffers(model, saved["model"])
             model.load_state_dict(saved["model"], strict=True)
             load_router_pi_integrals(model, saved.get("router_pi_integrals"))
+            if _needs_post_resume_lex and model.cplm_head is not None and (
+                model.cplm_head.lex_uni_keys.numel() == 0 and model.cplm_head.lex_bi_keys.numel() == 0
+            ):
+                from orrery.cplm_lexical import build_cplm_lexical_memory_from_dir
+
+                lex_receipt = build_cplm_lexical_memory_from_dir(
+                    model.cplm_head,
+                    lexical_data_dir=args.cplm_lexical_data_dir,
+                    max_tokens=int(args.cplm_lexical_max_tokens),
+                    min_count=int(args.cplm_lexical_min_count),
+                    skip_tokens=int(args.cplm_lexical_disjoint_skip_tokens),
+                    bos_token_id=getattr(model.config, "bos_token_id", None),
+                    train_source_paths=[args.train],
+                    val_source_paths=[args.validation],
+                    receipt_path=args.out / "cplm_lexical_receipt.json",
+                )
+                print(
+                    json.dumps(
+                        {
+                            "event": "cplm_lexical_built",
+                            "total_tokens_read": lex_receipt["total_tokens_read"],
+                            "uni_contexts": lex_receipt["uni_contexts"],
+                            "bi_contexts": lex_receipt["bi_contexts"],
+                            "stored_entries": lex_receipt["stored_entries"],
+                            "overlap_detected": lex_receipt["disjointness"]["overlap_detected"],
+                            "receipt_sha256": lex_receipt["receipt_sha256"],
+                        }
+                    ),
+                    flush=True,
+                )
         optimizer.load_state_dict(saved["optimizer"])
         step, epoch, cursor, best_loss = saved["step"], saved["epoch"], saved["cursor"], saved["best_loss"]
         best_step = saved.get("best_step")
@@ -1275,7 +1883,7 @@ def main(argv=None):
     else:
         if promoted_dtypes:
             restore_param_dtypes(raw, promoted_dtypes)
-        export_model(raw, tokenizer, export_root / "last", metadata)
+        export_model(raw, tokenizer, export_root / "last", metadata, lexical_receipt_sources=(args.out, args.model))
     if sparse_tuning:
         if promoted_dtypes:
             promote_trainable_to_fp32(raw)
@@ -1288,7 +1896,7 @@ def main(argv=None):
     else:
         if promoted_dtypes:
             restore_param_dtypes(raw, promoted_dtypes)
-        export_model(raw, tokenizer, export_root / "best", metadata)
+        export_model(raw, tokenizer, export_root / "best", metadata, lexical_receipt_sources=(args.out, args.model))
     if clock_reporting:
         clock_result = {"step": step,"current_step": step,"planned_steps": args.steps,
                             "export_root": str(export_root.resolve()),"stopped_by_clock": stopped_by_clock,

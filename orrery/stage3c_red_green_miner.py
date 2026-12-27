@@ -28,9 +28,12 @@ Implements outcome-verified RL/DPO mining discipline:
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import os
+import re
 import secrets
+import stat
 import subprocess
 import sys
 import tempfile
@@ -642,9 +645,20 @@ def mine_dataset(
     timeout_s: float = 3.0,
     max_mem_mb: int = 256,
     python_exe: str | None = None,
+    verify_manifest_path: str | Path | None = None,
+    allowed_root: str | Path | None = None,
 ) -> dict[str, Any]:
     """Mine RED -> GREEN trajectories & outcome-verified DPO pairs across a task batch."""
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_real = os.path.realpath(str(out_dir))
+    out_pfx = out_real if out_real.endswith(os.sep) else out_real + os.sep
+    out_pfx_nc = os.path.normcase(out_pfx)
+    sft_real = os.path.realpath(os.path.join(out_real, "stage3c_red_green_sft.jsonl"))
+    dpo_real = os.path.realpath(os.path.join(out_real, "stage3c_red_green_dpo.jsonl"))
+    rec_real = os.path.realpath(os.path.join(out_real, "STAGE3C_MINING_RECEIPT.json"))
+    for _p in (sft_real, dpo_real, rec_real):
+        if not _p.startswith(out_pfx) or not os.path.normcase(_p).startswith(out_pfx_nc):
+            raise ValueError(f"Output artifact escapes out_dir: {_p}")
+    os.makedirs(out_real, exist_ok=True)
     sft_rows: list[dict[str, Any]] = []
     dpo_rows: list[dict[str, Any]] = []
     counts: Counter[str] = Counter()
@@ -677,10 +691,10 @@ def mine_dataset(
         if ep["dpo_pair"] is not None:
             dpo_rows.append(ep["dpo_pair"])
 
-    (out_dir / "stage3c_red_green_sft.jsonl").write_text(
+    Path(sft_real).write_text(
         "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in sft_rows), encoding="utf-8"
     )
-    (out_dir / "stage3c_red_green_dpo.jsonl").write_text(
+    Path(dpo_real).write_text(
         "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in dpo_rows), encoding="utf-8"
     )
     evaluated = max(1, counts["tasks_evaluated"])
@@ -698,5 +712,754 @@ def mine_dataset(
         "sft_trajectories_written": len(sft_rows),
         "dpo_pairs_written": len(dpo_rows),
     }
-    (out_dir / "STAGE3C_MINING_RECEIPT.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    Path(rec_real).write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    if verify_manifest_path is not None:
+        eff_root = allowed_root if allowed_root is not None else out_real
+        resolved = resolve_stage3c_generation(verify_manifest_path, allowed_root=eff_root)
+        receipt["verified_generation_run_id"] = resolved["run_id"]
+        receipt["verified_artifact_count"] = len(resolved["artifacts"])
     return receipt
+
+
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+_MAX_MINER_JSONL_BYTES = 32 * 1024 * 1024
+
+
+def _assert_no_symlink_or_reparse_chain(
+    raw_path: Path, *, label: str, allowed_root: str | Path | None = None
+) -> None:
+    """Reject symlinks and Windows reparse points on `raw_path` and its ancestors before `realpath()`."""
+    import stat
+
+    raw_str = str(raw_path)
+    if "\x00" in raw_str:
+        raise ValueError(f"Unsafe NUL byte in {label}: {raw_path!r}")
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", _FILE_ATTRIBUTE_REPARSE_POINT)
+    seen: set[str] = set()
+
+    def _visit(cand: str) -> None:
+        if not cand or cand in seen:
+            return
+        seen.add(cand)
+        try:
+            st = os.lstat(cand)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise ValueError(f"Cannot inspect {label} path component: {type(exc).__name__}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"Refusing symlink in {label} path component")
+        if int(getattr(st, "st_file_attributes", 0) or 0) & reparse_flag:
+            raise ValueError(f"Refusing reparse point in {label} path component")
+
+    if allowed_root is not None:
+        if any(part == ".." for part in raw_path.parts):
+            raise ValueError(f"{label} contains parent traversal")
+        root_real = os.path.realpath(str(allowed_root))
+        root_pfx = root_real if root_real.endswith(os.sep) else root_real + os.sep
+        root_nc = os.path.normcase(root_real)
+        root_pfx_nc = os.path.normcase(root_pfx)
+        cand_abs = os.path.abspath(raw_str)
+        cand_nc = os.path.normcase(cand_abs)
+        if (cand_abs != root_real and not cand_abs.startswith(root_pfx)) or (
+            cand_nc != root_nc and not cand_nc.startswith(root_pfx_nc)
+        ):
+            raise ValueError(f"{label} escapes allowed_root")
+        _visit(root_real)
+        rel = os.path.relpath(cand_abs, root_real)
+        if rel not in ("", "."):
+            cur_s = root_real
+            for part in Path(rel).parts:
+                if part in ("", "."):
+                    continue
+                if part == "..":
+                    raise ValueError(f"{label} escapes allowed_root")
+                cur_s = os.path.join(cur_s, part)
+                cur_abs = os.path.abspath(cur_s)
+                if not cur_abs.startswith(root_pfx) or not os.path.normcase(cur_abs).startswith(root_pfx_nc):
+                    raise ValueError(f"{label} escapes allowed_root")
+                _visit(cur_abs)
+        return
+
+    candidates: list[str] = []
+    parts = raw_path.parts
+    if parts:
+        acc = parts[0]
+        candidates.append(acc)
+        for part in parts[1:]:
+            acc = os.path.join(acc, part)
+            candidates.append(acc)
+    cur = Path(os.path.abspath(raw_str))
+    while True:
+        candidates.append(str(cur))
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    for cand in candidates:
+        _visit(cand)
+
+
+def _read_jsonl_confined(raw_path: Path, allowed_root: str, *, label: str) -> list[dict[str, Any]]:
+    import stat
+
+    root_real = os.path.realpath(allowed_root)
+    root_pfx = root_real if root_real.endswith(os.sep) else root_real + os.sep
+    root_nc = os.path.normcase(root_real)
+    root_pfx_nc = os.path.normcase(root_pfx)
+    _assert_no_symlink_or_reparse_chain(raw_path, label=label, allowed_root=root_real)
+    target_real = os.path.realpath(str(raw_path))
+    if (
+        (target_real != root_real and not target_real.startswith(root_pfx))
+        or (
+            os.path.normcase(target_real) != root_nc
+            and not os.path.normcase(target_real).startswith(root_pfx_nc)
+        )
+    ):
+        raise ValueError(f"{label} escapes allowed_root: {raw_path}")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(target_real, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{label} is not a regular file: {raw_path}")
+        if int(st.st_size) > _MAX_MINER_JSONL_BYTES:
+            raise ValueError(f"{label} exceeds {_MAX_MINER_JSONL_BYTES} bytes: {raw_path}")
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            data = fh.read(_MAX_MINER_JSONL_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(data) > _MAX_MINER_JSONL_BYTES:
+        raise ValueError(f"{label} exceeds {_MAX_MINER_JSONL_BYTES} bytes: {raw_path}")
+    rows: list[dict[str, Any]] = []
+    for lineno, line in enumerate(data.decode("utf-8").splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        obj = json.loads(stripped)
+        if not isinstance(obj, dict):
+            raise ValueError(f"{label} line {lineno} must be a JSON object")
+        rows.append(obj)
+    return rows
+
+
+_STAGE3C_MANIFEST_SCHEMA = "orrery_stage3c_generation_manifest_v1"
+_STAGE3C_ARTIFACT_FILES = (
+    ("sft", "stage3c_red_green_sft.jsonl", True),
+    ("dpo", "stage3c_red_green_dpo.jsonl", True),
+    ("receipt", "STAGE3C_MINING_RECEIPT.json", False),
+)
+_LOWER_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _read_bounded_json_nofollow(path_real: str, *, label: str, max_bytes: int = _MAX_MINER_JSONL_BYTES) -> Any:
+    import stat
+
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", _FILE_ATTRIBUTE_REPARSE_POINT)
+    st_before = os.lstat(path_real)
+    if stat.S_ISLNK(st_before.st_mode) or (int(getattr(st_before, "st_file_attributes", 0) or 0) & reparse_flag):
+        raise ValueError(f"Refusing symlink/reparse {label}")
+    if not stat.S_ISREG(st_before.st_mode):
+        raise ValueError(f"{label} is not a regular file")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path_real, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino, st.st_size) != (
+            st_before.st_dev, st_before.st_ino, st_before.st_size
+        ):
+            raise ValueError(f"{label} changed during open")
+        fsize = int(st.st_size)
+        if fsize > max_bytes:
+            raise ValueError(f"{label} exceeds {max_bytes} bytes")
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            raw = fh.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise ValueError(f"{label} exceeds {max_bytes} bytes")
+    finally:
+        os.close(fd)
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as exc:
+        raise ValueError(f"Malformed JSON in {label}: {exc}") from exc
+
+
+def _hash_file_and_count(
+    path: Path,
+    *,
+    count_jsonl_rows: bool,
+    fsync_file: bool = False,
+    max_bytes: int = _MAX_MINER_JSONL_BYTES,
+) -> dict[str, Any]:
+    import stat
+
+    h = hashlib.sha256()
+    nbytes = 0
+    rows = 0
+    path_real = os.path.realpath(str(path))
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", _FILE_ATTRIBUTE_REPARSE_POINT)
+    st_before = os.lstat(path_real)
+    if stat.S_ISLNK(st_before.st_mode) or (int(getattr(st_before, "st_file_attributes", 0) or 0) & reparse_flag):
+        raise ValueError("Refusing symlink/reparse Stage3C artifact")
+    if not stat.S_ISREG(st_before.st_mode):
+        raise ValueError("Stage3C artifact is not a regular file")
+    flags = (os.O_RDWR if fsync_file else os.O_RDONLY) | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path_real, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino, st.st_size) != (
+            st_before.st_dev, st_before.st_ino, st_before.st_size
+        ):
+            raise ValueError("Stage3C artifact changed during open")
+        if int(st.st_size) > max_bytes:
+            raise ValueError(f"Stage3C artifact exceeds {max_bytes} bytes")
+        if fsync_file:
+            os.fsync(fd)
+        tail = b""
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                nbytes += len(chunk)
+                if nbytes > max_bytes:
+                    raise ValueError(f"Stage3C artifact exceeds {max_bytes} bytes")
+                h.update(chunk)
+                if count_jsonl_rows:
+                    data = tail + chunk
+                    lines = data.split(b"\n")
+                    tail = lines.pop()
+                    for ln in lines:
+                        if ln.decode("utf-8").strip():
+                            rows += 1
+        if count_jsonl_rows and tail:
+            if tail.decode("utf-8").strip():
+                rows += 1
+    finally:
+        os.close(fd)
+    info: dict[str, Any] = {"sha256": h.hexdigest(), "bytes": nbytes}
+    if count_jsonl_rows:
+        info["row_count"] = rows
+    return info
+
+
+def _validate_rel_generation_path(rel: Any, *, base_dir: str, label: str) -> Path:
+    if not isinstance(rel, str) or not rel or "\x00" in rel:
+        raise ValueError(f"Invalid relative artifact path for {label}: {rel!r}")
+    if rel.startswith("/") or rel.startswith("\\") or (len(rel) >= 2 and rel[1] == ":"):
+        raise ValueError(f"Artifact path for {label} must be relative: {rel!r}")
+    parts = Path(rel.replace("\\", "/")).parts
+    if not parts or any(p in ("", ".", "..") for p in parts):
+        raise ValueError(f"Unsafe relative artifact path for {label}: {rel!r}")
+    candidate = Path(base_dir).joinpath(*parts)
+    _assert_no_symlink_or_reparse_chain(candidate, label=label, allowed_root=base_dir)
+    base_real = os.path.realpath(base_dir)
+    base_pfx = base_real if base_real.endswith(os.sep) else base_real + os.sep
+    cand_real = os.path.realpath(str(candidate))
+    if not cand_real.startswith(base_pfx) or not os.path.normcase(cand_real).startswith(os.path.normcase(base_pfx)):
+        raise ValueError(f"Artifact path for {label} escapes manifest directory: {rel!r}")
+    return Path(cand_real)
+
+
+def resolve_stage3c_generation(
+    manifest_or_receipt_path: str | Path,
+    *,
+    allowed_root: str | Path | None = None,
+) -> dict[str, Any]:
+    """Resolve and SHA-256-verify an atomically published Stage3C generation."""
+    target = Path(manifest_or_receipt_path)
+    root_real: str | None = None
+    root_pfx = ""
+    root_pfx_nc = ""
+    if allowed_root is not None:
+        _assert_no_symlink_or_reparse_chain(Path(allowed_root), label="allowed_root")
+        root_real = os.path.realpath(str(allowed_root))
+        root_pfx = root_real if root_real.endswith(os.sep) else root_real + os.sep
+        root_pfx_nc = os.path.normcase(root_pfx)
+    _assert_no_symlink_or_reparse_chain(target, label="stage3c manifest/receipt path", allowed_root=root_real)
+    target_real_str = os.path.realpath(str(target))
+    if root_real is not None and (
+        not target_real_str.startswith(root_pfx) or not os.path.normcase(target_real_str).startswith(root_pfx_nc)
+    ):
+        raise ValueError("stage3c manifest/receipt path escapes allowed_root")
+    target_real = Path(target_real_str)
+
+    # Check manifest suffix or sibling <target>.manifest.json FIRST so a truncated convenience
+    # receipt never prevents resolving the authoritative atomic manifest pointer.
+    sibling_manifest = target_real.with_name(target_real.name + ".manifest.json")
+    manifest_path_str: str | None = None
+    if target_real.name.endswith(".manifest.json"):
+        manifest_path_str = target_real_str
+    elif os.path.lexists(str(sibling_manifest)):
+        _assert_no_symlink_or_reparse_chain(sibling_manifest, label="stage3c manifest pointer", allowed_root=root_real)
+        sib_real = os.path.realpath(str(sibling_manifest))
+        if root_real is not None and (
+            not sib_real.startswith(root_pfx) or not os.path.normcase(sib_real).startswith(root_pfx_nc)
+        ):
+            raise ValueError("stage3c manifest pointer escapes allowed_root")
+        manifest_path_str = sib_real
+
+    if manifest_path_str is not None:
+        manifest_real = os.path.realpath(manifest_path_str)
+        if root_real is not None and (
+            not manifest_real.startswith(root_pfx) or not os.path.normcase(manifest_real).startswith(root_pfx_nc)
+        ):
+            raise ValueError("stage3c manifest pointer escapes allowed_root")
+        manifest = _read_bounded_json_nofollow(manifest_real, label="stage3c manifest")
+        manifest_path = Path(manifest_real)
+    else:
+        raw_doc = _read_bounded_json_nofollow(target_real_str, label="stage3c manifest/receipt")
+        if not isinstance(raw_doc, dict) or raw_doc.get("schema") != _STAGE3C_MANIFEST_SCHEMA:
+            raise ValueError("Stage3C generation manifest pointer not found")
+        manifest = raw_doc
+        manifest_path = target_real
+
+    if not isinstance(manifest, dict) or manifest.get("schema") != _STAGE3C_MANIFEST_SCHEMA:
+        raise ValueError("Invalid Stage3C generation manifest")
+
+    run_id = manifest.get("run_id")
+    if (
+        not isinstance(run_id, str)
+        or not run_id
+        or re.fullmatch(r"[A-Za-z0-9._-]+", run_id) is None
+        or run_id in {".", ".."}
+    ):
+        raise ValueError("Stage3C manifest missing valid run_id")
+    gen_rel = manifest.get("generation_dir")
+    base_dir = os.path.realpath(str(manifest_path.parent))
+    base_pfx = base_dir if base_dir.endswith(os.sep) else base_dir + os.sep
+    base_pfx_nc = os.path.normcase(base_pfx)
+    gen_dir = _validate_rel_generation_path(gen_rel, base_dir=base_dir, label="generation_dir")
+    gen_dir_real = os.path.realpath(str(gen_dir))
+    if not gen_dir_real.startswith(base_pfx) or not os.path.normcase(gen_dir_real).startswith(base_pfx_nc):
+        raise ValueError("Stage3C generation_dir escapes manifest directory")
+    expected_gen_name = f"gen-{run_id}"
+    if (
+        os.path.basename(gen_dir_real) != expected_gen_name
+        or os.path.basename(os.path.dirname(gen_dir_real)) != "generations"
+    ):
+        raise ValueError(
+            f"Stage3C generation_dir {gen_rel!r} must match canonical generations/{expected_gen_name} layout"
+        )
+    if not os.path.isdir(gen_dir_real):
+        raise ValueError("Stage3C generation directory missing")
+    gen_dir_pfx = gen_dir_real if gen_dir_real.endswith(os.sep) else gen_dir_real + os.sep
+    gen_dir_pfx_nc = os.path.normcase(gen_dir_pfx)
+    gen_dir_nc = os.path.normcase(gen_dir_real)
+    artifacts = manifest.get("artifacts")
+    if not isinstance(artifacts, dict):
+        raise ValueError("Stage3C manifest missing artifacts mapping")
+
+    resolved_paths: dict[str, Path] = {}
+    verified_artifacts: dict[str, dict[str, Any]] = {}
+    for key, fname, is_jsonl in _STAGE3C_ARTIFACT_FILES:
+        entry = artifacts.get(key)
+        if not isinstance(entry, dict):
+            raise ValueError(f"Stage3C manifest missing artifact entry {key!r}")
+        exp_sha = entry.get("sha256")
+        if not isinstance(exp_sha, str) or not _LOWER_SHA256_RE.fullmatch(exp_sha):
+            raise ValueError(f"Stage3C manifest invalid sha256 for {key!r}")
+        exp_bytes = entry.get("bytes")
+        if isinstance(exp_bytes, bool) or not isinstance(exp_bytes, int) or exp_bytes < 0:
+            raise ValueError(f"Stage3C manifest invalid bytes for {key!r}")
+        art_path = _validate_rel_generation_path(entry.get("path"), base_dir=base_dir, label=f"artifact.{key}")
+        art_real = os.path.realpath(str(art_path))
+        if (
+            not art_real.startswith(base_pfx)
+            or not os.path.normcase(art_real).startswith(base_pfx_nc)
+            or not art_real.startswith(gen_dir_pfx)
+            or not os.path.normcase(art_real).startswith(gen_dir_pfx_nc)
+            or os.path.normcase(os.path.dirname(art_real)) != gen_dir_nc
+            or os.path.basename(art_real) != fname
+        ):
+            raise ValueError(
+                f"Stage3C artifact {key!r} is not bound to canonical {expected_gen_name}/{fname}"
+            )
+        actual = _hash_file_and_count(Path(art_real), count_jsonl_rows=is_jsonl, fsync_file=False)
+        if actual["sha256"] != exp_sha or actual["bytes"] != exp_bytes:
+            raise ValueError(
+                f"Stage3C artifact {key!r} digest/size mismatch: "
+                f"expected ({exp_sha}, {exp_bytes}), got ({actual['sha256']}, {actual['bytes']})"
+            )
+        if is_jsonl:
+            exp_rows = entry.get("row_count")
+            if isinstance(exp_rows, bool) or not isinstance(exp_rows, int) or exp_rows != actual["row_count"]:
+                raise ValueError(
+                    f"Stage3C artifact {key!r} row_count mismatch: expected {exp_rows!r}, got {actual['row_count']}"
+                )
+        resolved_paths[key] = Path(art_real)
+        verified_artifacts[key] = dict(entry)
+
+    receipt_real = os.path.realpath(str(resolved_paths["receipt"]))
+    if (
+        not receipt_real.startswith(base_pfx)
+        or not os.path.normcase(receipt_real).startswith(base_pfx_nc)
+        or not receipt_real.startswith(gen_dir_pfx)
+        or not os.path.normcase(receipt_real).startswith(gen_dir_pfx_nc)
+    ):
+        raise ValueError("Stage3C receipt escapes generation directory")
+    receipt_data = _read_bounded_json_nofollow(receipt_real, label="stage3c receipt")
+    if not isinstance(receipt_data, dict):
+        raise ValueError("Stage3C receipt artifact is not a JSON object")
+    return {
+        "schema": _STAGE3C_MANIFEST_SCHEMA,
+        "run_id": run_id,
+        "manifest_path": manifest_path,
+        "generation_dir": Path(gen_dir_real),
+        "paths": resolved_paths,
+        "artifacts": verified_artifacts,
+        "receipt": receipt_data,
+    }
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Confined CLI wrapping `mine_dataset` with atomic generation publish."""
+    import argparse
+    import shutil
+
+    parser = argparse.ArgumentParser(description="Run Stage 3C RED->GREEN dataset mining (confined, atomic outputs).")
+    parser.add_argument("--input", type=Path, default=None, help="Input JSONL of MiningTask objects")
+    parser.add_argument("--responses-jsonl", type=Path, default=None, help="JSONL mapping task_id to response(s)")
+    parser.add_argument("--output", type=Path, default=None, help="Output directory for SFT/DPO JSONL + receipt")
+    parser.add_argument("--resolve-generation", type=Path, default=None, help="Resolve and SHA-256-verify a Stage 3C manifest/receipt")
+    parser.add_argument("--allowed-root", type=Path, required=True, help="Allowed root directory for path confinement")
+    parser.add_argument(
+        "--manifest-out",
+        type=Path,
+        default=None,
+        help="Optional explicit manifest pointer JSON path (default: <output>/STAGE3C_MINING_RECEIPT.json.manifest.json)",
+    )
+    parser.add_argument("--max-rounds", type=int, default=3)
+    parser.add_argument("--timeout-s", type=float, default=3.0)
+    parser.add_argument("--max-mem-mb", type=int, default=256)
+    args = parser.parse_args(argv)
+
+    if args.resolve_generation is not None:
+        _assert_no_symlink_or_reparse_chain(args.allowed_root, label="allowed_root")
+        root_real = os.path.realpath(str(args.allowed_root))
+        resolved = resolve_stage3c_generation(args.resolve_generation, allowed_root=root_real)
+        sanitized_artifacts = {
+            key: {
+                "name": os.path.basename(str(meta.get("path", ""))),
+                "sha256": meta["sha256"],
+                "bytes": meta["bytes"],
+                **({"row_count": meta["row_count"]} if "row_count" in meta else {}),
+            }
+            for key, meta in sorted(resolved["artifacts"].items())
+        }
+        out_doc = {
+            "schema": resolved["schema"],
+            "valid": True,
+            "run_id": resolved["run_id"],
+            "generation_name": resolved["generation_dir"].name,
+            "manifest_name": resolved["manifest_path"].name,
+            "artifacts": sanitized_artifacts,
+            "receipt": resolved["receipt"],
+        }
+        print(json.dumps(out_doc, indent=2, sort_keys=True))
+        return 0
+
+    if args.input is None or args.responses_jsonl is None or args.output is None:
+        parser.error("--input, --responses-jsonl, and --output are required unless --resolve-generation is specified")
+
+    if args.max_rounds < 1:
+        raise ValueError("--max-rounds must be >= 1")
+    if args.timeout_s <= 0:
+        raise ValueError("--timeout-s must be > 0")
+    if args.max_mem_mb < 1:
+        raise ValueError("--max-mem-mb must be >= 1")
+
+    _assert_no_symlink_or_reparse_chain(args.allowed_root, label="allowed_root")
+    root_real = os.path.realpath(str(args.allowed_root))
+    root_pfx = root_real if root_real.endswith(os.sep) else root_real + os.sep
+    root_nc = os.path.normcase(root_real)
+    root_pfx_nc = os.path.normcase(root_pfx)
+
+    _assert_no_symlink_or_reparse_chain(args.input, label="input", allowed_root=root_real)
+    in_real = os.path.realpath(str(args.input))
+    if (in_real != root_real and not in_real.startswith(root_pfx)) or not os.path.normcase(in_real).startswith(root_pfx_nc):
+        raise ValueError(f"input escapes allowed_root: {args.input}")
+
+    _assert_no_symlink_or_reparse_chain(args.responses_jsonl, label="responses_jsonl", allowed_root=root_real)
+    resp_real = os.path.realpath(str(args.responses_jsonl))
+    if (resp_real != root_real and not resp_real.startswith(root_pfx)) or not os.path.normcase(resp_real).startswith(root_pfx_nc):
+        raise ValueError(f"responses_jsonl escapes allowed_root: {args.responses_jsonl}")
+
+    _assert_no_symlink_or_reparse_chain(args.output, label="output", allowed_root=root_real)
+    out_real = os.path.realpath(str(args.output))
+    if (
+        (out_real != root_real and not out_real.startswith(root_pfx))
+        or (
+            os.path.normcase(out_real) != root_nc
+            and not os.path.normcase(out_real).startswith(root_pfx_nc)
+        )
+    ):
+        raise ValueError(f"output escapes allowed_root: {args.output}")
+    if os.path.exists(out_real) and not os.path.isdir(out_real):
+        raise ValueError(f"output path exists and is not a directory: {args.output}")
+
+    def _require_str_seq(val: Any, *, field: str, row_idx: int) -> tuple[str, ...]:
+        if isinstance(val, (str, bytes)) or not isinstance(val, (list, tuple)):
+            raise ValueError(f"input task row {row_idx} field {field!r} must be a list of strings")
+        out_items: list[str] = []
+        for elem in val:
+            if not isinstance(elem, str):
+                raise ValueError(f"input task row {row_idx} field {field!r} must contain only strings")
+            out_items.append(elem)
+        return tuple(out_items)
+
+    raw_tasks = _read_jsonl_confined(Path(in_real), root_real, label="input")
+    tasks: list[MiningTask] = []
+    seen_tids: set[str] = set()
+    seen_prompts: set[str] = set()
+    for idx, row in enumerate(raw_tasks):
+        for req_key in ("task_id", "prompt", "public_tests", "hidden_tests"):
+            if req_key not in row:
+                raise ValueError(f"input task row {idx} missing required field {req_key!r}")
+        tid_s = row["task_id"]
+        prompt_s = row["prompt"]
+        if not isinstance(tid_s, str) or not tid_s:
+            raise ValueError(f"input task row {idx} 'task_id' must be a non-empty string")
+        if not isinstance(prompt_s, str) or not prompt_s:
+            raise ValueError(f"input task row {idx} 'prompt' must be a non-empty string")
+        if tid_s in seen_tids:
+            raise ValueError(f"input contains duplicate task_id: {tid_s!r}")
+        if prompt_s in seen_prompts:
+            raise ValueError(f"input contains duplicate prompt: {tid_s!r}")
+        seen_tids.add(tid_s)
+        seen_prompts.add(prompt_s)
+        imports_raw = row.get("imports", ())
+        tasks.append(
+            MiningTask(
+                task_id=tid_s,
+                prompt=prompt_s,
+                public_tests=_require_str_seq(row["public_tests"], field="public_tests", row_idx=idx),
+                hidden_tests=_require_str_seq(row["hidden_tests"], field="hidden_tests", row_idx=idx),
+                imports=_require_str_seq(imports_raw, field="imports", row_idx=idx),
+                language=str(row.get("language", "python")),
+            )
+        )
+
+    raw_resps = _read_jsonl_confined(Path(resp_real), root_real, label="responses_jsonl")
+    resp_map: dict[str, list[str]] = {}
+    for idx, row in enumerate(raw_resps):
+        tid = row.get("task_id")
+        if not isinstance(tid, str) or not tid:
+            raise ValueError(f"responses_jsonl row {idx} missing valid task_id")
+        if tid not in seen_tids:
+            raise ValueError(f"responses_jsonl row {idx} references unknown task_id: {tid!r}")
+        if tid in resp_map:
+            raise ValueError(f"responses_jsonl contains duplicate task_id: {tid!r}")
+        if "responses" in row:
+            vals = row["responses"]
+            if not isinstance(vals, list) or not all(isinstance(v, str) for v in vals):
+                raise ValueError(f"responses_jsonl row {idx} 'responses' must be a list of strings")
+            if len(vals) == 0:
+                raise ValueError(f"responses_jsonl row {idx} 'responses' must be non-empty for task_id {tid!r}")
+            resp_map[tid] = list(vals)
+        elif "response" in row and isinstance(row["response"], str):
+            resp_map[tid] = [row["response"]]
+        else:
+            raise ValueError(f"responses_jsonl row {idx} must provide 'response' or 'responses'")
+
+    missing_tids = sorted(seen_tids - set(resp_map.keys()))
+    if missing_tids:
+        raise ValueError(f"responses_jsonl missing responses for task_id(s): {missing_tids}")
+    if set(resp_map.keys()) != seen_tids:
+        raise ValueError("responses_jsonl task_id set does not match input tasks")
+
+    prompt_to_tid = {t.prompt: t.task_id for t in tasks}
+
+    def _generate_fn(messages: list[dict[str, str]], rnd: int) -> str:
+        prompt_text = next((m["content"] for m in messages if m.get("role") == "user"), "")
+        tid = prompt_to_tid.get(prompt_text)
+        if tid is None or tid not in resp_map or not resp_map[tid]:
+            raise ValueError(f"Missing response sequence for task_id {tid!r}")
+        seq = resp_map[tid]
+        return seq[min(max(0, rnd - 1), len(seq) - 1)]
+
+    if args.manifest_out is not None:
+        _assert_no_symlink_or_reparse_chain(args.manifest_out, label="manifest_out", allowed_root=root_real)
+        manifest_real = os.path.realpath(str(args.manifest_out))
+        if (
+            not manifest_real.startswith(root_pfx)
+            or not os.path.normcase(manifest_real).startswith(root_pfx_nc)
+        ):
+            raise ValueError(f"manifest_out escapes allowed_root: {args.manifest_out}")
+        if os.path.isdir(manifest_real):
+            raise ValueError(f"manifest_out must be a file path, not a directory: {args.manifest_out}")
+        manifest_path = Path(manifest_real)
+    else:
+        manifest_raw = Path(os.path.join(out_real, "STAGE3C_MINING_RECEIPT.json.manifest.json"))
+        _assert_no_symlink_or_reparse_chain(manifest_raw, label="manifest_out", allowed_root=root_real)
+        manifest_real = os.path.realpath(str(manifest_raw))
+        if (
+            not manifest_real.startswith(root_pfx)
+            or not os.path.normcase(manifest_real).startswith(root_pfx_nc)
+        ):
+            raise ValueError("default manifest_out escapes allowed_root")
+        manifest_path = Path(manifest_real)
+
+    # Require manifest_base to equal out_real or be an ancestor directory of out_real so
+    # relative paths inside the manifest never contain '..' segments.
+    manifest_base = os.path.realpath(str(manifest_path.parent))
+    mb_pfx = manifest_base if manifest_base.endswith(os.sep) else manifest_base + os.sep
+    mb_nc = os.path.normcase(manifest_base)
+    mb_pfx_nc = os.path.normcase(mb_pfx)
+    out_nc = os.path.normcase(out_real)
+    if (out_real != manifest_base and not out_real.startswith(mb_pfx)) or (
+        out_nc != mb_nc and not out_nc.startswith(mb_pfx_nc)
+    ):
+        raise ValueError(
+            "manifest_out parent directory must equal --output or be an ancestor of --output"
+        )
+    if (manifest_base != root_real and not manifest_base.startswith(root_pfx)) or (
+        mb_nc != root_nc and not mb_nc.startswith(root_pfx_nc)
+    ):
+        raise ValueError("manifest_out parent directory escapes allowed_root")
+
+    # Pre-check convenience destination paths before creating/committing a new generation.
+    for _key, fname, _is_jsonl in _STAGE3C_ARTIFACT_FILES:
+        dst_raw = os.path.join(out_real, fname)
+        _assert_no_symlink_or_reparse_chain(Path(dst_raw), label=fname, allowed_root=root_real)
+        dst_f = os.path.realpath(dst_raw)
+        if not dst_f.startswith(root_pfx) or not os.path.normcase(dst_f).startswith(root_pfx_nc):
+            raise ValueError(f"Artifact path escapes allowed_root: {fname}")
+
+    out_dir_real = os.path.realpath(out_real)
+    if (out_dir_real != root_real and not out_dir_real.startswith(root_pfx)) or (
+        os.path.normcase(out_dir_real) != root_nc
+        and not os.path.normcase(out_dir_real).startswith(root_pfx_nc)
+    ):
+        raise ValueError("output escapes allowed_root")
+    os.makedirs(out_dir_real, exist_ok=True)
+    generations_raw = Path(os.path.join(out_dir_real, "generations"))
+    _assert_no_symlink_or_reparse_chain(generations_raw, label="generations_dir", allowed_root=root_real)
+    generations_dir = os.path.realpath(str(generations_raw))
+    if not generations_dir.startswith(root_pfx) or not os.path.normcase(generations_dir).startswith(root_pfx_nc):
+        raise ValueError("generations_dir escapes allowed_root")
+    os.makedirs(generations_dir, exist_ok=True)
+    os.makedirs(manifest_base, exist_ok=True)
+
+    run_id = secrets.token_hex(12)
+    stage_dir = tempfile.mkdtemp(prefix=".stage3c_tmp_", dir=generations_dir)
+    stage_real = os.path.realpath(stage_dir)
+    if not stage_real.startswith(root_pfx) or not os.path.normcase(stage_real).startswith(root_pfx_nc):
+        raise ValueError(f"Staging directory escapes allowed_root: {stage_dir}")
+    gen_dir = os.path.realpath(os.path.join(generations_dir, f"gen-{run_id}"))
+    if not gen_dir.startswith(root_pfx) or not os.path.normcase(gen_dir).startswith(root_pfx_nc):
+        raise ValueError("generation_dir escapes allowed_root")
+    gen_dir_committed = False
+    manifest_committed = False
+    tmp_manifest_path: str | None = None
+    try:
+        receipt = mine_dataset(
+            tasks,
+            _generate_fn,
+            Path(stage_real),
+            max_rounds=args.max_rounds,
+            timeout_s=args.timeout_s,
+            max_mem_mb=args.max_mem_mb,
+        )
+        # Verify and fsync all three outputs inside staging before exposing the generation dir.
+        artifacts_meta: dict[str, dict[str, Any]] = {}
+        for key, fname, is_jsonl in _STAGE3C_ARTIFACT_FILES:
+            src_raw = os.path.join(stage_real, fname)
+            _assert_no_symlink_or_reparse_chain(Path(src_raw), label=fname, allowed_root=root_real)
+            src_f = Path(os.path.realpath(src_raw))
+            if not str(src_f).startswith(root_pfx) or not os.path.normcase(str(src_f)).startswith(root_pfx_nc):
+                raise ValueError(f"Artifact path escapes allowed_root: {fname}")
+            meta = _hash_file_and_count(src_f, count_jsonl_rows=is_jsonl, fsync_file=True)
+            rel_path = os.path.relpath(os.path.join(gen_dir, fname), manifest_base).replace(os.sep, "/")
+            artifacts_meta[key] = {"path": rel_path, **meta}
+
+        _assert_no_symlink_or_reparse_chain(Path(gen_dir), label="generation_dir", allowed_root=root_real)
+        if not gen_dir.startswith(root_pfx) or not os.path.normcase(gen_dir).startswith(root_pfx_nc):
+            raise ValueError("generation_dir escapes allowed_root")
+        os.replace(stage_real, gen_dir)
+        gen_dir_committed = True
+
+        manifest_doc = {
+            "schema": _STAGE3C_MANIFEST_SCHEMA,
+            "run_id": run_id,
+            "generation_dir": os.path.relpath(gen_dir, manifest_base).replace(os.sep, "/"),
+            "artifacts": artifacts_meta,
+        }
+        mfd, tmp_m = tempfile.mkstemp(prefix=".stage3c_manifest_", suffix=".tmp", dir=manifest_base)
+        tmp_manifest_path = os.path.realpath(tmp_m)
+        if not tmp_manifest_path.startswith(root_pfx) or not os.path.normcase(tmp_manifest_path).startswith(root_pfx_nc):
+            os.close(mfd)
+            raise ValueError("temp manifest path escapes allowed_root")
+        with os.fdopen(mfd, "w", encoding="utf-8", newline="\n") as mfh:
+            mfh.write(json.dumps(manifest_doc, indent=2, sort_keys=True, allow_nan=False) + "\n")
+            mfh.flush()
+            os.fsync(mfh.fileno())
+        _assert_no_symlink_or_reparse_chain(manifest_path, label="manifest_out", allowed_root=root_real)
+        manifest_final = os.path.realpath(str(manifest_path))
+        if not manifest_final.startswith(root_pfx) or not os.path.normcase(manifest_final).startswith(root_pfx_nc):
+            raise ValueError("manifest_out escapes allowed_root")
+        os.replace(tmp_manifest_path, manifest_final)
+        tmp_manifest_path = None
+        manifest_committed = True
+
+        # Update top-level convenience files only after the atomic manifest commit succeeds.
+        rd_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        for _key, fname, _is_jsonl in _STAGE3C_ARTIFACT_FILES:
+            src_raw = Path(os.path.join(gen_dir, fname))
+            dst_raw = os.path.join(out_dir_real, fname)
+            _assert_no_symlink_or_reparse_chain(src_raw, label=fname, allowed_root=root_real)
+            _assert_no_symlink_or_reparse_chain(Path(dst_raw), label=fname, allowed_root=root_real)
+            src_f = os.path.realpath(str(src_raw))
+            dst_f = os.path.realpath(dst_raw)
+            if (
+                not src_f.startswith(root_pfx)
+                or not os.path.normcase(src_f).startswith(root_pfx_nc)
+                or not dst_f.startswith(root_pfx)
+                or not os.path.normcase(dst_f).startswith(root_pfx_nc)
+            ):
+                raise ValueError(f"Artifact path escapes allowed_root: {fname}")
+            tfd, tmp_copy = tempfile.mkstemp(prefix=".stage3c_copy_", suffix=".tmp", dir=out_dir_real)
+            tmp_copy_real = os.path.realpath(tmp_copy)
+            if not tmp_copy_real.startswith(root_pfx) or not os.path.normcase(tmp_copy_real).startswith(root_pfx_nc):
+                os.close(tfd)
+                if os.path.exists(tmp_copy_real):
+                    os.unlink(tmp_copy_real)
+                raise ValueError("temp copy path escapes allowed_root")
+            rfd = -1
+            try:
+                rfd = os.open(src_f, rd_flags)
+                rst = os.fstat(rfd)
+                if not stat.S_ISREG(rst.st_mode):
+                    raise ValueError(f"Artifact source is not a regular file: {fname}")
+                with os.fdopen(rfd, "rb", closefd=False) as rfh, os.fdopen(tfd, "wb") as wfh:
+                    tfd = -1
+                    shutil.copyfileobj(rfh, wfh, length=1 << 20)
+                    wfh.flush()
+                    os.fsync(wfh.fileno())
+                os.replace(tmp_copy_real, dst_f)
+            finally:
+                if rfd >= 0:
+                    os.close(rfd)
+                if tfd >= 0:
+                    os.close(tfd)
+                if os.path.exists(tmp_copy_real):
+                    try:
+                        os.unlink(tmp_copy_real)
+                    except OSError:
+                        pass
+    finally:
+        if tmp_manifest_path is not None and os.path.exists(tmp_manifest_path):
+            try:
+                os.unlink(tmp_manifest_path)
+            except OSError:
+                pass
+        if os.path.exists(stage_real):
+            shutil.rmtree(stage_real, ignore_errors=True)
+        if gen_dir_committed and not manifest_committed and os.path.exists(gen_dir):
+            shutil.rmtree(gen_dir, ignore_errors=True)
+
+    verified = resolve_stage3c_generation(manifest_path, allowed_root=root_real)
+    receipt["verified_generation_run_id"] = verified["run_id"]
+    print(json.dumps(receipt, indent=2, sort_keys=True))
+    return 0 if int(receipt.get("infra_errors", 0)) == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

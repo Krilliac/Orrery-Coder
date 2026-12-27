@@ -658,12 +658,17 @@ def test_flags_off_bit_identical_with_gradient_checkpointing_mask_and_cached_dec
 def test_validate_rejects_engram_and_adaptive_loop_combinations():
     from orrery.configuration_orrery import validate_core_v2_config
 
-    for field in ("use_engram", "use_adaptive_loop", "use_boundary_deliberation"):
+    for field in ("use_adaptive_loop", "use_boundary_deliberation"):
         cfg = _cfg()
         setattr(cfg, field, True)
         cfg.intra_doc_mask = True
         with pytest.raises(ValueError, match="intra_doc_mask"):
             validate_core_v2_config(cfg)
+    # Wave-6 <|file_sep|>-isolates EngramConditionalMemory + CausalDepthwiseConv1d via doc_positions.
+    cfg_engram = _cfg()
+    cfg_engram.use_engram = True
+    cfg_engram.intra_doc_mask = True
+    validate_core_v2_config(cfg_engram)
     for field in ("use_adaptive_loop", "use_boundary_deliberation"):
         cfg = _cfg()
         setattr(cfg, field, True)

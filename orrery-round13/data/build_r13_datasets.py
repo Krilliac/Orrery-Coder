@@ -124,6 +124,7 @@ class R13Decontaminator:
         self.blocked_15grams: set[bytes] = set()
         self.blocked_qa_scopes: set[str] = set(self.base.historical_qa_scopes) | set(R12_RESERVED_QA_SCOPES)
         self.blocked_qa_questions: set[str] = set(self.base.historical_qa_questions)
+        self.qa_rejection_counts: Counter[str] = Counter()
         self.reserved_fn_re: re.Pattern[str] | None = None
         self.sources_loaded: list[str] = []
         self._load_all()
@@ -423,14 +424,23 @@ class R13Decontaminator:
         if cat.startswith("qa_"):
             scope = str(row.get("scope", ""))
             req = str(row.get("request", ""))
+            msgs_txt = "\n".join(m.get("content", "") for m in row.get("messages", [])) if "messages" in row else (row.get("prompt") or "")
+            resp_txt = str(row.get("response", ""))
+            extra_text = f"{msgs_txt}\n{resp_txt}"[:16384]
+            qa_reason = self.base.check_qa(scope, req, extra_text)
+            if qa_reason:
+                self.qa_rejection_counts[qa_reason.split(":", 1)[0]] += 1
+                return qa_reason
             if scope in self.blocked_qa_scopes or "r12-" in scope.casefold():
+                self.qa_rejection_counts["blocked_qa_scope"] += 1
                 return f"blocked_qa_scope:{scope}"
             if req and norm_ws(req) in self.blocked_qa_questions:
+                self.qa_rejection_counts["blocked_qa_question"] += 1
                 return "blocked_qa_question"
             # Check raw text against reserved QA keywords & 15-grams
-            msgs_txt = "\n".join(m.get("content", "") for m in row.get("messages", [])) if "messages" in row else row.get("prompt", "")
-            for ng in ngrams15_hashes(msgs_txt + "\n" + str(row.get("response", ""))):
+            for ng in ngrams15_hashes(msgs_txt + "\n" + resp_txt):
                 if ng in self.blocked_15grams:
+                    self.qa_rejection_counts["blocked_15gram"] += 1
                     return "blocked_15gram"
             return None
 
@@ -1386,7 +1396,11 @@ def build_sft_and_rl(decon: R13Decontaminator, tok: Tokenizer, rng: random.Rando
         "train": summarize_rows(final_train),
         "dev": summarize_rows(final_dev),
         "rl_pools": {"mt_pool": len(rl_mt_pool), "se_pool": len(rl_se_pool), "synth_pool": len(rl_synth_pool)},
-        "filtered_stats": {"synth_blocked": dict(synth_blocked), "debug_workspaces_blocked": dict(dbg_blocked)},
+        "filtered_stats": {
+            "synth_blocked": dict(synth_blocked),
+            "debug_workspaces_blocked": dict(dbg_blocked),
+            "qa_rejection_counts": dict(decon.qa_rejection_counts),
+        },
     }
     write_json(sft_dir / "MANIFEST.json", manifest)
     return manifest, final_train, final_dev, {"mt": rl_mt_pool, "se": rl_se_pool, "synth": rl_synth_pool}

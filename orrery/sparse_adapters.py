@@ -12,8 +12,10 @@ from orrery.modeling_orrery import FlexOlmoMoEFFN
 
 __all__ = [
     "base_model_identity",
+    "configure_cplm_head",
     "configure_routers_only",
     "configure_shared_expert",
+    "configure_solo_safe_c3",
     "configure_sparse_expert_outputs",
     "load_sparse_parameter_state",
     "promote_trainable_to_fp32",
@@ -22,6 +24,34 @@ __all__ = [
     "sparse_parameter_state",
     "sparse_parameters_finite",
 ]
+
+
+def configure_cplm_head(model) -> dict[str, int]:
+    """Freeze 100% of base embeddings, attention, routers and experts; train only ``model.cplm_head``."""
+    cplm = getattr(model, "cplm_head", None)
+    if cplm is None:
+        raise ValueError("--tune cplm-head requires a model with use_cplm_head=True (model.cplm_head)")
+    model.requires_grad_(False)
+    for module in model.modules():
+        if isinstance(module, FlexOlmoMoEFFN) and module.num_experts > 1:
+            module._active_branch_expert = None
+            module._force_active_branch_weight = None
+            module.reset_expert_load_stats_()
+    cplm.requires_grad_(True)
+    if getattr(model, "model", None) is not None and model.model.engram is not None:
+        model.model.engram.place_table_on_cpu()
+        model.config.engram_device = "cpu"
+    total = sum(param.numel() for param in model.parameters())
+    cplm_count = sum(param.numel() for param in cplm.parameters() if param.requires_grad)
+    return {
+        "cplm_head": cplm_count,
+        "trainable": cplm_count,
+        "frozen": total - cplm_count,
+        "total": total,
+        "routers": 0,
+        "expert_outputs": 0,
+        "routed_blocks": sum(1 for m in model.modules() if isinstance(m, FlexOlmoMoEFFN) and m.num_experts > 1),
+    }
 
 
 def configure_routers_only(model) -> dict[str, int]:
@@ -111,8 +141,12 @@ def configure_sparse_expert_outputs(model) -> dict[str, int]:
     if model.model.engram is not None:
         model.model.engram.place_table_on_cpu()
         model.config.engram_device = "cpu"
+    cplm_count = 0
+    if getattr(model, "cplm_head", None) is not None:
+        model.cplm_head.requires_grad_(True)
+        cplm_count = sum(param.numel() for param in model.cplm_head.parameters())
     total = sum(param.numel() for param in model.parameters())
-    trainable_count = output_count + router_count + hero_alpha_count
+    trainable_count = output_count + router_count + hero_alpha_count + cplm_count
     counts = {
         "expert_outputs": output_count,
         "routers": router_count,
@@ -123,6 +157,8 @@ def configure_sparse_expert_outputs(model) -> dict[str, int]:
     }
     if hero_alpha_count > 0:
         counts["hero_alpha"] = hero_alpha_count
+    if cplm_count > 0:
+        counts["cplm_head"] = cplm_count
     return counts
 
 
@@ -155,6 +191,97 @@ def configure_shared_expert(model, *, outputs_only: bool = False) -> dict[str, i
         "trainable": shared_count,
         "frozen": total - shared_count,
         "total": total,
+        "routed_blocks": len(modules),
+    }
+
+
+def configure_solo_safe_c3(model) -> dict[str, int]:
+    """Freeze backbone, experts, shared_expert, and domain_posterior_proj; train only C3 ordinary-dispatch params.
+
+    Trainable parameters: ``router``, ``router_domain_bias``, ``router_logit_bias``, ``router_log_temp``,
+    ``ordinary_adapter_v``, and ``ordinary_adapter_u`` (promoted to FP32).
+    """
+    if int(getattr(model.config, "num_experts", 1) or 1) <= 1:
+        raise ValueError("--tune solo-safe-c3 requires a model with routed experts (num_experts > 1)")
+    modules = [
+        module
+        for module in model.modules()
+        if isinstance(module, FlexOlmoMoEFFN) and module.num_experts > 1
+    ]
+    if not modules:
+        raise ValueError("--tune solo-safe-c3 requires at least one routed MoE block")
+    has_c3 = any(
+        getattr(m, "router_domain_bias", None) is not None
+        or getattr(m, "ordinary_adapter_v", None) is not None
+        for m in modules
+    )
+    if not has_c3:
+        raise ValueError(
+            "--tune solo-safe-c3 requires moe_use_domain_posterior_router=True or "
+            "moe_ordinary_shared_adapter_rank > 0 on the model"
+        )
+    model.requires_grad_(False)
+    router_count = posterior_count = adapter_count = 0
+    for module in modules:
+        module._active_branch_expert = None
+        module._force_active_branch_weight = None
+        module.reset_expert_load_stats_()
+        router_dev = module.router.weight.device
+        if router_dev.type != "meta":
+            for expert in module.experts:
+                first_p = next(expert.parameters(), None)
+                if first_p is not None and first_p.device != router_dev:
+                    expert.to(device=router_dev)
+        module.router.requires_grad_(True)
+        if module.router.weight.dtype != torch.float32 and module.router.weight.device.type != "meta":
+            module.router.weight.data = module.router.weight.data.to(dtype=torch.float32)
+        router_count += sum(param.numel() for param in module.router.parameters())
+
+        # Domain predictor stays frozen by design; only bias/temperature calibration heads train.
+        dom_proj = getattr(module, "domain_posterior_proj", None)
+        if dom_proj is not None:
+            dom_proj.requires_grad_(False)
+            if dom_proj.weight.device.type != "meta":
+                dom_proj.float()
+        for attr in ("router_domain_bias", "router_logit_bias", "router_log_temp"):
+            obj = getattr(module, attr, None)
+            if obj is None:
+                continue
+            if isinstance(obj, torch.nn.Parameter):
+                if obj.dtype != torch.float32 and obj.device.type != "meta":
+                    obj.data = obj.data.to(dtype=torch.float32)
+                obj.requires_grad_(True)
+                obj._no_weight_decay = True
+                posterior_count += obj.numel()
+            else:
+                if obj.weight.device.type != "meta":
+                    obj.float()
+                obj.requires_grad_(True)
+                for p in obj.parameters():
+                    p._no_weight_decay = True
+                    posterior_count += p.numel()
+        for attr in ("ordinary_adapter_v", "ordinary_adapter_u"):
+            obj = getattr(module, attr, None)
+            if obj is None:
+                continue
+            if obj.weight.device.type != "meta":
+                obj.float()
+            obj.requires_grad_(True)
+            for p in obj.parameters():
+                adapter_count += p.numel()
+    if getattr(model, "model", None) is not None and model.model.engram is not None:
+        model.model.engram.place_table_on_cpu()
+        model.config.engram_device = "cpu"
+    total = sum(param.numel() for param in model.parameters())
+    trainable_count = router_count + posterior_count + adapter_count
+    return {
+        "trainable": trainable_count,
+        "frozen": total - trainable_count,
+        "total": total,
+        "routers": router_count,
+        "posterior_router": posterior_count,
+        "ordinary_adapter": adapter_count,
+        "expert_outputs": 0,
         "routed_blocks": len(modules),
     }
 
@@ -195,6 +322,9 @@ def _sparse_trainable_buffers(model) -> dict[str, torch.Tensor]:
                 active_ids.add(id(module.exp_probs_b))
                 if getattr(module, "router_bias_mode", "sign") == "pi":
                     active_ids.add(id(module._expert_load_integral))
+    if getattr(model, "cplm_head", None) is not None and getattr(model.cplm_head, "use_pmi_prior", False):
+        if any(p.requires_grad for p in model.cplm_head.parameters()):
+            active_ids.add(id(model.cplm_head.unigram_log_prior))
     if not active_ids:
         return {}
     return clean_state_dict({name: buf for name, buf in model.named_buffers() if id(buf) in active_ids})

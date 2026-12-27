@@ -46,7 +46,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from orrery.artifact_paths import default_multilang_corpus_dir  # noqa: E402
+from orrery.artifact_paths import default_corpus_dirs  # noqa: E402
 
 DEFAULT_QUOTAS = Path(__file__).resolve().parent / "multilang_quotas.json"
 
@@ -1285,11 +1285,11 @@ def parse_args(argv: Optional[list[str]]) -> argparse.Namespace:
     if args.scan_secrets is not None:
         return args
     if args.out_dir is None or (not args.status and args.tmp_dir is None):
-        corpus_dir = default_multilang_corpus_dir(args.work_root)
+        corpus_dirs = default_corpus_dirs(args.work_root)
         if args.out_dir is None:
-            args.out_dir = corpus_dir / "raw"
+            args.out_dir = corpus_dirs["raw_dir"]
         if args.tmp_dir is None:
-            args.tmp_dir = corpus_dir / "_dl"
+            args.tmp_dir = corpus_dirs["tmp_dir"]
     if args.max_shards is not None and args.max_shards < 1:
         ap.error("--max-shards must be >= 1")
     if not args.status and not args.source:

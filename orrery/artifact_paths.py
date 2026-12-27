@@ -75,6 +75,17 @@ def default_multilang_corpus_dir(work_root: str | Path | None = None) -> Path:
     return default_work_root(work_root) / "orrery-zero" / "corpus_ml"
 
 
+def default_corpus_dirs(work_root: str | Path | None = None) -> dict[str, Path]:
+    """Canonical local multilang corpus layout derived from ``default_multilang_corpus_dir``."""
+    corpus = default_multilang_corpus_dir(work_root)
+    return {
+        "work_root": corpus.parents[1],
+        "corpus_dir": corpus,
+        "raw_dir": corpus / "raw",
+        "tmp_dir": corpus / "_dl",
+    }
+
+
 def portable_path(path: str | Path, root: Path) -> str:
     """Prefer a path under root. External labels retain the basename and an opaque path identifier."""
     raw = os.fspath(path)

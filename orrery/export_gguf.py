@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
 import struct
@@ -77,11 +78,14 @@ GGUF_TYPE_FLOAT64 = 12
 # GGML tensor quantization types (ggml.h)
 GGML_TYPE_F32 = 0
 GGML_TYPE_F16 = 1
+GGML_TYPE_Q4_0 = 2
+GGML_TYPE_Q8_0 = 8
 GGML_TYPE_BF16 = 30
 
 # llama_ftype (llama.h -> general.file_type)
 LLAMA_FTYPE_ALL_F32 = 0
 LLAMA_FTYPE_MOSTLY_F16 = 1
+LLAMA_FTYPE_MOSTLY_Q4_0 = 2
 LLAMA_FTYPE_MOSTLY_BF16 = 32
 
 # llama_token_type (llama-vocab.h)
@@ -107,6 +111,7 @@ OUTTYPE_MAP = {
     "f32": (GGML_TYPE_F32, LLAMA_FTYPE_ALL_F32),
     "f16": (GGML_TYPE_F16, LLAMA_FTYPE_MOSTLY_F16),
     "bf16": (GGML_TYPE_BF16, LLAMA_FTYPE_MOSTLY_BF16),
+    "q4_q8_cpu": (GGML_TYPE_Q8_0, LLAMA_FTYPE_MOSTLY_Q4_0),
 }
 
 
@@ -118,6 +123,68 @@ def _align_up(offset: int, alignment: int = GGUF_DEFAULT_ALIGNMENT) -> int:
 def _pack_string(s: str) -> bytes:
     raw = s.encode("utf-8")
     return struct.pack("<Q", len(raw)) + raw
+
+
+def quantize_q8_0_bytes(tensor: torch.Tensor) -> bytes:
+    """Quantize a tensor to GGML Q8_0 (32-element blocks: ``<f2`` scale + 32 ``int8``, 34 bytes/block)."""
+    t = tensor.detach().cpu().to(torch.float32)
+    if t.numel() > 0 and not bool(torch.isfinite(t).all().item()):
+        raise ValueError("Q8_0 quantization requires finite tensor values")
+    x = t.contiguous().numpy().reshape(-1)
+    if x.size % 32 != 0:
+        raise ValueError(f"Q8_0 quantization requires numel divisible by 32, got {x.size}")
+    if x.size == 0:
+        return b""
+    blocks = x.reshape(-1, 32)
+    amax = np.max(np.abs(blocks), axis=1)
+    d = (amax / 127.0).astype("<f2")
+    d_f32 = d.astype(np.float32)
+    inv_d = np.divide(1.0, d_f32, out=np.zeros_like(d_f32), where=d_f32 != 0.0)
+    qs = np.clip(np.rint(blocks * inv_d[:, None]), -128, 127).astype(np.int8)
+    out = np.empty(blocks.shape[0], dtype=[("d", "<f2"), ("qs", "i1", (32,))])
+    out["d"] = d
+    out["qs"] = qs
+    return out.tobytes()
+
+
+def quantize_q4_0_bytes(tensor: torch.Tensor) -> bytes:
+    """Quantize a tensor to GGML Q4_0 (32-element blocks: ``<f2`` scale + 16 packed nibble bytes, 18 bytes/block)."""
+    t = tensor.detach().cpu().to(torch.float32)
+    if t.numel() > 0 and not bool(torch.isfinite(t).all().item()):
+        raise ValueError("Q4_0 quantization requires finite tensor values")
+    x = t.contiguous().numpy().reshape(-1)
+    if x.size % 32 != 0:
+        raise ValueError(f"Q4_0 quantization requires numel divisible by 32, got {x.size}")
+    if x.size == 0:
+        return b""
+    blocks = x.reshape(-1, 32)
+    idx = np.argmax(np.abs(blocks), axis=1)
+    max_signed = blocks[np.arange(blocks.shape[0]), idx]
+    d = (max_signed / -8.0).astype("<f2")
+    d_f32 = d.astype(np.float32)
+    inv_d = np.divide(1.0, d_f32, out=np.zeros_like(d_f32), where=d_f32 != 0.0)
+    xi = np.clip(np.trunc(blocks * inv_d[:, None] + 8.5), 0, 15).astype(np.uint8)
+    packed = (xi[:, :16] | (xi[:, 16:] << 4)).astype(np.uint8)
+    out = np.empty(blocks.shape[0], dtype=[("d", "<f2"), ("qs", "u1", (16,))])
+    out["d"] = d
+    out["qs"] = packed
+    return out.tobytes()
+
+
+def _select_tensor_ggml_type(
+    gguf_name: str,
+    pytorch_shape: tuple[int, ...],
+    requested_type: int,
+    outtype_key: str,
+) -> int:
+    """Select per-tensor GGML dtype for ``outtype='q4_q8_cpu'`` (leaving F32 tensors untouched)."""
+    if outtype_key != "q4_q8_cpu" or requested_type == GGML_TYPE_F32:
+        return requested_type
+    if len(pytorch_shape) < 2 or int(pytorch_shape[-1]) % 32 != 0:
+        return GGML_TYPE_F32
+    if ".ffn_" in gguf_name and ("_exps." in gguf_name or "_shexp." in gguf_name):
+        return GGML_TYPE_Q4_0
+    return GGML_TYPE_Q8_0
 
 
 def _tensor_to_ggml_bytes(tensor: torch.Tensor, ggml_type: int) -> bytes:
@@ -133,6 +200,10 @@ def _tensor_to_ggml_bytes(tensor: torch.Tensor, ggml_type: int) -> bytes:
         # Pure-PyTorch bfloat16 bit view (zero external ml_dtypes dependency)
         arr = t.to(torch.bfloat16).contiguous().view(torch.uint16).numpy().astype("<u2", copy=False)
         return arr.tobytes()
+    if ggml_type == GGML_TYPE_Q8_0:
+        return quantize_q8_0_bytes(t)
+    if ggml_type == GGML_TYPE_Q4_0:
+        return quantize_q4_0_bytes(t)
     raise ValueError(f"Unsupported output ggml_type={ggml_type}")
 
 
@@ -140,6 +211,11 @@ _GGML_ITEM_BYTES = {
     GGML_TYPE_F32: 4,
     GGML_TYPE_F16: 2,
     GGML_TYPE_BF16: 2,
+}
+
+_GGML_BLOCK_SPEC: dict[int, tuple[int, int]] = {
+    GGML_TYPE_Q4_0: (32, 18),
+    GGML_TYPE_Q8_0: (32, 34),
 }
 
 
@@ -201,20 +277,42 @@ class GGUFWriter:
     ) -> None:
         if len(pytorch_shape) == 0 or len(pytorch_shape) > 4:
             raise ValueError(f"Tensor {name!r} has unsupported rank {len(pytorch_shape)}")
-        if ggml_type not in _GGML_ITEM_BYTES:
-            raise ValueError(f"Unsupported output ggml_type={ggml_type}")
         # PyTorch C-contiguous shape (d_{k-1}, ..., d_0) maps to GGML ne = (d_0, ..., d_{k-1})
         ggml_dims = tuple(int(d) for d in reversed(pytorch_shape))
         numel = 1
         for d in pytorch_shape:
             numel *= int(d)
-        nbytes = numel * _GGML_ITEM_BYTES[ggml_type]
+        if ggml_type in _GGML_ITEM_BYTES:
+            nbytes = numel * _GGML_ITEM_BYTES[ggml_type]
+        elif ggml_type in _GGML_BLOCK_SPEC:
+            block_elems, block_bytes = _GGML_BLOCK_SPEC[ggml_type]
+            if int(pytorch_shape[-1]) % block_elems != 0 or numel % block_elems != 0:
+                raise ValueError(
+                    f"Tensor {name!r} shape {pytorch_shape} is not divisible by block size {block_elems} "
+                    f"for ggml_type={ggml_type}"
+                )
+            nbytes = (numel // block_elems) * block_bytes
+        else:
+            raise ValueError(f"Unsupported output ggml_type={ggml_type}")
         self._tensors.append(
             _TensorRecord(name=name, ggml_dims=ggml_dims, ggml_type=ggml_type, nbytes=nbytes, producer=producer)
         )
 
     def write(self, path: Path) -> int:
         path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.with_suffix(path.suffix + ".tmp")
+        total_bytes = self.write_to_path(tmp_path)
+        tmp_path.replace(path)
+        return total_bytes
+
+    def write_to_path(self, target_path: Path) -> int:
+        """Write GGUF v3 bytes directly to ``target_path`` (O_CREAT|O_EXCL|O_NOFOLLOW; caller owns temp naming & replace)."""
+        import stat as _stat
+        from orrery.cplm_lexical import _assert_no_symlink_or_reparse_chain
+
+        _assert_no_symlink_or_reparse_chain(target_path.parent, label="GGUF output directory")
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        _assert_no_symlink_or_reparse_chain(target_path, label="GGUF staging path")
 
         # Assign aligned offsets relative to the start of the tensor data section
         cur_offset = 0
@@ -223,8 +321,22 @@ class GGUFWriter:
             rec.offset = cur_offset
             cur_offset += rec.nbytes
 
-        tmp_path = path.with_suffix(path.suffix + ".tmp")
-        with tmp_path.open("wb") as f:
+        wr_flags = (
+            os.O_CREAT
+            | os.O_EXCL
+            | os.O_WRONLY
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        fd = os.open(str(target_path), wr_flags, 0o600)
+        try:
+            if not _stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError(f"GGUF staging target is not a regular file: {target_path}")
+            f_ctx = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with f_ctx as f:
             # 1. File header
             f.write(GGUF_MAGIC)
             f.write(struct.pack("<IQQ", GGUF_VERSION, len(self._tensors), len(self._kv)))
@@ -262,10 +374,35 @@ class GGUFWriter:
                     )
                 f.write(raw)
 
-            total_bytes = f.tell()
+            f.flush()
+            os.fsync(f.fileno())
+            return f.tell()
 
-        tmp_path.replace(path)
-        return total_bytes
+
+def _resolve_contained_shard_path(ckpt_dir: Path, ckpt_root: Path, shard_name: Any) -> Path:
+    """Validate that a safetensors ``weight_map`` shard name is a direct file inside ``ckpt_dir``."""
+    if not isinstance(shard_name, str) or not shard_name or "\x00" in shard_name:
+        raise ValueError(f"Invalid shard filename in weight_map: {shard_name!r}")
+    if (
+        "/" in shard_name
+        or "\\" in shard_name
+        or ":" in shard_name
+        or shard_name in (".", "..")
+        or ".." in Path(shard_name).parts
+        or os.path.isabs(shard_name)
+    ):
+        raise ValueError(f"Rejected unsafe shard path in weight_map: {shard_name!r}")
+    shard_path = Path(shard_name)
+    if shard_path.is_absolute() or shard_path.drive or shard_path.root or shard_path.name != shard_name:
+        raise ValueError(f"Rejected non-local shard filename in weight_map: {shard_name!r}")
+    root_base = os.path.realpath(str(ckpt_root))
+    root_prefix = root_base + os.sep
+    resolved_str = os.path.realpath(os.path.join(root_base, shard_name))
+    if not resolved_str.startswith(root_prefix) or os.path.dirname(resolved_str) != root_base:
+        raise ValueError(f"Checkpoint shard {shard_name!r} resolves outside checkpoint root {root_base}")
+    if not os.path.isfile(resolved_str):
+        raise FileNotFoundError(f"Checkpoint shard {shard_name!r} does not exist in {ckpt_dir}")
+    return Path(resolved_str)
 
 
 class _CheckpointTensorStore:
@@ -277,23 +414,46 @@ class _CheckpointTensorStore:
         self._key_map: dict[str, tuple[Any, str]] = {}
         self._pt_dict: dict[str, torch.Tensor] | None = None
 
+        ckpt_root = ckpt_dir.resolve()
         index_path = ckpt_dir / "model.safetensors.index.json"
         single_st = ckpt_dir / "model.safetensors"
         single_bin = ckpt_dir / "pytorch_model.bin"
 
         if index_path.is_file():
             idx = json.loads(index_path.read_text(encoding="utf-8"))
-            weight_map: dict[str, str] = idx["weight_map"]
+            weight_map = idx.get("weight_map")
+            if not isinstance(weight_map, dict) or not weight_map:
+                raise ValueError(f"Invalid or empty weight_map in {index_path}")
             shard_handles: dict[str, Any] = {}
             for raw_key, shard_name in weight_map.items():
                 if shard_name not in shard_handles:
-                    h = safe_open(str(ckpt_dir / shard_name), framework="pt", device="cpu")
+                    import stat as _stat
+
+                    if not isinstance(shard_name, str) or shard_name in ("", ".", "..") or any(
+                        ch in shard_name for ch in ("/", "\\", ":", "\x00")
+                    ):
+                        raise ValueError(f"Unsafe shard name: {shard_name!r}")
+                    _root_base = os.path.realpath(str(ckpt_root))
+                    _root_prefix = _root_base if _root_base.endswith(os.sep) else (_root_base + os.sep)
+                    _raw_shard = os.path.join(_root_base, shard_name)
+                    _st = os.lstat(_raw_shard)
+                    _reparse = getattr(_stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+                    if _stat.S_ISLNK(_st.st_mode) or bool(getattr(_st, "st_file_attributes", 0) & _reparse):
+                        raise ValueError(f"Refusing symlink/reparse shard: {shard_name!r}")
+                    _shard_str = os.path.realpath(_raw_shard)
+                    if (
+                        not _shard_str.startswith(_root_prefix)
+                        or not os.path.normcase(_shard_str).startswith(os.path.normcase(_root_prefix))
+                        or os.path.normcase(os.path.dirname(_shard_str)) != os.path.normcase(_root_base)
+                    ):
+                        raise ValueError(f"Shard resolves outside {_root_base}: {shard_name!r}")
+                    h = safe_open(_shard_str, framework="pt", device="cpu", backend="pread")
                     shard_handles[shard_name] = h
                     self._handles.append(h)
                 clean = raw_key.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
                 self._key_map[clean] = (shard_handles[shard_name], raw_key)
         elif single_st.is_file():
-            h = safe_open(str(single_st), framework="pt", device="cpu")
+            h = safe_open(str(single_st), framework="pt", device="cpu", backend="pread")
             self._handles.append(h)
             for raw_key in h.keys():  # noqa: SIM118
                 clean = raw_key.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
@@ -531,6 +691,53 @@ def _load_tokenizer_payload(
     eos_id = _resolve_special_id("eos_token", "eos_token_id", "<eos>", 2)
     unk_id = _resolve_special_id("unk_token", "unk_token_id", "<unk>", 3)
 
+    # Wave-14A Rank 8: single validated BOS boundary across GGUF and CPLM sidecar.
+    tok_bos_id: int | None = None
+    if "bos_token" in tok_cfg and tok_cfg.get("bos_token") is not None:
+        tok_bos_str = tok_cfg.get("bos_token")
+        if isinstance(tok_bos_str, dict):
+            tok_bos_str = tok_bos_str.get("content")
+        if not isinstance(tok_bos_str, str) or not tok_bos_str:
+            raise ValueError(f"Invalid tokenizer_config.json bos_token: {tok_cfg.get('bos_token')!r}")
+        if tok_bos_str in vocab:
+            tok_bos_id = int(vocab[tok_bos_str])
+        else:
+            for entry in added_tokens:
+                if entry.get("content") == tok_bos_str:
+                    tok_bos_id = int(entry["id"])
+                    break
+        if tok_bos_id is None:
+            raise ValueError(
+                f"Export refused: tokenizer_config.json bos_token={tok_bos_str!r} is missing from tokenizer vocabulary."
+            )
+    if "bos_token_id" in tok_cfg and tok_cfg.get("bos_token_id") is not None:
+        raw_tbid = tok_cfg.get("bos_token_id")
+        if isinstance(raw_tbid, bool) or not isinstance(raw_tbid, int):
+            raise ValueError(f"Invalid tokenizer_config.json bos_token_id: {raw_tbid!r}")
+        if tok_bos_id is not None and tok_bos_id != int(raw_tbid):
+            raise ValueError(
+                f"Export refused: tokenizer_config.json bos_token ({tok_bos_id}) disagrees with "
+                f"tokenizer_config.json bos_token_id ({int(raw_tbid)})."
+            )
+        tok_bos_id = int(raw_tbid)
+    cfg_bos_raw = cfg.get("bos_token_id")
+    if cfg_bos_raw is not None:
+        if isinstance(cfg_bos_raw, bool) or not isinstance(cfg_bos_raw, int):
+            raise ValueError(f"Invalid config.bos_token_id: {cfg_bos_raw!r}")
+        cfg_bos_id = int(cfg_bos_raw)
+        if not (0 <= cfg_bos_id < vocab_size):
+            raise ValueError(f"config.bos_token_id={cfg_bos_id} out of range [0, {vocab_size - 1}]")
+        if tok_bos_id is not None and tok_bos_id != cfg_bos_id:
+            raise ValueError(
+                f"Export refused: tokenizer BOS/doc-reset token id ({tok_bos_id}) disagrees with "
+                f"config.bos_token_id ({cfg_bos_id}); refusing to write mismatched GGUF vs .cplm.safetensors metadata."
+            )
+        bos_id = cfg_bos_id
+    elif tok_bos_id is not None:
+        if not (0 <= tok_bos_id < vocab_size):
+            raise ValueError(f"tokenizer bos_token_id={tok_bos_id} out of range [0, {vocab_size - 1}]")
+        bos_id = tok_bos_id
+
     tokens: list[str] = []
     token_types: list[int] = []
     for tid in range(vocab_size):
@@ -653,6 +860,7 @@ def check_exportable_config(
     allow_softcap_drop: bool = False,
     allow_attn_value_residual: bool = False,
     allow_per_head_value_residual: bool = False,
+    allow_cplm_sidecar: bool = False,
 ) -> float:
     """Refuse Orrery config features the target cannot reproduce; return the softcap.
 
@@ -666,10 +874,71 @@ def check_exportable_config(
     )
     if not isinstance(cfg, Mapping):
         cfg = cfg.to_dict() if hasattr(cfg, "to_dict") else vars(cfg)
-    if use_hero or bool(cfg.get("use_hero_router", False)):
+    if bool(cfg.get("use_hero_router", False)) or use_hero:
         raise ValueError(
             "Cannot export checkpoint with use_hero_router=True "
             "(HERO cross-layer router fusion has no standard GGUF/llama.cpp representation)."
+        )
+    warm_append_mode = cfg.get("warm_append_mode", None)
+    if warm_append_mode is not None:
+        if not isinstance(warm_append_mode, str) or warm_append_mode not in ("A1", "A2"):
+            raise ValueError(
+                f"Cannot export checkpoint with unsupported warm_append_mode={warm_append_mode!r}; "
+                "expected 'A1', 'A2', or null/omitted."
+            )
+        raw_base = cfg.get("warm_append_base", None)
+        num_experts = cfg.get("num_experts", None)
+        num_experts_per_tok = cfg.get("num_experts_per_tok", 1)
+        if isinstance(raw_base, bool) or not isinstance(raw_base, int):
+            raise ValueError(
+                f"Cannot export {warm_append_mode} warm-append checkpoint with invalid "
+                f"warm_append_base={raw_base!r}; expected an integer base expert count."
+            )
+        if isinstance(num_experts_per_tok, bool) or not isinstance(num_experts_per_tok, int):
+            raise ValueError(
+                f"Cannot export {warm_append_mode} warm-append checkpoint with invalid "
+                f"num_experts_per_tok={num_experts_per_tok!r}."
+            )
+        if raw_base < max(1, num_experts_per_tok):
+            raise ValueError(
+                f"Cannot export {warm_append_mode} warm-append checkpoint with invalid "
+                f"warm_append_base={raw_base} (must be >= max(1, num_experts_per_tok={num_experts_per_tok}))."
+            )
+        if isinstance(num_experts, bool) or not isinstance(num_experts, int) or raw_base >= num_experts:
+            raise ValueError(
+                f"Cannot export {warm_append_mode} warm-append checkpoint with invalid "
+                f"warm_append_base={raw_base} for num_experts={num_experts!r} "
+                "(requires integer num_experts > warm_append_base)."
+            )
+        raw_progress = cfg.get("warm_append_progress", None)
+        if isinstance(raw_progress, bool) or not isinstance(raw_progress, (int, float)):
+            raise ValueError(
+                f"Cannot export {warm_append_mode} warm-append checkpoint with invalid "
+                f"warm_append_progress={raw_progress!r}; finish the warm-append ramp to 1.0 before export."
+            )
+        progress = float(raw_progress)
+        if not math.isfinite(progress) or not (0.0 <= progress <= 1.0):
+            raise ValueError(
+                f"Cannot export {warm_append_mode} warm-append checkpoint with non-finite or out-of-range "
+                f"warm_append_progress={raw_progress!r}; expected finite progress == 1.0."
+            )
+        if progress != 1.0:
+            raise ValueError(
+                f"Cannot export incomplete {warm_append_mode} warm-append checkpoint "
+                f"(warm_append_progress={progress}, warm_append_base={raw_base}): "
+                "a partial ramp uses a different expert-selection contract than ordinary serving routing. "
+                "Finish training with --append-ramp-steps until warm_append_progress == 1.0 before exporting."
+            )
+    if bool(cfg.get("moe_use_domain_posterior_router", False)):
+        raise ValueError(
+            "Cannot export checkpoint with moe_use_domain_posterior_router=True "
+            "(ordinary-dispatch domain-posterior router bias has no standard GGUF/llama.cpp representation)."
+        )
+    if int(cfg.get("moe_ordinary_shared_adapter_rank", 0) or 0) > 0:
+        raise ValueError(
+            "Cannot export checkpoint with moe_ordinary_shared_adapter_rank > 0 "
+            "(conditional ordinary-dispatch shared-expert adapter cannot be represented in stock glm4moe GGUF "
+            "without breaking forced-solo parity)."
         )
     if cfg.get("use_engram", False):
         raise ValueError(
@@ -696,6 +965,15 @@ def check_exportable_config(
             raise ValueError(f"Cannot export checkpoint with {flag}=True to GGUF: {flag} is not exportable yet.")
     if cfg.get("attn_value_residual_per_head", False) and not cfg.get("attn_value_residual", False):
         raise ValueError("Invalid config: attn_value_residual_per_head=True requires attn_value_residual=True.")
+    if cfg.get("attn_value_residual_dynamic", False):
+        raise ValueError(
+            "Cannot export checkpoint with attn_value_residual_dynamic=True to GGUF / Qwen3: "
+            "dynamic token-gated value residuals have no standard GGUF op."
+        )
+    if cfg.get("use_cplm_head", False) and not allow_cplm_sidecar:
+        raise ValueError(
+            "Cannot export checkpoint with use_cplm_head=True to stock Qwen3 without CPLM sidecar support."
+        )
     if cfg.get("attn_value_residual", False):
         if not allow_attn_value_residual:
             raise ValueError("Cannot export checkpoint with attn_value_residual=True to stock Qwen3.")
@@ -746,6 +1024,7 @@ def validate_gguf_exportable(
     allow_softcap_drop: bool = False,
     allow_attn_value_residual: bool = True,
     allow_per_head_value_residual: bool = False,
+    allow_cplm_sidecar: bool = True,
 ) -> float:
     """Validate that ``cfg`` (dict or OrreryConfig) is exportable to GGUF v3; raises ValueError on blockers."""
     return check_exportable_config(
@@ -753,6 +1032,7 @@ def validate_gguf_exportable(
         allow_softcap_drop=allow_softcap_drop,
         allow_attn_value_residual=allow_attn_value_residual,
         allow_per_head_value_residual=allow_per_head_value_residual,
+        allow_cplm_sidecar=allow_cplm_sidecar,
     )
 
 
@@ -788,7 +1068,7 @@ def gguf_tensor_names(param_name: str, cfg: dict[str, Any], *, loop_cond_folded:
         return ("output.weight",)
     if name == "model.norm.weight":
         return ("output_norm.weight",)
-    if name.startswith(("model.loop_cond.", "mtp_heads.")):
+    if name.startswith(("model.loop_cond.", "mtp_heads.", "cplm_head.")):
         return ()
     layers = _collect_layer_prefixes(cfg)
     for il, (prefix, _) in enumerate(layers):
@@ -975,6 +1255,14 @@ def export_orrery_to_gguf(
     keep_unquantized: bool = False,
     role: str = "auto",
     write_modelfile: bool = True,
+    cplm_lex_format: str = "csr_v1",
+    richgate_receipt: Path | None = None,
+    tree2_draft_receipt: Path | None = None,
+    tree2_budget_receipt: Path | None = None,
+    tree2_lazy_pregate_receipt: Path | None = None,
+    allowed_root: Path | None = None,
+    tensor_store: Any | None = None,
+    source_step: int | None = None,
 ) -> dict[str, Any]:
     """Export an Orrery HF checkpoint directory to a GGUF v3 file.
 
@@ -987,6 +1275,11 @@ def export_orrery_to_gguf(
     """
     ckpt_dir = Path(ckpt_dir)
     out_path = Path(out_path)
+    cplm_lex_format_key = cplm_lex_format.strip().lower()
+    if cplm_lex_format_key not in ("csr_v1", "csr_u32", "dense_v1", "rans_v1"):
+        raise ValueError(
+            f"cplm_lex_format must be one of ('csr_v1', 'csr_u32', 'dense_v1', 'rans_v1'), got {cplm_lex_format!r}"
+        )
     outtype_key = outtype.lower()
     if outtype_key not in OUTTYPE_MAP:
         raise ValueError(f"outtype must be one of {sorted(OUTTYPE_MAP)}, got {outtype!r}")
@@ -998,6 +1291,15 @@ def export_orrery_to_gguf(
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     if cfg.get("model_type") != "orrery":
         raise ValueError(f"Expected model_type='orrery', got {cfg.get('model_type')!r}")
+    if ckpt_dir.is_dir() and cfg.get("document_start") is None:
+        from types import SimpleNamespace
+
+        from orrery.document_prompts import restore_release_document_start
+
+        cfg_ns = SimpleNamespace(model_type=cfg.get("model_type"), document_start=None)
+        restore_release_document_start(cfg_ns, str(ckpt_dir), local_files_only=True)
+        if cfg_ns.document_start is not None:
+            cfg["document_start"] = cfg_ns.document_start
 
     # Fail-closed compatibility validation (shared with export_hf_qwen3)
     softcap = check_exportable_config(
@@ -1005,6 +1307,7 @@ def export_orrery_to_gguf(
         allow_softcap_drop=allow_softcap_drop,
         allow_attn_value_residual=True,
         allow_per_head_value_residual=allow_per_head_value_residual,
+        allow_cplm_sidecar=True,
     )
     attn_value_residual = bool(cfg.get("attn_value_residual", False))
     attn_value_residual_per_head = bool(cfg.get("attn_value_residual_per_head", False)) and attn_value_residual
@@ -1050,7 +1353,8 @@ def export_orrery_to_gguf(
         arch = "qwen3"
 
     tok_payload = _load_tokenizer_payload(ckpt_dir, vocab_size=vocab_size, cfg=cfg, role=role)
-    store = _CheckpointTensorStore(ckpt_dir)
+    owns_store = tensor_store is None
+    store = _CheckpointTensorStore(ckpt_dir) if owns_store else tensor_store
 
     try:
         if any(key.endswith(".ffn.hero_alpha") for key in store.keys()):  # noqa: SIM118
@@ -1087,6 +1391,16 @@ def export_orrery_to_gguf(
         writer.add_uint32("general.alignment", GGUF_DEFAULT_ALIGNMENT)
         writer.add_string("orrery.model_type", "orrery")
         writer.add_bool("orrery.loop_cond_folded", loop_cond_folded)
+        if source_step is not None:
+            writer.add_int32("orrery.training.source_step", int(source_step))
+        ds = cfg.get("document_start")
+        if isinstance(ds, dict):
+            ds_kind = ds.get("kind")
+            if isinstance(ds_kind, str) and ds_kind:
+                writer.add_string("orrery.document_start.kind", ds_kind)
+            ds_id = ds.get("id")
+            if isinstance(ds_id, int) and not isinstance(ds_id, bool):
+                writer.add_int32("orrery.document_start.id", ds_id)
 
         # --- Architecture hyperparameters ---
         writer.add_uint32(f"{arch}.context_length", max_pos)
@@ -1141,11 +1455,13 @@ def export_orrery_to_gguf(
         kv_dim = num_kv_heads * head_dim
 
         def _add_store_tensor(gguf_name: str, store_key: str, ggml_type: int) -> None:
+            t_shape = store.shape(store_key)
+            eff_type = _select_tensor_ggml_type(gguf_name, t_shape, ggml_type, outtype_key)
             writer.add_lazy_tensor(
                 gguf_name,
-                store.shape(store_key),
-                ggml_type,
-                lambda k=store_key, dt=ggml_type: _tensor_to_ggml_bytes(store.get(k), dt),
+                t_shape,
+                eff_type,
+                lambda k=store_key, dt=eff_type: _tensor_to_ggml_bytes(store.get(k), dt),
             )
 
         def _add_sliced_store_tensor(
@@ -1153,11 +1469,12 @@ def export_orrery_to_gguf(
         ) -> None:
             full_shape = store.shape(store_key)
             slice_shape = (end - start,) + full_shape[1:]
+            eff_type = _select_tensor_ggml_type(gguf_name, slice_shape, ggml_type, outtype_key)
             writer.add_lazy_tensor(
                 gguf_name,
                 slice_shape,
-                ggml_type,
-                lambda k=store_key, s=start, e=end, dt=ggml_type: _tensor_to_ggml_bytes(
+                eff_type,
+                lambda k=store_key, s=start, e=end, dt=eff_type: _tensor_to_ggml_bytes(
                     store.get_row_slice(k, s, e), dt
                 ),
             )
@@ -1165,28 +1482,36 @@ def export_orrery_to_gguf(
         def _add_stacked_experts(gguf_name: str, keys: list[str], ggml_type: int) -> None:
             first_shape = store.shape(keys[0])
             stacked_shape = (len(keys),) + first_shape
+            eff_type = _select_tensor_ggml_type(gguf_name, stacked_shape, ggml_type, outtype_key)
 
-            def _produce(ks: list[str] = keys, dt: int = ggml_type) -> bytes:
+            def _produce(ks: list[str] = keys, dt: int = eff_type) -> bytes:
                 # Stream expert-by-expert into contiguous stacked bytes without holding full 3D copy
                 return b"".join(_tensor_to_ggml_bytes(store.get(k), dt) for k in ks)
 
-            writer.add_lazy_tensor(gguf_name, stacked_shape, ggml_type, _produce)
+            writer.add_lazy_tensor(gguf_name, stacked_shape, eff_type, _produce)
 
         def _add_stacked_sliced_experts(
             gguf_name: str, keys: list[str], start: int, end: int, ggml_type: int
         ) -> None:
             first_shape = store.shape(keys[0])
             stacked_shape = (len(keys), end - start) + first_shape[1:]
+            eff_type = _select_tensor_ggml_type(gguf_name, stacked_shape, ggml_type, outtype_key)
 
-            def _produce(ks: list[str] = keys, s: int = start, e: int = end, dt: int = ggml_type) -> bytes:
+            def _produce(ks: list[str] = keys, s: int = start, e: int = end, dt: int = eff_type) -> bytes:
                 return b"".join(_tensor_to_ggml_bytes(store.get_row_slice(k, s, e), dt) for k in ks)
 
-            writer.add_lazy_tensor(gguf_name, stacked_shape, ggml_type, _produce)
+            writer.add_lazy_tensor(gguf_name, stacked_shape, eff_type, _produce)
 
-        writer.add_tensor("token_embd.weight", embed_w, weight_ggml_type)
+        embed_type = _select_tensor_ggml_type(
+            "token_embd.weight", tuple(int(d) for d in embed_w.shape), weight_ggml_type, outtype_key
+        )
+        writer.add_tensor("token_embd.weight", embed_w, embed_type)
         _add_store_tensor("output_norm.weight", "model.norm.weight", GGML_TYPE_F32)
         if lm_head_w is not None:
-            writer.add_tensor("output.weight", lm_head_w, weight_ggml_type)
+            out_type = _select_tensor_ggml_type(
+                "output.weight", tuple(int(d) for d in lm_head_w.shape), weight_ggml_type, outtype_key
+            )
+            writer.add_tensor("output.weight", lm_head_w, out_type)
 
         value_lambdas: dict[int, float | list[float]] = {}
         for il, (prefix, _) in enumerate(layers):
@@ -1326,12 +1651,799 @@ def export_orrery_to_gguf(
                     weight_ggml_type,
                 )
 
+        # Wave-14A Rank 5: prepare & validate the complete CPLM sidecar (including lexical/rans_v1
+        # encoding and receipt binding) BEFORE staging or replacing the destination GGUF file.
+        cplm_sidecar_path: Path | None = None
+        cplm_sidecar_tensors = 0
+        cplm_sidecar_bytes = 0
+        cplm_raw_bytes: bytes | None = None
+        cplm_lex_meta_summary: dict[str, str] = {}
+        if not bool(cfg.get("use_cplm_head", False)) and richgate_receipt is not None:
+            raise ValueError("Cannot apply --richgate-receipt: checkpoint has use_cplm_head=False")
+        if not bool(cfg.get("use_cplm_head", False)) and (
+            tree2_draft_receipt is not None or tree2_budget_receipt is not None or tree2_lazy_pregate_receipt is not None
+        ):
+            raise ValueError("Cannot apply TREE2 draft/budget/lazy-pregate receipt: checkpoint has use_cplm_head=False")
+        if bool(cfg.get("use_cplm_head", False)):
+            import hashlib as _hashlib
+
+            cplm_keys = sorted(k for k in store.keys() if k.startswith("cplm_head."))
+            if not cplm_keys:
+                raise ValueError("Checkpoint has use_cplm_head=True, but no 'cplm_head.*' tensors were found.")
+            cplm_dict: dict[str, torch.Tensor] = {}
+            for ck in cplm_keys:
+                ct = store.get(ck).detach().cpu().contiguous()
+                if ct.is_floating_point() and not torch.isfinite(ct.float()).all():
+                    raise ValueError(f"CPLM sidecar tensor {ck!r} contains non-finite values.")
+                cplm_dict[ck] = ct
+            use_support_tilt_cfg = bool(cfg.get("cplm_use_support_tilt", False))
+            use_novel_lex_cfg = bool(cfg.get("cplm_use_novel_lexical_mem", False))
+            use_dirichlet_backoff_cfg = bool(cfg.get("cplm_use_dirichlet_backoff", False))
+            use_mkn_backoff_cfg = bool(cfg.get("cplm_use_mkn_backoff", False))
+            use_skip_bigram_cfg = bool(cfg.get("cplm_use_skip_bigram", False))
+            use_rich_lex_gate_cfg = bool(cfg.get("cplm_use_rich_lex_gate", False))
+            use_subword_morph_cfg = bool(cfg.get("cplm_use_subword_morphology", False))
+            use_induction_cfg = bool(cfg.get("cplm_use_induction", True))
+            use_uncertainty_gate_cfg = bool(cfg.get("cplm_use_uncertainty_gate", False))
+            raw_lex_top_k = cfg.get("cplm_lexical_top_k", 32)
+            if isinstance(raw_lex_top_k, bool) or not isinstance(raw_lex_top_k, int) or not (1 <= raw_lex_top_k <= 256):
+                raise ValueError(
+                    f"export_gguf: cplm_lexical_top_k must be an int in [1, 256], got {raw_lex_top_k!r}"
+                )
+            lex_top_k_cfg = raw_lex_top_k
+            if use_mkn_backoff_cfg and use_dirichlet_backoff_cfg:
+                raise ValueError(
+                    "export_gguf: cplm_use_mkn_backoff=True is mutually exclusive with cplm_use_dirichlet_backoff=True."
+                )
+            if (use_mkn_backoff_cfg or use_skip_bigram_cfg or use_rich_lex_gate_cfg) and (
+                not use_novel_lex_cfg or not use_uncertainty_gate_cfg or not use_induction_cfg
+            ):
+                raise ValueError(
+                    "export_gguf: cplm_use_mkn_backoff / cplm_use_skip_bigram / cplm_use_rich_lex_gate require "
+                    "cplm_use_novel_lexical_mem=True, cplm_use_uncertainty_gate=True, and cplm_use_induction=True."
+                )
+            if use_subword_morph_cfg and (not use_uncertainty_gate_cfg or not use_induction_cfg):
+                raise ValueError(
+                    "export_gguf: cplm_use_subword_morphology=True requires "
+                    "cplm_use_uncertainty_gate=True and cplm_use_induction=True."
+                )
+            from orrery.cplm_lexical import (
+                SCORE_ENCODING_MKN_U16,
+                SCORE_ENCODING_RAW,
+                compute_lexical_receipt_body_sha256,
+                compute_lexical_table_sha256,
+                cplm_novel_lex_gate_in_features,
+                validate_subword_morphology_csr,
+            )
+
+            dirichlet_keys = ("cplm_head.raw_dirichlet_tau", "cplm_head.raw_count_gamma")
+            if use_dirichlet_backoff_cfg:
+                if not use_novel_lex_cfg or not use_uncertainty_gate_cfg or not use_induction_cfg:
+                    raise ValueError(
+                        "export_gguf: cplm_use_dirichlet_backoff=True requires "
+                        "cplm_use_novel_lexical_mem=True, cplm_use_uncertainty_gate=True, "
+                        "and cplm_use_induction=True."
+                    )
+                for req_k in dirichlet_keys:
+                    if req_k not in cplm_dict:
+                        raise ValueError(
+                            f"Checkpoint has cplm_use_dirichlet_backoff=True, missing required sidecar tensor {req_k!r}."
+                        )
+                    dt = cplm_dict[req_k]
+                    if not dt.is_floating_point():
+                        raise ValueError(
+                            f"Checkpoint Dirichlet tensor {req_k!r} must be floating-point, got dtype={dt.dtype}."
+                        )
+                    if tuple(dt.shape) not in ((), (1,)):
+                        raise ValueError(
+                            f"Checkpoint has invalid Dirichlet tensor {req_k!r} shape {tuple(dt.shape)}; expected () or (1,)."
+                        )
+                    if not torch.isfinite(dt.float()).all():
+                        raise ValueError(f"CPLM Dirichlet tensor {req_k!r} contains non-finite values.")
+                    cplm_dict[req_k] = dt.detach().cpu().to(dtype=torch.float32).contiguous()
+            else:
+                for stray_k in dirichlet_keys:
+                    if stray_k in cplm_dict:
+                        raise ValueError(
+                            f"Checkpoint has cplm_use_dirichlet_backoff=False, but unexpected Dirichlet tensor {stray_k!r} is present."
+                        )
+
+            def _validate_fp32_scalar(key_name: str, label: str) -> None:
+                if key_name not in cplm_dict:
+                    raise ValueError(f"Checkpoint requires sidecar tensor {key_name!r} ({label}).")
+                dt = cplm_dict[key_name]
+                if not dt.is_floating_point():
+                    raise ValueError(f"Checkpoint {label} tensor {key_name!r} must be floating-point, got dtype={dt.dtype}.")
+                if tuple(dt.shape) not in ((), (1,)):
+                    raise ValueError(f"Checkpoint {label} tensor {key_name!r} shape {tuple(dt.shape)}; expected () or (1,).")
+                if not torch.isfinite(dt.float()).all():
+                    raise ValueError(f"CPLM {label} tensor {key_name!r} contains non-finite values.")
+                cplm_dict[key_name] = dt.detach().cpu().to(dtype=torch.float32).contiguous()
+
+            if use_skip_bigram_cfg and use_dirichlet_backoff_cfg:
+                _validate_fp32_scalar("cplm_head.raw_skip_tau", "skip Dirichlet precision")
+                if "cplm_head.raw_beta_skip" in cplm_dict:
+                    raise ValueError("Unexpected cplm_head.raw_beta_skip when cplm_use_dirichlet_backoff=True.")
+            elif use_skip_bigram_cfg:
+                _validate_fp32_scalar("cplm_head.raw_beta_skip", "skip-bigram scale")
+                if "cplm_head.raw_skip_tau" in cplm_dict:
+                    raise ValueError("Unexpected cplm_head.raw_skip_tau when cplm_use_dirichlet_backoff=False.")
+            else:
+                for stray_sk in ("cplm_head.raw_skip_tau", "cplm_head.raw_beta_skip"):
+                    if stray_sk in cplm_dict:
+                        raise ValueError(
+                            f"Checkpoint has cplm_use_skip_bigram=False, but unexpected skip scalar {stray_sk!r} is present."
+                        )
+
+            morph_req_keys = (
+                "cplm_head.morph_stem_of_tok",
+                "cplm_head.morph_indptr",
+                "cplm_head.morph_members",
+                "cplm_head.morph_gate_proj.weight",
+                "cplm_head.morph_gate_proj.bias",
+            )
+            # Single validated BOS boundary shared with GGUF metadata (Rank 8).
+            eff_bos_id = int(tok_payload["bos_token_id"])
+            if use_subword_morph_cfg:
+                for req_k in morph_req_keys:
+                    if req_k not in cplm_dict:
+                        raise ValueError(
+                            f"Checkpoint has cplm_use_subword_morphology=True, missing required sidecar tensor {req_k!r}."
+                        )
+                validate_subword_morphology_csr(
+                    cplm_dict["cplm_head.morph_stem_of_tok"],
+                    cplm_dict["cplm_head.morph_indptr"],
+                    cplm_dict["cplm_head.morph_members"],
+                    vocab_size=vocab_size,
+                    sep_token_id=eff_bos_id,
+                    require_nonempty=True,
+                )
+                mw = cplm_dict["cplm_head.morph_gate_proj.weight"]
+                mb = cplm_dict["cplm_head.morph_gate_proj.bias"]
+                if tuple(mw.shape) != (1, 14) or not mw.is_floating_point() or not bool(torch.isfinite(mw.float()).all()):
+                    raise ValueError(f"Checkpoint has invalid morph_gate_proj.weight shape {tuple(mw.shape)} / dtype {mw.dtype}; expected finite float (1, 14).")
+                if tuple(mb.shape) != (1,) or not mb.is_floating_point() or not bool(torch.isfinite(mb.float()).all()):
+                    raise ValueError(f"Checkpoint has invalid morph_gate_proj.bias shape {tuple(mb.shape)} / dtype {mb.dtype}; expected finite float (1,).")
+                cplm_dict["cplm_head.morph_gate_proj.weight"] = mw.detach().cpu().to(dtype=torch.float32).contiguous()
+                cplm_dict["cplm_head.morph_gate_proj.bias"] = mb.detach().cpu().to(dtype=torch.float32).contiguous()
+            else:
+                for stray_mk in sorted(k for k in cplm_dict if k.startswith("cplm_head.morph_")):
+                    raise ValueError(
+                        f"Checkpoint has cplm_use_subword_morphology=False, but unexpected morphology tensor {stray_mk!r} is present."
+                    )
+            if not (use_novel_lex_cfg and use_skip_bigram_cfg):
+                for stray_sb in (
+                    "cplm_head.lex_skip_keys",
+                    "cplm_head.lex_skip_ids",
+                    "cplm_head.lex_skip_cnts",
+                ):
+                    if stray_sb in cplm_dict:
+                        raise ValueError(
+                            f"Checkpoint has cplm_use_skip_bigram={use_skip_bigram_cfg} / novel_lex={use_novel_lex_cfg}, "
+                            f"but unexpected skip buffer {stray_sb!r} is present."
+                        )
+            if use_support_tilt_cfg:
+                for req_k in ("cplm_head.support_tilt_proj.weight", "cplm_head.support_tilt_proj.bias"):
+                    if req_k not in cplm_dict:
+                        raise ValueError(f"Checkpoint has cplm_use_support_tilt=True, missing required sidecar tensor {req_k!r}.")
+                if tuple(cplm_dict["cplm_head.support_tilt_proj.weight"].shape) != (1, 12):
+                    raise ValueError(
+                        "Checkpoint has invalid support_tilt_proj.weight shape "
+                        f"{tuple(cplm_dict['cplm_head.support_tilt_proj.weight'].shape)}; expected (1, 12)."
+                    )
+                if tuple(cplm_dict["cplm_head.support_tilt_proj.bias"].shape) != (1,):
+                    raise ValueError(
+                        "Checkpoint has invalid support_tilt_proj.bias shape "
+                        f"{tuple(cplm_dict['cplm_head.support_tilt_proj.bias'].shape)}; expected (1,)."
+                    )
+            if cplm_lex_format_key == "dense_v1" and (
+                use_mkn_backoff_cfg or use_skip_bigram_cfg or use_subword_morph_cfg
+            ):
+                raise ValueError(
+                    "export_gguf: cplm_lex_format='dense_v1' does not support "
+                    "use_mkn_backoff, use_skip_bigram, or use_subword_morphology; "
+                    "use 'csr_v1' or 'rans_v1'."
+                )
+            if cplm_lex_format_key == "rans_v1" and not (
+                use_novel_lex_cfg and use_mkn_backoff_cfg and use_skip_bigram_cfg and use_subword_morph_cfg
+            ):
+                raise ValueError(
+                    "export_gguf: cplm_lex_format='rans_v1' requires use_novel_lexical_mem=True, "
+                    "use_mkn_backoff=True, use_skip_bigram=True, and use_subword_morphology=True."
+                )
+            if cplm_lex_format_key == "rans_v1" and (vocab_size > 32768 or lex_top_k_cfg > 32):
+                raise ValueError(
+                    f"export_gguf: cplm_lex_format='rans_v1' requires vocab_size <= 32768 and top_k <= 32 "
+                    f"(got vocab_size={vocab_size}, top_k={lex_top_k_cfg})."
+                )
+            cplm_sidecar_path = out_path.with_suffix(out_path.suffix + ".cplm.safetensors")
+            score_enc_meta = (
+                SCORE_ENCODING_MKN_U16
+                if use_mkn_backoff_cfg
+                else (SCORE_ENCODING_RAW if use_novel_lex_cfg else "none")
+            )
+            cplm_meta = {
+                "format": "pt",
+                "orrery_cplm_dim": str(int(cfg.get("cplm_dim", 64))),
+                "orrery_cplm_use_induction": "1" if bool(cfg.get("cplm_use_induction", True)) else "0",
+                "orrery_cplm_use_pmi_prior": "1" if bool(cfg.get("cplm_use_pmi_prior", False)) else "0",
+                "orrery_cplm_use_uncertainty_gate": "1" if bool(cfg.get("cplm_use_uncertainty_gate", False)) else "0",
+                "orrery_cplm_use_support_tilt": "1" if use_support_tilt_cfg else "0",
+                "orrery_cplm_use_novel_lexical_mem": "1" if use_novel_lex_cfg else "0",
+                "orrery_cplm_use_dirichlet_backoff": "1" if use_dirichlet_backoff_cfg else "0",
+                "orrery_cplm_use_mkn_backoff": "1" if use_mkn_backoff_cfg else "0",
+                "orrery_cplm_use_skip_bigram": "1" if use_skip_bigram_cfg else "0",
+                "orrery_cplm_use_rich_lex_gate": "1" if use_rich_lex_gate_cfg else "0",
+                "orrery_cplm_use_subword_morphology": "1" if use_subword_morph_cfg else "0",
+                "orrery_cplm_lex_score_encoding": score_enc_meta,
+                "orrery_cplm_lexical_top_k": str(lex_top_k_cfg),
+                "orrery_rope_theta": str(float(rope_theta)),
+                "orrery_rms_norm_eps": str(float(rms_eps)),
+                "orrery_bos_token_id": str(eff_bos_id),
+            }
+            lex_table_sha256: str | None = None
+            if use_novel_lex_cfg:
+                req_lex = (
+                    "cplm_head.novel_lex_gate_proj.weight",
+                    "cplm_head.novel_lex_gate_proj.bias",
+                    "cplm_head.lex_uni_keys",
+                    "cplm_head.lex_uni_ids",
+                    "cplm_head.lex_uni_cnts",
+                    "cplm_head.lex_bi_keys",
+                    "cplm_head.lex_bi_ids",
+                    "cplm_head.lex_bi_cnts",
+                )
+                if use_skip_bigram_cfg:
+                    req_lex = (
+                        *req_lex,
+                        "cplm_head.lex_skip_keys",
+                        "cplm_head.lex_skip_ids",
+                        "cplm_head.lex_skip_cnts",
+                    )
+                for req_k in req_lex:
+                    if req_k not in cplm_dict:
+                        raise ValueError(f"Checkpoint has cplm_use_novel_lexical_mem=True, missing required sidecar tensor {req_k!r}.")
+                expected_gate_in = cplm_novel_lex_gate_in_features(
+                    use_dirichlet_backoff=use_dirichlet_backoff_cfg,
+                    use_mkn_backoff=use_mkn_backoff_cfg,
+                    use_skip_bigram=use_skip_bigram_cfg,
+                    use_rich_lex_gate=use_rich_lex_gate_cfg,
+                )
+                if tuple(cplm_dict["cplm_head.novel_lex_gate_proj.weight"].shape) != (1, expected_gate_in):
+                    raise ValueError(
+                        "Checkpoint has invalid novel_lex_gate_proj.weight shape "
+                        f"{tuple(cplm_dict['cplm_head.novel_lex_gate_proj.weight'].shape)}; expected (1, {expected_gate_in})."
+                    )
+                if tuple(cplm_dict["cplm_head.novel_lex_gate_proj.bias"].shape) != (1,):
+                    raise ValueError(
+                        "Checkpoint has invalid novel_lex_gate_proj.bias shape "
+                        f"{tuple(cplm_dict['cplm_head.novel_lex_gate_proj.bias'].shape)}; expected (1,)."
+                    )
+                lex_groups = ("uni", "bi", "skip") if use_skip_bigram_cfg else ("uni", "bi")
+                for grp in lex_groups:
+                    gk = cplm_dict[f"cplm_head.lex_{grp}_keys"]
+                    gi = cplm_dict[f"cplm_head.lex_{grp}_ids"]
+                    gc = cplm_dict[f"cplm_head.lex_{grp}_cnts"]
+                    if gk.ndim != 1 or gi.shape != (gk.shape[0], lex_top_k_cfg) or gc.shape != (gk.shape[0], lex_top_k_cfg):
+                        raise ValueError(
+                            f"Invalid CPLM lexical {grp} buffer shapes for top_k={lex_top_k_cfg}: "
+                            f"keys={tuple(gk.shape)}, ids={tuple(gi.shape)}, cnts={tuple(gc.shape)}"
+                        )
+                if use_skip_bigram_cfg and int(cplm_dict["cplm_head.lex_skip_keys"].numel()) == 0:
+                    raise ValueError("Checkpoint has cplm_use_skip_bigram=True, but lex_skip_keys is empty.")
+                if (
+                    int(cplm_dict["cplm_head.lex_uni_keys"].numel()) == 0
+                    and int(cplm_dict["cplm_head.lex_bi_keys"].numel()) == 0
+                    and (not use_skip_bigram_cfg or int(cplm_dict["cplm_head.lex_skip_keys"].numel()) == 0)
+                ):
+                    raise ValueError("Checkpoint has cplm_use_novel_lexical_mem=True, but all lexical tables are empty.")
+                # Wave-14A Rank 7: always bind lexical table content SHA-256 separately from receipt JSON SHA-256.
+                lex_table_sha256 = compute_lexical_table_sha256(cplm_dict)
+                cplm_meta["orrery_cplm_lex_content_sha256"] = lex_table_sha256
+                if cplm_lex_format_key == "rans_v1":
+                    import stat as _stat
+                    from orrery.cplm_lexical import (
+                        _assert_no_symlink_or_reparse_chain,
+                        encode_lexical_tables_rans,
+                    )
+
+                    _tok_raw_path = ckpt_dir / "tokenizer.json"
+                    _assert_no_symlink_or_reparse_chain(_tok_raw_path, label="tokenizer.json")
+                    _ckpt_norm = os.path.normcase(os.path.realpath(str(ckpt_dir)))
+                    _ckpt_pfx = _ckpt_norm if _ckpt_norm.endswith(os.sep) else _ckpt_norm + os.sep
+                    _tok_real = os.path.normcase(os.path.realpath(str(_tok_raw_path)))
+                    if not _tok_real.startswith(_ckpt_pfx) or os.path.dirname(_tok_real) != _ckpt_norm:
+                        raise ValueError(f"tokenizer.json resolves outside checkpoint directory: {_tok_raw_path}")
+                    _tok_fd = os.open(_tok_real, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0))
+                    try:
+                        if not _stat.S_ISREG(os.fstat(_tok_fd).st_mode):
+                            raise ValueError(f"tokenizer.json is not a regular file: {_tok_raw_path}")
+                        _tok_sz = int(os.fstat(_tok_fd).st_size)
+                        if _tok_sz <= 0 or _tok_sz > 64 * 1024 * 1024:
+                            raise ValueError(f"tokenizer.json size out of bounds ({_tok_sz} bytes): {_tok_raw_path}")
+                        with os.fdopen(_tok_fd, "rb") as _tfh:
+                            _tok_fd = -1
+                            tok_json_bytes = _tfh.read(_tok_sz + 1)
+                    finally:
+                        if _tok_fd >= 0:
+                            os.close(_tok_fd)
+                    if len(tok_json_bytes) != _tok_sz:
+                        raise ValueError(f"tokenizer.json size changed during read: {_tok_raw_path}")
+                    tok_sha_digest = _hashlib.sha256(tok_json_bytes).digest()
+                    rans_tensors, rans_meta = encode_lexical_tables_rans(
+                        uni_keys=cplm_dict.pop("cplm_head.lex_uni_keys"),
+                        uni_ids=cplm_dict.pop("cplm_head.lex_uni_ids"),
+                        uni_cnts=cplm_dict.pop("cplm_head.lex_uni_cnts"),
+                        bi_keys=cplm_dict.pop("cplm_head.lex_bi_keys"),
+                        bi_ids=cplm_dict.pop("cplm_head.lex_bi_ids"),
+                        bi_cnts=cplm_dict.pop("cplm_head.lex_bi_cnts"),
+                        skip_keys=cplm_dict.pop("cplm_head.lex_skip_keys"),
+                        skip_ids=cplm_dict.pop("cplm_head.lex_skip_ids"),
+                        skip_cnts=cplm_dict.pop("cplm_head.lex_skip_cnts"),
+                        morph_stem_of_tok=cplm_dict.pop("cplm_head.morph_stem_of_tok"),
+                        morph_indptr=cplm_dict.pop("cplm_head.morph_indptr"),
+                        morph_members=cplm_dict.pop("cplm_head.morph_members"),
+                        vocab_size=vocab_size,
+                        top_k=lex_top_k_cfg,
+                        sep_token_id=eff_bos_id,
+                        tokenizer_sha256=tok_sha_digest,
+                    )
+                    cplm_dict.update(rans_tensors)
+                    cplm_meta.update(rans_meta)
+                    cplm_lex_meta_summary = {
+                        "format": rans_meta["orrery_cplm_lex_format"],
+                        "score_encoding": rans_meta["orrery_cplm_lex_score_encoding"],
+                        "rans_raw_bytes": rans_meta["orrery_cplm_lex_rans_raw_bytes"],
+                        "rans_blob_bytes": str(int(rans_tensors["cplm_head.lex_rans_v1_blob"].numel())),
+                        "rans_payload_sha256": rans_meta["orrery_cplm_lex_rans_payload_sha256"],
+                        "uni_rows": rans_meta["orrery_cplm_lex_uni_rows"],
+                        "bi_rows": rans_meta["orrery_cplm_lex_bi_rows"],
+                        "skip_rows": rans_meta["orrery_cplm_lex_skip_rows"],
+                    }
+                elif cplm_lex_format_key in ("csr_v1", "csr_u32"):
+                    from orrery.cplm_lexical import encode_lexical_tables_csr
+
+                    csr_tensors, csr_meta = encode_lexical_tables_csr(
+                        uni_keys=cplm_dict.pop("cplm_head.lex_uni_keys"),
+                        uni_ids=cplm_dict.pop("cplm_head.lex_uni_ids"),
+                        uni_cnts=cplm_dict.pop("cplm_head.lex_uni_cnts"),
+                        bi_keys=cplm_dict.pop("cplm_head.lex_bi_keys"),
+                        bi_ids=cplm_dict.pop("cplm_head.lex_bi_ids"),
+                        bi_cnts=cplm_dict.pop("cplm_head.lex_bi_cnts"),
+                        skip_keys=cplm_dict.pop("cplm_head.lex_skip_keys") if use_skip_bigram_cfg else None,
+                        skip_ids=cplm_dict.pop("cplm_head.lex_skip_ids") if use_skip_bigram_cfg else None,
+                        skip_cnts=cplm_dict.pop("cplm_head.lex_skip_cnts") if use_skip_bigram_cfg else None,
+                        vocab_size=vocab_size,
+                        top_k=lex_top_k_cfg,
+                        counts_mode=("u32" if cplm_lex_format_key == "csr_u32" else "auto"),
+                        score_encoding=score_enc_meta,
+                    )
+                    cplm_dict.update(csr_tensors)
+                    cplm_meta.update(csr_meta)
+                    cplm_lex_meta_summary = {
+                        "format": csr_meta["orrery_cplm_lex_format"],
+                        "score_encoding": csr_meta["orrery_cplm_lex_score_encoding"],
+                        "uni_cnts_dtype": csr_meta["orrery_cplm_lex_uni_cnts_dtype"],
+                        "bi_cnts_dtype": csr_meta["orrery_cplm_lex_bi_cnts_dtype"],
+                        "ids_dtype": csr_meta["orrery_cplm_lex_ids_dtype"],
+                        "uni_rows": csr_meta["orrery_cplm_lex_uni_rows"],
+                        "bi_rows": csr_meta["orrery_cplm_lex_bi_rows"],
+                        "uni_nnz": csr_meta["orrery_cplm_lex_uni_nnz"],
+                        "bi_nnz": csr_meta["orrery_cplm_lex_bi_nnz"],
+                    }
+                    if use_skip_bigram_cfg:
+                        cplm_lex_meta_summary.update(
+                            {
+                                "skip_cnts_dtype": csr_meta["orrery_cplm_lex_skip_cnts_dtype"],
+                                "skip_rows": csr_meta["orrery_cplm_lex_skip_rows"],
+                                "skip_nnz": csr_meta["orrery_cplm_lex_skip_nnz"],
+                            }
+                        )
+                else:
+                    cplm_meta["orrery_cplm_lex_format"] = "dense_v1"
+                    cplm_meta["orrery_cplm_lex_vocab_size"] = str(vocab_size)
+                    cplm_meta["orrery_cplm_lex_uni_rows"] = str(int(cplm_dict["cplm_head.lex_uni_keys"].numel()))
+                    cplm_meta["orrery_cplm_lex_bi_rows"] = str(int(cplm_dict["cplm_head.lex_bi_keys"].numel()))
+                    cplm_lex_meta_summary = {
+                        "format": "dense_v1",
+                        "score_encoding": score_enc_meta,
+                        "uni_rows": cplm_meta["orrery_cplm_lex_uni_rows"],
+                        "bi_rows": cplm_meta["orrery_cplm_lex_bi_rows"],
+                    }
+                    if use_skip_bigram_cfg:
+                        cplm_meta["orrery_cplm_lex_skip_rows"] = str(int(cplm_dict["cplm_head.lex_skip_keys"].numel()))
+                        cplm_lex_meta_summary["skip_rows"] = cplm_meta["orrery_cplm_lex_skip_rows"]
+            ckpt_base = os.path.realpath(str(ckpt_dir))
+            ckpt_prefix = ckpt_base if ckpt_base.endswith(os.sep) else ckpt_base + os.sep
+            rc_candidate = os.path.join(ckpt_base, "cplm_lexical_receipt.json")
+            if os.path.lexists(rc_candidate):
+                rc_real = os.path.realpath(rc_candidate)
+                if not rc_real.startswith(ckpt_prefix) or os.path.dirname(rc_real) != ckpt_base:
+                    raise ValueError(
+                        f"CPLM lexical receipt resolves outside checkpoint directory {ckpt_base}: {rc_candidate}"
+                    )
+                if not os.path.isfile(rc_real):
+                    raise ValueError(f"CPLM lexical receipt is not a regular file: {rc_real}")
+                rc_size = int(os.path.getsize(rc_real))
+                if rc_size > 1_048_576:
+                    raise ValueError(f"CPLM lexical receipt exceeds 1 MiB limit ({rc_size} bytes): {rc_real}")
+                _lr = json.loads(Path(rc_real).read_text(encoding="utf-8"))
+                if not isinstance(_lr, dict) or not isinstance(_lr.get("disjointness"), dict):
+                    raise ValueError(f"Invalid CPLM lexical receipt structure in {rc_real}")
+                _ov = _lr["disjointness"].get("overlap_detected")
+                if not isinstance(_ov, bool):
+                    raise ValueError(f"CPLM lexical receipt missing bool disjointness.overlap_detected in {rc_real}")
+                if _ov:
+                    raise ValueError(
+                        f"Refusing GGUF export: CPLM lexical receipt reports overlap_detected=True in {rc_real}"
+                    )
+                _tok_read = _lr.get("total_tokens_read")
+                if isinstance(_tok_read, bool) or not isinstance(_tok_read, int) or _tok_read < 0:
+                    raise ValueError(f"Invalid total_tokens_read={_tok_read!r} in CPLM lexical receipt {rc_real}")
+                _rc_sha = _lr.get("receipt_sha256")
+                if not isinstance(_rc_sha, str) or not _rc_sha:
+                    raise ValueError(f"Missing receipt_sha256 in CPLM lexical receipt {rc_real}")
+                if _lr.get("schema") != "orrery_cplm_lexical_receipt_v1":
+                    raise ValueError(
+                        f"Unsupported or missing CPLM lexical receipt schema in {rc_real}: {_lr.get('schema')!r}"
+                    )
+                expected_rc_sha = compute_lexical_receipt_body_sha256(_lr)
+                if _rc_sha != expected_rc_sha:
+                    raise ValueError(
+                        f"CPLM lexical receipt SHA-256 mismatch in {rc_real}: "
+                        f"recorded={_rc_sha}, recomputed={expected_rc_sha}"
+                    )
+                if "lexical_table_sha256" in _lr and lex_table_sha256 is not None:
+                    if _lr["lexical_table_sha256"] != lex_table_sha256:
+                        raise ValueError(
+                            f"CPLM lexical receipt table digest mismatch in {rc_real}: "
+                            f"receipt={_lr['lexical_table_sha256']}, checkpoint={lex_table_sha256}"
+                        )
+                cplm_meta["orrery_cplm_lex_receipt_sha256"] = _rc_sha
+                cplm_meta["orrery_cplm_lex_tokens_read"] = str(_tok_read)
+                cplm_meta["orrery_cplm_lex_overlap_detected"] = "0"
+                _min_cnt = _lr.get("min_count")
+                if isinstance(_min_cnt, int) and not isinstance(_min_cnt, bool) and _min_cnt >= 1:
+                    cplm_meta["orrery_cplm_lex_min_count"] = str(_min_cnt)
+
+            if (
+                richgate_receipt is not None
+                or tree2_draft_receipt is not None
+                or tree2_budget_receipt is not None
+                or tree2_lazy_pregate_receipt is not None
+            ):
+                import stat as _rg_stat
+                from orrery.cplm_lexical import (
+                    CONTEXTUAL_RICHGATE_10F_NOC3_SCHEMA,
+                    CONTEXTUAL_RICHGATE_12F_DECL_SCHEMA,
+                    CPLM_TREE2_LAZY_PREGATE_SCHEMA,
+                    TREE2_BUDGET_SCHEMA,
+                    TREE2_DRAFT_GATE_SCHEMA,
+                    _assert_no_symlink_or_reparse_chain as _rg_check_chain,
+                    build_cplm_lex_activation_envelope,
+                )
+
+                def _read_confined_receipt_json(rpath: Path, *, label: str) -> dict[str, Any]:
+                    rg_root_raw = Path(allowed_root) if allowed_root is not None else ckpt_dir
+                    _rg_check_chain(rg_root_raw, label="CPLM receipt allowed_root")
+                    rg_root_real = os.path.realpath(str(rg_root_raw))
+                    rg_root_pfx = rg_root_real if rg_root_real.endswith(os.sep) else rg_root_real + os.sep
+                    rg_root_pfx_nc = os.path.normcase(rg_root_pfx)
+                    _rg_check_chain(rpath, label=label, allowed_root=rg_root_real)
+                    r_real = os.path.realpath(str(rpath))
+                    if not r_real.startswith(rg_root_pfx) or not os.path.normcase(r_real).startswith(rg_root_pfx_nc):
+                        raise ValueError(f"{label} escapes allowed_root: {rpath}")
+                    r_fd = os.open(
+                        r_real, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+                    )
+                    try:
+                        r_st = os.fstat(r_fd)
+                        if not _rg_stat.S_ISREG(r_st.st_mode):
+                            raise ValueError(f"{label} is not a regular file: {rpath}")
+                        r_sz = int(r_st.st_size)
+                        if r_sz <= 0 or r_sz > 1_048_576:
+                            raise ValueError(f"{label} size out of bounds ({r_sz} bytes): {rpath}")
+                        with os.fdopen(r_fd, "rb", closefd=False) as _rfh:
+                            r_raw = _rfh.read(r_sz + 1)
+                        if len(r_raw) != r_sz:
+                            raise ValueError(f"{label} size changed during read: {rpath}")
+                    finally:
+                        os.close(r_fd)
+                    try:
+                        doc = json.loads(r_raw.decode("utf-8"))
+                    except (json.JSONDecodeError, RecursionError, ValueError) as exc:
+                        raise ValueError(f"Malformed JSON in {label}: {exc}") from exc
+                    if not isinstance(doc, dict):
+                        raise ValueError(f"{label} must be a JSON object")
+                    return doc
+
+                rg_doc = (
+                    _read_confined_receipt_json(Path(richgate_receipt), label="CPLM richgate receipt")
+                    if richgate_receipt is not None
+                    else None
+                )
+                t2_doc = (
+                    _read_confined_receipt_json(Path(tree2_draft_receipt), label="CPLM TREE2 draft receipt")
+                    if tree2_draft_receipt is not None
+                    else None
+                )
+                tb_doc = (
+                    _read_confined_receipt_json(Path(tree2_budget_receipt), label="CPLM TREE2 budget controller receipt")
+                    if tree2_budget_receipt is not None
+                    else None
+                )
+                tlp_doc = (
+                    _read_confined_receipt_json(
+                        Path(tree2_lazy_pregate_receipt), label="CPLM TREE2 lazy pregate receipt"
+                    )
+                    if tree2_lazy_pregate_receipt is not None
+                    else None
+                )
+                env_json = build_cplm_lex_activation_envelope(
+                    cplm_meta.get("orrery_cplm_lex_receipt_sha256"),
+                    richgate_fit_doc=rg_doc,
+                    tree2_draft_doc=t2_doc,
+                    tree2_budget_doc=tb_doc,
+                    tree2_lazy_pregate_doc=tlp_doc,
+                )
+                env_obj = json.loads(env_json)
+                cplm_meta["orrery_cplm_lex_receipt_json"] = env_json
+                rg_sha = (
+                    env_obj.get("richgate_sha256")
+                    or env_obj.get("richgate_10f_noc3_sha256")
+                    or env_obj.get("richgate_12f_decl_sha256")
+                )
+                if isinstance(rg_sha, str) and rg_sha:
+                    cplm_meta["orrery_cplm_richgate_sha256"] = rg_sha
+                    cplm_lex_meta_summary["richgate_sha256"] = rg_sha
+                if env_obj.get("contextual_richgate_12f_decl") is not None and env_obj.get("contextual_richgate_6f") is None:
+                    cplm_lex_meta_summary["richgate_schema"] = CONTEXTUAL_RICHGATE_12F_DECL_SCHEMA
+                elif env_obj.get("contextual_richgate_10f_noc3") is not None and env_obj.get("contextual_richgate_6f") is None:
+                    cplm_lex_meta_summary["richgate_schema"] = CONTEXTUAL_RICHGATE_10F_NOC3_SCHEMA
+                elif env_obj.get("contextual_richgate_6f") is not None:
+                    cplm_lex_meta_summary["richgate_schema"] = env_obj["contextual_richgate_6f"]["schema_version"]
+                t2_sha = env_obj.get("tree2_draft_sha256")
+                if isinstance(t2_sha, str) and t2_sha:
+                    cplm_meta["orrery_cplm_tree2_draft_sha256"] = t2_sha
+                    cplm_lex_meta_summary["tree2_draft_sha256"] = t2_sha
+                    cplm_lex_meta_summary["tree2_draft_schema"] = TREE2_DRAFT_GATE_SCHEMA
+                tb_sha = env_obj.get("tree2_budget_sha256")
+                if isinstance(tb_sha, str) and tb_sha:
+                    cplm_meta["orrery_cplm_tree2_budget_sha256"] = tb_sha
+                    cplm_lex_meta_summary["tree2_budget_sha256"] = tb_sha
+                    cplm_lex_meta_summary["tree2_budget_schema"] = TREE2_BUDGET_SCHEMA
+                tlp_sha = env_obj.get("tree2_lazy_pregate_sha256")
+                if isinstance(tlp_sha, str) and tlp_sha:
+                    cplm_meta["orrery_cplm_tree2_lazy_pregate_sha256"] = tlp_sha
+                    cplm_lex_meta_summary["tree2_lazy_pregate_sha256"] = tlp_sha
+                    cplm_lex_meta_summary["tree2_lazy_pregate_schema"] = CPLM_TREE2_LAZY_PREGATE_SCHEMA
+
+            from safetensors.torch import save as _save_safetensors_bytes
+
+            cplm_raw_bytes = _save_safetensors_bytes(cplm_dict, metadata=cplm_meta)
+            cplm_sidecar_tensors = len(cplm_dict)
+            cplm_sidecar_bytes = len(cplm_raw_bytes)
+
+        # Stage base GGUF, optional quantized GGUF, and optional CPLM sidecar to sibling .tmp files first,
+        # then publish them together so a late failure never corrupts an existing destination pair.
+        import secrets as _secrets
+        from orrery.cplm_lexical import _assert_no_symlink_or_reparse_chain
+
+        nonce = f"{os.getpid()}-{_secrets.token_hex(4)}"
+        _assert_no_symlink_or_reparse_chain(out_path.parent, label="GGUF output directory")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        _assert_no_symlink_or_reparse_chain(out_path, label="GGUF output path")
+        if cplm_sidecar_path is not None:
+            _assert_no_symlink_or_reparse_chain(cplm_sidecar_path, label="CPLM sidecar output path")
         if quantize:
             base_gguf = out_path.with_name(f"{out_path.stem}.{outtype_key}.tmp.gguf")
+            if keep_unquantized:
+                _assert_no_symlink_or_reparse_chain(base_gguf, label="retained base GGUF output path")
+            tmp_base_gguf = base_gguf.with_name(f"{base_gguf.name}.{nonce}.tmp")
+            tmp_quant_out: Path | None = out_path.with_name(f"{out_path.name}.{nonce}.qtmp")
         else:
             base_gguf = out_path
+            tmp_base_gguf = out_path.with_name(f"{out_path.name}.{nonce}.tmp")
+            tmp_quant_out = None
+        tmp_sidecar: Path | None = (
+            cplm_sidecar_path.with_name(f"{cplm_sidecar_path.name}.{nonce}.tmp")
+            if cplm_sidecar_path is not None and cplm_raw_bytes is not None
+            else None
+        )
+        tmp_flags = (
+            os.O_CREAT
+            | os.O_EXCL
+            | os.O_WRONLY
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        created_tmps: list[Path] = []
+        backup_gguf: Path | None = None
+        backup_sidecar: Path | None = None
+        backup_base_gguf: Path | None = None
+        published_gguf = False
+        published_sidecar = False
+        published_base_gguf = False
+        committed_all = False
+        q_bytes = 0
+        qbin: Path | None = None
+        vr_overrides: list[tuple[str, str]] = []
+        moe_overrides: list[tuple[str, str]] = []
+        try:
+            created_tmps.append(tmp_base_gguf)
+            base_bytes = writer.write_to_path(tmp_base_gguf)
 
-        base_bytes = writer.write(base_gguf)
+            if tmp_sidecar is not None and cplm_raw_bytes is not None:
+                tmp_fd: int | None = os.open(str(tmp_sidecar), tmp_flags, 0o600)
+                created_tmps.append(tmp_sidecar)
+                try:
+                    with os.fdopen(tmp_fd, "wb") as _sf:
+                        tmp_fd = None
+                        _sf.write(cplm_raw_bytes)
+                        _sf.flush()
+                        os.fsync(_sf.fileno())
+                finally:
+                    if tmp_fd is not None:
+                        os.close(tmp_fd)
+
+            if quantize:
+                assert tmp_quant_out is not None
+                qbin = find_llama_quantize(quantize_bin)
+                vr_overrides = (
+                    resformer_quantize_tensor_types(value_lambdas, quantize=quantize)
+                    if protect_value_residual
+                    else []
+                )
+                moe_overrides = moe_quantize_tensor_types(
+                    num_experts, len(layers), quantize=quantize
+                )
+                q_cmd = [str(qbin)]
+                if imatrix is not None:
+                    q_cmd.extend(["--imatrix", str(imatrix)])
+                for pat, qtype in [*vr_overrides, *moe_overrides]:
+                    q_cmd.extend(["--tensor-type", f"{pat}={qtype}"])
+                q_cmd.extend([str(tmp_base_gguf), str(tmp_quant_out), quantize])
+                created_tmps.append(tmp_quant_out)
+                proc = subprocess.run(
+                    q_cmd,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    raise RuntimeError(
+                        f"llama-quantize failed (exit {proc.returncode}):\n{proc.stderr or proc.stdout}"
+                    )
+                q_bytes = int(tmp_quant_out.stat().st_size)
+
+            # Atomic group publish: retain backups for GGUF, sidecar, and retained base
+            # until every output has been replaced; roll back the entire group on failure.
+            final_gguf_src = tmp_quant_out if tmp_quant_out is not None else tmp_base_gguf
+            has_retained_base = bool(quantize and keep_unquantized and tmp_base_gguf.exists())
+            has_sidecar = bool(tmp_sidecar is not None and cplm_sidecar_path is not None)
+            _link_kw = {"follow_symlinks": False} if os.link in os.supports_follow_symlinks else {}
+            if (has_sidecar or has_retained_base) and out_path.exists():
+                _assert_no_symlink_or_reparse_chain(out_path, label="GGUF output path")
+                backup_gguf = out_path.with_name(f"{out_path.name}.{nonce}.bak")
+                try:
+                    os.link(out_path, backup_gguf, **_link_kw)
+                except OSError:
+                    os.replace(out_path, backup_gguf)
+            if has_sidecar and cplm_sidecar_path is not None and cplm_sidecar_path.exists():
+                _assert_no_symlink_or_reparse_chain(cplm_sidecar_path, label="CPLM sidecar output path")
+                backup_sidecar = cplm_sidecar_path.with_name(f"{cplm_sidecar_path.name}.{nonce}.bak")
+                try:
+                    os.link(cplm_sidecar_path, backup_sidecar, **_link_kw)
+                except OSError:
+                    os.replace(cplm_sidecar_path, backup_sidecar)
+            if has_retained_base and base_gguf.exists():
+                _assert_no_symlink_or_reparse_chain(base_gguf, label="retained base GGUF output path")
+                backup_base_gguf = base_gguf.with_name(f"{base_gguf.name}.{nonce}.bak")
+                try:
+                    os.link(base_gguf, backup_base_gguf, **_link_kw)
+                except OSError:
+                    os.replace(base_gguf, backup_base_gguf)
+
+            # Verify written temp sidecar BEFORE replacing the GGUF so corrupt exports never swap outputs.
+            _verified_tmp_sidecar: str | None = None
+            if has_sidecar and tmp_sidecar is not None and cplm_sidecar_path is not None:
+                import stat as _stat
+                from orrery.cplm_lexical import load_cplm_lexical_sidecar
+
+                _sc_root_base = os.path.realpath(str(tmp_sidecar.parent))
+                _sc_root_prefix = _sc_root_base if _sc_root_base.endswith(os.sep) else (_sc_root_base + os.sep)
+                _sc_raw = os.path.join(_sc_root_base, tmp_sidecar.name)
+                if tmp_sidecar.name in ("", ".", "..") or any(
+                    ch in tmp_sidecar.name for ch in ("/", "\\", ":", "\x00")
+                ):
+                    raise ValueError(f"Unsafe temp CPLM sidecar name: {tmp_sidecar.name!r}")
+                _sc_st = os.lstat(_sc_raw)
+                _reparse = getattr(_stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+                if _stat.S_ISLNK(_sc_st.st_mode) or bool(getattr(_sc_st, "st_file_attributes", 0) & _reparse):
+                    raise ValueError(f"Refusing symlink/reparse temp CPLM sidecar: {tmp_sidecar.name!r}")
+                _sc_real = os.path.realpath(_sc_raw)
+                if (
+                    not _sc_real.startswith(_sc_root_prefix)
+                    or not os.path.normcase(_sc_real).startswith(os.path.normcase(_sc_root_prefix))
+                    or os.path.normcase(os.path.dirname(_sc_real)) != os.path.normcase(_sc_root_base)
+                ):
+                    raise ValueError(f"Temp CPLM sidecar resolves outside {_sc_root_base}: {tmp_sidecar}")
+                load_cplm_lexical_sidecar(
+                    Path(_sc_real),
+                    expected_vocab_size=vocab_size,
+                    expected_top_k=lex_top_k_cfg,
+                    allowed_root=_sc_root_base,
+                )
+                _verified_tmp_sidecar = _sc_real
+
+            os.replace(final_gguf_src, out_path)
+            published_gguf = True
+            if final_gguf_src in created_tmps:
+                created_tmps.remove(final_gguf_src)
+            if _verified_tmp_sidecar is not None and tmp_sidecar is not None and cplm_sidecar_path is not None:
+                os.replace(_verified_tmp_sidecar, cplm_sidecar_path)
+                published_sidecar = True
+                if tmp_sidecar in created_tmps:
+                    created_tmps.remove(tmp_sidecar)
+            if quantize and keep_unquantized and tmp_base_gguf.exists():
+                os.replace(tmp_base_gguf, base_gguf)
+                published_base_gguf = True
+                if tmp_base_gguf in created_tmps:
+                    created_tmps.remove(tmp_base_gguf)
+            committed_all = True
+        except BaseException:
+            if not committed_all:
+                for _pub, _bak, _dst in (
+                    (published_base_gguf, backup_base_gguf, base_gguf),
+                    (published_sidecar, backup_sidecar, cplm_sidecar_path),
+                    (published_gguf, backup_gguf, out_path),
+                ):
+                    if _dst is None:
+                        continue
+                    if _bak is not None and _bak.exists():
+                        try:
+                            os.replace(_bak, _dst)
+                        except OSError:
+                            pass
+                    elif _pub:
+                        try:
+                            if _dst.exists():
+                                _dst.unlink()
+                        except OSError:
+                            pass
+                for leftover in created_tmps:
+                    try:
+                        if leftover.exists():
+                            leftover.unlink()
+                    except OSError:
+                        pass
+            raise
+        else:
+            if backup_gguf is not None and backup_gguf.exists():
+                try:
+                    backup_gguf.unlink()
+                except OSError:
+                    pass
+                backup_gguf = None
+            if backup_sidecar is not None and backup_sidecar.exists():
+                try:
+                    backup_sidecar.unlink()
+                except OSError:
+                    pass
+                backup_sidecar = None
+            if backup_base_gguf is not None and backup_base_gguf.exists():
+                try:
+                    backup_base_gguf.unlink()
+                except OSError:
+                    pass
+                backup_base_gguf = None
+            for leftover in created_tmps:
+                try:
+                    if leftover.exists():
+                        leftover.unlink()
+                except OSError:
+                    pass
+
         modelfile_path: Path | None = None
         modelfile_skipped_reason: str | None = None
         if write_modelfile:
@@ -1362,44 +2474,16 @@ def export_orrery_to_gguf(
             "tied_output": lm_head_w is None,
             "loop_cond_folded": loop_cond_folded,
             "softcap_dropped": softcap > 0.0,
+            "cplm_sidecar_path": str(cplm_sidecar_path.resolve()) if cplm_sidecar_path is not None else None,
+            "cplm_sidecar_tensors": cplm_sidecar_tensors,
+            "cplm_sidecar_bytes": cplm_sidecar_bytes,
+            "cplm_lex_meta": cplm_lex_meta_summary or None,
             "file_size_bytes": base_bytes,
             "file_size_mb": round(base_bytes / (1024 ** 2), 2),
         }
 
         if quantize:
-            try:
-                qbin = find_llama_quantize(quantize_bin)
-            except FileNotFoundError:
-                if not keep_unquantized and base_gguf.exists():
-                    base_gguf.unlink()
-                raise
-            vr_overrides = (
-                resformer_quantize_tensor_types(value_lambdas, quantize=quantize)
-                if protect_value_residual
-                else []
-            )
-            moe_overrides = moe_quantize_tensor_types(
-                num_experts, len(layers), quantize=quantize
-            )
-            q_cmd = [str(qbin)]
-            if imatrix is not None:
-                q_cmd.extend(["--imatrix", str(imatrix)])
-            for pat, qtype in [*vr_overrides, *moe_overrides]:
-                q_cmd.extend(["--tensor-type", f"{pat}={qtype}"])
-            q_cmd.extend([str(base_gguf), str(out_path), quantize])
-            proc = subprocess.run(
-                q_cmd,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if proc.returncode != 0:
-                if not keep_unquantized and base_gguf.exists():
-                    base_gguf.unlink()
-                raise RuntimeError(
-                    f"llama-quantize failed (exit {proc.returncode}):\n{proc.stderr or proc.stdout}"
-                )
-            q_bytes = out_path.stat().st_size
+            assert qbin is not None
             result["quantize"] = quantize
             result["quantize_bin"] = str(qbin)
             result["imatrix"] = str(imatrix) if imatrix is not None else None
@@ -1410,18 +2494,29 @@ def export_orrery_to_gguf(
             result["file_size_bytes"] = q_bytes
             result["file_size_mb"] = round(q_bytes / (1024 ** 2), 2)
             result["compression_ratio"] = round(base_bytes / max(1, q_bytes), 2)
-            if not keep_unquantized and base_gguf.exists():
-                base_gguf.unlink()
-            else:
+            if keep_unquantized:
                 result["unquantized_path"] = str(base_gguf.resolve())
 
         return result
     finally:
-        store.close()
+        if owns_store:
+            store.close()
 
 
-def read_gguf_header(path: Path) -> dict[str, Any]:
-    """Minimal pure-Python GGUF v2/v3 header parser for verification & unit tests."""
+_MAX_GGUF_STR_BYTES = 16 * 1024 * 1024
+_MAX_GGUF_KV_COUNT = 65_536
+_MAX_GGUF_TENSOR_COUNT = 65_536
+_MAX_GGUF_TENSOR_DIMS = 8
+_MAX_GGUF_ARRAY_COUNT = 1_048_576
+_MAX_GGUF_ALIGNMENT = 1 << 20
+
+
+def read_gguf_header(path: Path, *, stream: Any | None = None) -> dict[str, Any]:
+    """Minimal pure-Python GGUF v2/v3 header parser for verification & unit tests.
+
+    When ``stream`` is supplied, reads directly from that already-opened binary stream
+    (avoiding a second path-based ``open()`` and any TOCTOU window).
+    """
     scalar_fmts: dict[int, tuple[str, int]] = {
         GGUF_TYPE_UINT8: ("<B", 1),
         GGUF_TYPE_INT8: ("<b", 1),
@@ -1436,29 +2531,45 @@ def read_gguf_header(path: Path) -> dict[str, Any]:
         GGUF_TYPE_FLOAT64: ("<d", 8),
     }
 
-    with Path(path).open("rb") as f:
-        magic = f.read(4)
+    def _parse(f: Any) -> dict[str, Any]:
+        def read_exact(n: int) -> bytes:
+            if n < 0:
+                raise ValueError("Invalid negative GGUF read length")
+            raw = f.read(n)
+            if len(raw) != n:
+                raise ValueError("Truncated GGUF header")
+            return raw
+
+        magic = read_exact(4)
         if magic != GGUF_MAGIC:
             raise ValueError(f"Not a GGUF file (magic={magic!r})")
-        version, n_tensors, n_kv = struct.unpack("<IQQ", f.read(20))
+        version, n_tensors, n_kv = struct.unpack("<IQQ", read_exact(20))
+        if n_kv > _MAX_GGUF_KV_COUNT:
+            raise ValueError(f"GGUF kv_count ({n_kv}) exceeds limit ({_MAX_GGUF_KV_COUNT})")
+        if n_tensors > _MAX_GGUF_TENSOR_COUNT:
+            raise ValueError(f"GGUF tensor_count ({n_tensors}) exceeds limit ({_MAX_GGUF_TENSOR_COUNT})")
 
         def read_str() -> str:
-            (n,) = struct.unpack("<Q", f.read(8))
-            return f.read(n).decode("utf-8")
+            (n,) = struct.unpack("<Q", read_exact(8))
+            if n > _MAX_GGUF_STR_BYTES:
+                raise ValueError(f"GGUF string length ({n}) exceeds limit ({_MAX_GGUF_STR_BYTES})")
+            return read_exact(n).decode("utf-8")
 
         def read_scalar(vt: int) -> Any:
             fmt, sz = scalar_fmts[vt]
-            val = struct.unpack(fmt, f.read(sz))[0]
+            val = struct.unpack(fmt, read_exact(sz))[0]
             return bool(val) if vt == GGUF_TYPE_BOOL else val
 
         kv: dict[str, Any] = {}
         for _ in range(n_kv):
             key = read_str()
-            (vt,) = struct.unpack("<I", f.read(4))
+            (vt,) = struct.unpack("<I", read_exact(4))
             if vt == GGUF_TYPE_STRING:
                 kv[key] = read_str()
             elif vt == GGUF_TYPE_ARRAY:
-                item_vt, count = struct.unpack("<IQ", f.read(12))
+                item_vt, count = struct.unpack("<IQ", read_exact(12))
+                if count > _MAX_GGUF_ARRAY_COUNT:
+                    raise ValueError(f"GGUF array count ({count}) exceeds limit ({_MAX_GGUF_ARRAY_COUNT})")
                 if item_vt == GGUF_TYPE_STRING:
                     kv[key] = [read_str() for _ in range(count)]
                 else:
@@ -1469,28 +2580,111 @@ def read_gguf_header(path: Path) -> dict[str, Any]:
         tensors: dict[str, dict[str, Any]] = {}
         for _ in range(n_tensors):
             name = read_str()
-            (n_dims,) = struct.unpack("<I", f.read(4))
-            dims = list(struct.unpack(f"<{n_dims}Q", f.read(8 * n_dims)))
-            ggml_type, offset = struct.unpack("<IQ", f.read(12))
+            (n_dims,) = struct.unpack("<I", read_exact(4))
+            if n_dims > _MAX_GGUF_TENSOR_DIMS:
+                raise ValueError(f"GGUF tensor rank ({n_dims}) exceeds limit ({_MAX_GGUF_TENSOR_DIMS})")
+            dims = list(struct.unpack(f"<{n_dims}Q", read_exact(8 * n_dims)))
+            ggml_type, offset = struct.unpack("<IQ", read_exact(12))
             tensors[name] = {"dims": dims, "type": ggml_type, "offset": offset}
 
-        alignment = int(kv.get("general.alignment", GGUF_DEFAULT_ALIGNMENT))
+        alignment = kv.get("general.alignment", GGUF_DEFAULT_ALIGNMENT)
+        if (
+            isinstance(alignment, bool)
+            or not isinstance(alignment, int)
+            or alignment <= 0
+            or alignment > _MAX_GGUF_ALIGNMENT
+            or (alignment & (alignment - 1)) != 0
+        ):
+            raise ValueError(f"Invalid GGUF general.alignment: {alignment!r}")
         data_offset = _align_up(f.tell(), alignment)
 
-    return {
-        "version": version,
-        "tensor_count": n_tensors,
-        "kv_count": n_kv,
-        "data_offset": data_offset,
-        "metadata": kv,
-        "tensors": tensors,
-    }
+        return {
+            "version": version,
+            "tensor_count": n_tensors,
+            "kv_count": n_kv,
+            "data_offset": data_offset,
+            "metadata": kv,
+            "tensors": tensors,
+        }
+
+    if stream is not None:
+        return _parse(stream)
+    with Path(path).open("rb") as f:
+        return _parse(f)
 
 
-def main():
+def _read_config_json_bounded(
+    ckpt_dir: Path,
+    *,
+    allowed_root: Path | None = None,
+    max_bytes: int = 1 << 20,
+) -> dict[str, Any]:
+    """Read ``ckpt_dir/config.json`` via confined regular-file no-follow bounded fd read (zero weight shards opened)."""
+    import stat as _stat
+
+    reparse_flag = int(getattr(os, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400))
+    root_real = os.path.realpath(str(allowed_root if allowed_root is not None else ckpt_dir))
+    root_pfx_raw = root_real.rstrip("\\/") + os.sep
+    root_nc = os.path.normcase(root_real)
+    root_pfx = root_nc.rstrip("\\/") + os.sep
+    ckpt_real = os.path.realpath(str(ckpt_dir))
+    ckpt_nc = os.path.normcase(ckpt_real)
+    if (ckpt_real != root_real and not ckpt_real.startswith(root_pfx_raw)) or (
+        ckpt_nc != root_nc and not ckpt_nc.startswith(root_pfx)
+    ):
+        raise ValueError(f"--ckpt resolves outside --allowed-root {root_real}: {ckpt_dir}")
+    cfg_cand = os.path.normpath(os.path.join(ckpt_real, "config.json"))
+    if not cfg_cand.startswith(root_pfx_raw) or not os.path.normcase(cfg_cand).startswith(root_pfx):
+        raise ValueError(f"config.json escapes allowed root {root_real}: {cfg_cand}")
+    if os.path.lexists(cfg_cand):
+        st_cand = os.lstat(cfg_cand)
+        if _stat.S_ISLNK(st_cand.st_mode) or (int(getattr(st_cand, "st_file_attributes", 0) or 0) & reparse_flag):
+            raise ValueError(f"Refusing symlink/reparse config.json: {cfg_cand}")
+    cfg_real = os.path.realpath(cfg_cand)
+    if (
+        not cfg_real.startswith(root_pfx_raw)
+        or not os.path.normcase(cfg_real).startswith(root_pfx)
+        or os.path.normcase(os.path.dirname(cfg_real)) != ckpt_nc
+    ):
+        raise ValueError(f"config.json escapes checkpoint directory {ckpt_real}: {cfg_real}")
+    if not os.path.lexists(cfg_real):
+        raise FileNotFoundError(f"Missing config.json in {ckpt_real}")
+    st_l = os.lstat(cfg_real)
+    if _stat.S_ISLNK(st_l.st_mode) or (int(getattr(st_l, "st_file_attributes", 0) or 0) & reparse_flag):
+        raise ValueError(f"Refusing symlink/reparse config.json: {cfg_real}")
+    if not _stat.S_ISREG(st_l.st_mode):
+        raise ValueError(f"config.json must be a regular file: {cfg_real}")
+    if int(st_l.st_size) > max_bytes:
+        raise ValueError(f"config.json ({st_l.st_size} bytes) exceeds cap ({max_bytes})")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(cfg_real, flags)
+    try:
+        st_f = os.fstat(fd)
+        if not _stat.S_ISREG(st_f.st_mode) or (st_f.st_dev, st_f.st_ino, st_f.st_size) != (
+            st_l.st_dev, st_l.st_ino, st_l.st_size
+        ):
+            raise ValueError(f"config.json changed during open: {cfg_real}")
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            raw = fh.read(max_bytes + 1)
+        if len(raw) > max_bytes or len(raw) != int(st_f.st_size):
+            raise ValueError(f"config.json changed or exceeded cap during read: {cfg_real}")
+    finally:
+        os.close(fd)
+    cfg = json.loads(raw.decode("utf-8"))
+    if not isinstance(cfg, dict):
+        raise ValueError("config.json must contain a JSON object")
+    return cfg
+
+
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ckpt", type=Path, required=True, help="Input Orrery HF checkpoint directory")
-    parser.add_argument("--out", type=Path, required=True, help="Output .gguf file path")
+    parser.add_argument("--out", type=Path, default=None, help="Output .gguf file path (required unless --preflight-config)")
+    parser.add_argument(
+        "--preflight-config",
+        action="store_true",
+        help="Validate config.json exportability via validate_gguf_exportable without opening weights or output files.",
+    )
     parser.add_argument("--outtype", choices=["f32", "f16", "bf16"], default="bf16", help="Unquantized tensor dtype")
     parser.add_argument("--name", type=str, default=None, help="Optional general.name metadata override")
     parser.add_argument(
@@ -1525,7 +2719,101 @@ def main():
         "base: stop on <eos>; auto: chat when the tokenizer has <|im_end|> and a chat template",
     )
     parser.add_argument("--no-modelfile", action="store_true", help="Do not write the Ollama Modelfile next to the GGUF")
-    args = parser.parse_args()
+    parser.add_argument(
+        "--cplm-lex-format",
+        choices=["csr_v1", "csr_u32", "dense_v1", "rans_v1"],
+        default="csr_v1",
+        help="Encoding for CPLM novel lexical memory tables inside .cplm.safetensors "
+        "(default: csr_v1 with auto u16/u32 lossless counts; rans_v1 packs OCSR14 C2 rANS).",
+    )
+    parser.add_argument(
+        "--richgate-receipt",
+        type=Path,
+        default=None,
+        help="Optional fit_richgate_6f (or 10f_noc3) receipt JSON to embed in .cplm.safetensors "
+        "orrery_cplm_lex_receipt_json so Sonder-Inference activates contextual gating automatically.",
+    )
+    parser.add_argument(
+        "--tree2-draft-receipt",
+        type=Path,
+        default=None,
+        help="Optional cplm_tree2_draft_gate_2x16_v1 (128-byte D2_routed TREE2 draft gate) receipt JSON "
+        "to bundle in .cplm.safetensors orrery_cplm_lex_receipt_json alongside richgate metadata.",
+    )
+    parser.add_argument(
+        "--tree2-budget-receipt",
+        type=Path,
+        default=None,
+        help="Optional cplm_tree2_budget_controller_v1 (96-byte dynamic TREE2 budget controller) receipt JSON "
+        "to bundle in .cplm.safetensors orrery_cplm_lex_receipt_json.",
+    )
+    parser.add_argument(
+        "--tree2-lazy-pregate-receipt",
+        type=Path,
+        default=None,
+        help="Optional cplm_tree2_lazy_pregate_v1 (1,056-byte Two-Stage Lazy TREE2 pre-gate) receipt JSON "
+        "to bundle in .cplm.safetensors orrery_cplm_lex_receipt_json.",
+    )
+    parser.add_argument(
+        "--build-turnkey-cplm-companion",
+        type=Path,
+        default=None,
+        help="Optional Wave-24 lane08 turnkey JSON config to build and verify a self-contained "
+        ".cplm.safetensors companion via orrery.cplm_turnkey (zero mmap).",
+    )
+    parser.add_argument(
+        "--allowed-root",
+        type=Path,
+        default=None,
+        help="Optional confinement root for --richgate-receipt / --tree2-draft-receipt / --tree2-budget-receipt / turnkey (defaults to --ckpt when omitted).",
+    )
+    args = parser.parse_args(argv)
+
+    if args.preflight_config:
+        try:
+            cfg = _read_config_json_bounded(args.ckpt, allowed_root=args.allowed_root)
+            if cfg.get("model_type") != "orrery":
+                raise ValueError(f"Expected model_type='orrery', got {cfg.get('model_type')!r}")
+            softcap = validate_gguf_exportable(
+                cfg,
+                allow_softcap_drop=args.allow_softcap_drop,
+                allow_attn_value_residual=True,
+                allow_per_head_value_residual=args.allow_per_head_value_residual,
+                allow_cplm_sidecar=True,
+            )
+            preflight = {
+                "schema": "orrery_gguf_export_preflight_v1",
+                "exportable": True,
+                "config_softcap": float(softcap),
+                "effective_softcap": 0.0 if args.allow_softcap_drop else float(softcap),
+                "allow_softcap_drop": bool(args.allow_softcap_drop),
+                "allow_per_head_value_residual": bool(args.allow_per_head_value_residual),
+            }
+            print(json.dumps(preflight, indent=2))
+            return 0
+        except (ValueError, OSError, json.JSONDecodeError) as exc:
+            err_doc = {
+                "schema": "orrery_gguf_export_preflight_v1",
+                "exportable": False,
+                "error": str(exc),
+                "allow_softcap_drop": bool(args.allow_softcap_drop),
+                "allow_per_head_value_residual": bool(args.allow_per_head_value_residual),
+            }
+            print(json.dumps(err_doc, indent=2))
+            return 2
+
+    if args.out is None:
+        parser.error("--out is required unless --preflight-config is set")
+
+    if args.build_turnkey_cplm_companion is not None:
+        from orrery.cplm_turnkey import build_turnkey_from_config
+
+        turnkey_info = build_turnkey_from_config(
+            args.build_turnkey_cplm_companion,
+            allowed_root=args.allowed_root,
+        )
+        print(json.dumps(turnkey_info, indent=2))
+        return 0
 
     info = export_orrery_to_gguf(
         args.ckpt,
@@ -1541,9 +2829,16 @@ def main():
         keep_unquantized=args.keep_unquantized,
         role=args.role,
         write_modelfile=not args.no_modelfile,
+        cplm_lex_format=args.cplm_lex_format,
+        richgate_receipt=args.richgate_receipt,
+        tree2_draft_receipt=args.tree2_draft_receipt,
+        tree2_budget_receipt=args.tree2_budget_receipt,
+        tree2_lazy_pregate_receipt=args.tree2_lazy_pregate_receipt,
+        allowed_root=args.allowed_root,
     )
     print(json.dumps(info, indent=2))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

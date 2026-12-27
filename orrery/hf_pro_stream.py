@@ -301,11 +301,14 @@ def _resolve_shard_plan(
             plan.append((idx, discovered[idx]))
         return plan
 
-    target_indices = list(range(OPENCODEINSTRUCT_TOTAL_SHARDS)) if requested is None else requested
-    for idx in target_indices:
-        shard_filename(idx)
-    if should_exclude:
-        target_indices = [i for i in target_indices if i not in OPENCODEINSTRUCT_CONSUMED_SHARDS]
+    if requested is None and should_exclude:
+        target_indices = default_unseen_shard_indices()
+    else:
+        target_indices = list(range(OPENCODEINSTRUCT_TOTAL_SHARDS)) if requested is None else requested
+        for idx in target_indices:
+            shard_filename(idx)
+        if should_exclude:
+            target_indices = [i for i in target_indices if i not in OPENCODEINSTRUCT_CONSUMED_SHARDS]
     return [(idx, None) for idx in target_indices]
 
 

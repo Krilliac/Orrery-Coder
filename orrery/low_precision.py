@@ -63,29 +63,58 @@ def load_rocm_tunableop_csv(csv_path: str | Any) -> int:
     and defensively filters out mixed `e5m2`/`e4m3fn` `ScaledGemmTunableOp` entries (affected by
     an upstream PyTorch 2.14 ROCm dtype-swap bug). Returns the number of loaded TunableOp entries.
     """
-    if not _is_rocm() or not hasattr(torch.cuda, "tunable"):
+    if not _is_rocm():
         return 0
+    if not hasattr(torch.cuda, "tunable"):
+        raise RuntimeError("ROCm TunableOp API unavailable")
+    import os
+    import stat
     import tempfile
     from pathlib import Path
 
-    src = Path(csv_path)
-    lines = src.read_text(encoding="utf-8").splitlines()
+    from orrery.cplm_lexical import _assert_no_symlink_or_reparse_chain
+
+    max_csv_bytes = 64 * 1024 * 1024
+    raw_src = Path(csv_path)
+    _assert_no_symlink_or_reparse_chain(raw_src, label="TunableOp CSV")
+    parent_base = os.path.normcase(os.path.realpath(str(raw_src.parent)))
+    parent_prefix = parent_base if parent_base.endswith(os.sep) else parent_base + os.sep
+    src_real = os.path.normcase(os.path.realpath(str(raw_src)))
+    if not src_real.startswith(parent_prefix) or os.path.dirname(src_real) != parent_base:
+        raise ValueError(f"TunableOp CSV resolves outside parent directory: {raw_src}")
+    rd_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(src_real, rd_flags)
+    try:
+        fd_st = os.fstat(fd)
+        if not stat.S_ISREG(fd_st.st_mode):
+            raise ValueError(f"TunableOp CSV is not a regular file: {raw_src}")
+        if int(fd_st.st_size) > max_csv_bytes:
+            raise ValueError(f"TunableOp CSV exceeds 64 MiB cap: {raw_src}")
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            raw_bytes = fh.read(max_csv_bytes + 1)
+    finally:
+        os.close(fd)
+    if len(raw_bytes) > max_csv_bytes:
+        raise ValueError(f"TunableOp CSV exceeds 64 MiB cap: {raw_src}")
+    lines = raw_bytes.decode("utf-8").splitlines()
     safe_lines = [
         ln for ln in lines
         if not ("ScaledGemmTunableOp" in ln and "e5m2" in ln and "e4m3fn" in ln)
     ]
     torch.cuda.tunable.enable(True)
     torch.cuda.tunable.tuning_enable(False)
-    if len(safe_lines) == len(lines):
-        torch.cuda.tunable.read_file(str(src))
-    else:
+    tmp_path: str | None = None
+    try:
         with tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False, encoding="utf-8") as tf:
-            tf.write("\n".join(safe_lines) + "\n")
             tmp_path = tf.name
-        try:
-            torch.cuda.tunable.read_file(tmp_path)
-        finally:
+            if safe_lines:
+                tf.write("\n".join(safe_lines) + "\n")
+        read_status = torch.cuda.tunable.read_file(tmp_path)
+    finally:
+        if tmp_path is not None:
             Path(tmp_path).unlink(missing_ok=True)
+    if read_status is False:
+        raise RuntimeError(f"ROCm TunableOp read_file failed for {raw_src}")
     return len(torch.cuda.tunable.get_results())
 
 
@@ -3006,11 +3035,13 @@ def is_fast_engine_eligible(model: nn.Module) -> bool:
         return False
     if getattr(inner, "embed_norm", None) is not None:
         return False
-    if getattr(model, "delta_head", None) is not None:
+    if getattr(model, "delta_head", None) is not None or getattr(model, "cplm_head", None) is not None:
+        return False
+    if getattr(cfg, "use_cplm_head", False):
         return False
     if int(getattr(cfg, "num_experts", 1)) != 1:
         return False
-    if getattr(cfg, "attn_value_residual_per_head", False):
+    if getattr(cfg, "attn_value_residual_per_head", False) or getattr(cfg, "attn_value_residual_dynamic", False):
         return False
     if str(getattr(cfg, "mlp_act", "swiglu")) != "swiglu":
         return False

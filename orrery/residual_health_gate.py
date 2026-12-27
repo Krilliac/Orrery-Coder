@@ -634,41 +634,65 @@ class ResidualHealthGraft(nn.Module):
 
     @torch.no_grad()
     def calibrate_baselines(self, model: nn.Module, sample_batches: Sequence[torch.Tensor]) -> dict[int, float]:
-        """Measure healthy per-layer hidden RMS & surprise baseline on clean batches and store into gate buffers."""
-        was_attached = self._attached_model is model
-        if not was_attached:
-            self.attach(model)
-        prev_override = self._runtime_repair_override
-        prev_stream = self._streaming
-        self.set_runtime_repair(False)
-        self.set_streaming(False)
-        accum_rms: dict[int, list[float]] = {idx: [] for idx in self.layer_indices}
-        accum_surp: dict[int, list[float]] = {idx: [] for idx in self.layer_indices}
+        """Measure clean token-weighted RMS and surprise in eval mode, restoring runtime state."""
+        previous_model = self._attached_model
+        previous_override = self._runtime_repair_override
+        previous_streaming = self._streaming
+        previous_states = dict(self._gate_states)
+        previous_delta = self._delta_state
+        previous_surprise = self._last_surprise
+        previous_telemetry = dict(self.last_telemetry)
+        previous_refinements = self.refinement_passes_executed
+        previous_in_refinement = self._in_refinement
+        training_flags = [(module, module.training) for module in (*model.modules(), *self.modules())]
+        rms_sums = {idx: 0.0 for idx in self.layer_indices}
+        rms_counts = {idx: 0 for idx in self.layer_indices}
+        surprise_maxima = {idx: 0.0 for idx in self.layer_indices}
         try:
+            if previous_model is not model:
+                self.attach(model)
+            self.set_runtime_repair(False)
+            self.set_streaming(False)
+            self._in_refinement = False
+            model.eval()
+            self.eval()
             for ids in sample_batches:
                 self.reset_streaming_state()
                 model(input_ids=ids, use_cache=False)
-                for idx, tel in self.last_telemetry.items():
-                    accum_rms[idx].append(float(tel.rms.mean().item()))
-                    s_max = float(tel.contradiction_score.max().item())
-                    if s_max > 0.0:
-                        accum_surp[idx].append(s_max)
-            calibrated: dict[int, float] = {}
-            for idx, vals in accum_rms.items():
-                if vals:
-                    mean_rms = max(1e-3, sum(vals) / len(vals))
-                    self.gates[str(idx)].set_calibrated_rms(mean_rms)
-                    calibrated[idx] = mean_rms
-                if accum_surp[idx]:
-                    # Anchor healthy surprise baseline at the observed clean ceiling so clean tokens stay <= 1.0x
-                    clean_surp = max(1e-3, max(accum_surp[idx]))
-                    self.gates[str(idx)].set_calibrated_surprise(clean_surp)
+                for idx in self.layer_indices:
+                    tel = self.last_telemetry.get(idx)
+                    if tel is None:
+                        raise ValueError(f"Calibration did not visit sentinel layer {idx}")
+                    if not bool(torch.isfinite(tel.rms).all()) or not bool(torch.isfinite(tel.contradiction_score).all()):
+                        raise ValueError(f"Non-finite clean calibration telemetry at layer {idx}")
+                    rms_sums[idx] += float(tel.rms.double().sum().item())
+                    rms_counts[idx] += int(tel.rms.numel())
+                    surprise_maxima[idx] = max(surprise_maxima[idx], float(tel.contradiction_score.max().item()))
+            if any(count == 0 for count in rms_counts.values()):
+                raise ValueError("Calibration requires at least one non-empty clean batch")
+            calibrated = {idx: max(1e-3, rms_sums[idx] / rms_counts[idx]) for idx in self.layer_indices}
+            for idx in self.layer_indices:
+                self.gates[str(idx)].set_calibrated_rms(calibrated[idx])
+                if surprise_maxima[idx] > 0.0:
+                    self.gates[str(idx)].set_calibrated_surprise(max(1e-3, surprise_maxima[idx]))
             return calibrated
         finally:
-            self.set_runtime_repair(prev_override)
-            self.set_streaming(prev_stream)
-            if not was_attached:
-                self.detach()
+            try:
+                if self._attached_model is not previous_model:
+                    self.detach()
+                    if previous_model is not None:
+                        self.attach(previous_model)
+            finally:
+                self._runtime_repair_override = previous_override
+                self._streaming = previous_streaming
+                self._gate_states = previous_states
+                self._delta_state = previous_delta
+                self._last_surprise = previous_surprise
+                self.last_telemetry = previous_telemetry
+                self.refinement_passes_executed = previous_refinements
+                self._in_refinement = previous_in_refinement
+                for module, training in training_flags:
+                    module.training = training
 
     def attach(self, model: nn.Module) -> "ResidualHealthGraft":
         """Register forward hooks onto `model.model.trunk[layer_idx]`."""
@@ -681,7 +705,8 @@ class ResidualHealthGraft(nn.Module):
             raise ValueError(
                 f"Graft built for num_trunk_layers={self.num_trunk_layers}, got model with {len(trunk)}"
             )
-        self._attached_model = model
+        # The attachment is a back-reference, never a registered child module.
+        object.__setattr__(self, "_attached_model", model)
         first_layer = self.layer_indices[0]
 
         for idx in self.layer_indices:
@@ -803,7 +828,7 @@ class ResidualHealthGraft(nn.Module):
         for h in self._handles:
             h.remove()
         self._handles.clear()
-        self._attached_model = None
+        object.__setattr__(self, "_attached_model", None)
 
     def any_fault_triggered(self, *, last_token_only: bool = False) -> dict[str, bool]:
         """Summarize whether any sentinel layer triggered each fault class on the latest pass."""
@@ -822,6 +847,49 @@ class ResidualHealthGraft(nn.Module):
                 out["nonfinite"] |= bool(tel.nonfinite_triggered.any())
                 out["needs_refinement"] |= bool(tel.needs_refinement.any())
         return out
+
+
+def residual_health_checkpoint_state(graft: ResidualHealthGraft) -> dict[str, Any]:
+    """Capture the registered graft parameters and calibrated persistent buffers."""
+    from dataclasses import asdict
+
+    delta = graft.delta_cell
+    return {
+        "format_version": 1,
+        "config": asdict(graft.config),
+        "num_trunk_layers": graft.num_trunk_layers,
+        "attach_delta_cell": delta is not None,
+        "delta_cell_heads": delta.num_heads if delta is not None else 8,
+        "delta_cell_head_dim": delta.head_dim if delta is not None else 64,
+        "state_dict": {name: tensor.detach().cpu().clone() for name, tensor in graft.state_dict().items()},
+    }
+
+
+def restore_residual_health_checkpoint(model: nn.Module, state: dict[str, Any]) -> ResidualHealthGraft:
+    """Rebuild a checkpoint's graft before attaching its calibrated runtime hooks."""
+    if state.get("format_version") != 1:
+        raise ValueError("Unsupported residual health checkpoint version")
+    config = ResidualHealthConfig(**state["config"])
+    with torch.random.fork_rng(devices=[]):
+        graft = ResidualHealthGraft(
+            config,
+            int(state["num_trunk_layers"]),
+            attach_delta_cell=bool(state["attach_delta_cell"]),
+            delta_cell_heads=int(state["delta_cell_heads"]),
+            delta_cell_head_dim=int(state["delta_cell_head_dim"]),
+        )
+    graft.load_state_dict(state["state_dict"], strict=True)
+    parameter = next(model.parameters())
+    # Preserve FP32 precision on calibrated_rms / calibrated_surprise when model weights are BF16/FP16.
+    graft.to(device=parameter.device)
+    for gate in graft.gates.values():
+        if gate.calibrated_rms.dtype != torch.float32:
+            gate.calibrated_rms.data = gate.calibrated_rms.data.to(dtype=torch.float32)
+        if gate.calibrated_surprise.dtype != torch.float32:
+            gate.calibrated_surprise.data = gate.calibrated_surprise.data.to(dtype=torch.float32)
+    graft.train(model.training)
+    graft.attach(model)
+    return graft
 
 
 # ---------------------------------------------------------------------------
@@ -880,7 +948,7 @@ def generate_with_health_repair(
     *,
     graft: ResidualHealthGraft | None = None,
     max_new_tokens: int = 64,
-    eos_token_id: int | None = None,
+    eos_token_id: int | list[int] | tuple[int, ...] | set[int] | None = None,
     temperature: float = 0.0,
     max_period: int = 16,
     min_loop_repeats: int = 3,
@@ -933,6 +1001,15 @@ def generate_with_health_repair(
     penalized_tokens: set[int] = set()
     recovery_remaining = 0
     low_entropy_streak = 0
+
+    eos_set: set[int] = set()
+    if eos_token_id is not None:
+        if isinstance(eos_token_id, int) and not isinstance(eos_token_id, bool):
+            eos_set.add(int(eos_token_id))
+        else:
+            for tid in eos_token_id:
+                if tid is not None and not isinstance(tid, bool):
+                    eos_set.add(int(tid))
 
     prev_streaming = graft._streaming if graft is not None else False
     if graft is not None:
@@ -987,7 +1064,7 @@ def generate_with_health_repair(
             seq = torch.cat([seq, torch.tensor([[next_id]], device=device, dtype=seq.dtype)], dim=1)
             gen_list = seq[0, prompt_len:].tolist()
 
-            if eos_token_id is not None and next_id == int(eos_token_id):
+            if eos_set and next_id in eos_set:
                 break
 
             # Check whether to trigger latent backtracking (allow recovery window to finish before hidden_loop re-fires)

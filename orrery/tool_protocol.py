@@ -153,9 +153,21 @@ def use_schema(name):
 
 def hermes_tools(name=None):
     """The declared tool schemas (OpenAI function format) rendered into the system turn by the v1 chat template."""
-    name=name or _active
+    name=name or active_schema()
     schema_actions(name)
     return _SCHEMAS[name]["tools"]()
+
+
+def tool_protocol_summary(schema_name: str | None = None):
+    """Summarize the active (or specified) tool schema, registered schema names, and active action set."""
+    ctx=use_schema(schema_name) if schema_name is not None else contextlib.nullcontext()
+    with ctx:
+        current=active_schema()
+        return {
+            "active_schema":current,
+            "known_schemas":schema_names(),
+            "active_actions":sorted(schema_actions(current)),
+        }
 
 
 def to_hermes(text):

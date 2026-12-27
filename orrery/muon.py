@@ -29,7 +29,7 @@ import os
 import time
 import warnings
 from collections import defaultdict
-from typing import Any, Iterable
+from typing import Any, Collection, Iterable
 
 import torch
 from torch.optim import Optimizer
@@ -89,7 +89,7 @@ def get_ns_small_block_fp32_dim() -> int:
 
 
 def _ns_use_small_block_fp32(G: torch.Tensor, small_block_fp32_dim: int | None = None) -> bool:
-    eff_dim = _NS_SMALL_BLOCK_FP32_DIM if small_block_fp32_dim is None else int(small_block_fp32_dim)
+    eff_dim = get_ns_small_block_fp32_dim() if small_block_fp32_dim is None else int(small_block_fp32_dim)
     return eff_dim > 0 and min(int(G.size(-2)), int(G.size(-1))) <= eff_dim
 
 
@@ -1201,14 +1201,16 @@ def store_state_(dst: torch.Tensor, src: torch.Tensor, generator: torch.Generato
 
     Non-finite elements (inf, NaN of any payload) are copied through unperturbed: the noise is zeroed there so the
     integer add can never carry into the sign bit (or overflow int32), and the rounded result is discarded for them
-    (a payload held only in the low 16 bits would otherwise be truncated to inf). A finite value within one bf16 ulp
-    of the largest finite number rounds to +/-inf, as round-to-nearest would.
+    (a payload held only in the low 16 bits would otherwise be truncated to inf). Finite magnitudes saturate at the
+    largest finite bf16 bit pattern (``0x7f7f0000``) rather than overflowing ``0x7f7fffff + noise`` to ``+/-inf``,
+    matching ``_muon_triton._triton_sr_muon_update_kernel``.
     """
     if dst.dtype == src.dtype or dst.dtype != torch.bfloat16 or src.dtype != torch.float32:
         dst.copy_(src)
         return
     flat_dst = dst.view(-1)
     flat_src = src.reshape(-1)
+    sign_mask = -(1 << 31)  # 0x80000000 in two's-complement int32
     for i in range(0, flat_src.numel(), _SR_CHUNK_ELEMS):
         original = flat_src[i : i + _SR_CHUNK_ELEMS]
         chunk = original.clone()
@@ -1216,7 +1218,10 @@ def store_state_(dst: torch.Tensor, src: torch.Tensor, generator: torch.Generato
         bits = chunk.view(torch.int32)
         noise = torch.randint(0, 1 << 16, bits.shape, dtype=torch.int32, device=chunk.device, generator=generator)
         noise.masked_fill_(nonfinite, 0)
-        bits.add_(noise).bitwise_and_(-(1 << 16))  # keep the sign, exponent and top 7 mantissa bits
+        sign = bits & sign_mask
+        mag = bits & 0x7FFFFFFF
+        rounded_mag = ((mag + noise) & 0x7FFF0000).clamp_max_(0x7F7F0000)
+        bits.copy_(sign | rounded_mag)
         # exact for finite values: the low 16 bits are already zero; non-finite ones keep their own bits (NaN stays NaN)
         flat_dst[i : i + _SR_CHUNK_ELEMS].copy_(torch.where(nonfinite, original, chunk))
 
@@ -1909,6 +1914,8 @@ class HybridMuonAdamW(Optimizer):
         small_block_fp32_dim: int = 0,
         muon_gs: bool = False,
         wd_delay_frac: float = 0.0,
+        donor_lr_mult: float = 1.0,
+        donor_param_ids: Collection[int] | None = None,
     ) -> "HybridMuonAdamW":
         """Automatically partition parameters into Muon (2D hidden), AdamW (rest), and Sparse Engram.
 
@@ -1916,9 +1923,14 @@ class HybridMuonAdamW(Optimizer):
         untied output head. A multiplier of exactly 1.0 keeps the parameter in the shared no-decay group (the
         original layout); any other value moves it into its own group (still no weight decay). With tied
         embeddings the shared tensor is a single parameter and takes ``embed_lr_mult``.
+        ``donor_lr_mult`` (with ``donor_param_ids``) splits each group into growth (``1.0x``) and donor
+        (``donor_lr_mult``) sub-groups for S3 differential depth-upcycle schedules.
         """
         if embed_lr_mult <= 0.0 or lm_head_lr_mult <= 0.0:
             raise ValueError("embed_lr_mult and lm_head_lr_mult must be > 0")
+        if not (math.isfinite(donor_lr_mult) and 0.0 < donor_lr_mult <= 1.0):
+            raise ValueError(f"donor_lr_mult must be finite and in (0, 1], got {donor_lr_mult!r}")
+        donor_ids_set = frozenset(donor_param_ids) if donor_param_ids else frozenset()
         muon_params, adam_decay, adam_nodecay, engram_params = [], [], [], []
         embed_params: list[torch.nn.Parameter] = []
         head_params: list[torch.nn.Parameter] = []
@@ -1979,58 +1991,68 @@ class HybridMuonAdamW(Optimizer):
                 stacklevel=2,
             )
         engram_mod = _find_engram_module(model)
-        groups = []
-        if muon_params:
-            groups.append(
-                {
-                    "params": muon_params,
-                    "use_muon": True,
-                    "sparse_engram": False,
-                    "lr": muon_lr,
-                    "weight_decay": weight_decay,
-                }
-            )
-        if adam_decay:
-            groups.append(
-                {
-                    "params": adam_decay,
-                    "use_muon": False,
-                    "sparse_engram": False,
-                    "lr": adam_lr,
-                    "weight_decay": weight_decay,
-                }
-            )
-        if adam_nodecay:
-            groups.append(
-                {
-                    "params": adam_nodecay,
-                    "use_muon": False,
-                    "sparse_engram": False,
-                    "lr": adam_lr,
-                    "weight_decay": 0.0,
-                }
-            )
-        for mult, params in ((embed_lr_mult, embed_params), (lm_head_lr_mult, head_params)):
-            if params:
-                groups.append(
+
+        def _append_group(
+            out_groups: list[dict[str, Any]],
+            params: list[torch.nn.Parameter],
+            *,
+            use_muon: bool,
+            sparse_engram: bool,
+            lr_val: float,
+            wd_val: float,
+        ) -> None:
+            if not params:
+                return
+            if donor_ids_set and donor_lr_mult < 1.0:
+                g_params = [p for p in params if id(p) not in donor_ids_set]
+                d_params = [p for p in params if id(p) in donor_ids_set]
+                if g_params:
+                    out_groups.append(
+                        {
+                            "params": g_params,
+                            "use_muon": use_muon,
+                            "sparse_engram": sparse_engram,
+                            "lr": lr_val,
+                            "weight_decay": wd_val,
+                            "is_donor": False,
+                        }
+                    )
+                if d_params:
+                    out_groups.append(
+                        {
+                            "params": d_params,
+                            "use_muon": use_muon,
+                            "sparse_engram": sparse_engram,
+                            "lr": lr_val * donor_lr_mult,
+                            "weight_decay": wd_val,
+                            "is_donor": True,
+                        }
+                    )
+            else:
+                out_groups.append(
                     {
                         "params": params,
-                        "use_muon": False,
-                        "sparse_engram": False,
-                        "lr": adam_lr * mult,
-                        "weight_decay": 0.0,
+                        "use_muon": use_muon,
+                        "sparse_engram": sparse_engram,
+                        "lr": lr_val,
+                        "weight_decay": wd_val,
                     }
                 )
-        if engram_params:
-            groups.append(
-                {
-                    "params": engram_params,
-                    "use_muon": False,
-                    "sparse_engram": True,
-                    "lr": engram_lr if engram_lr is not None else adam_lr * 2.0,
-                    "weight_decay": 0.0,
-                }
-            )
+
+        groups: list[dict[str, Any]] = []
+        _append_group(groups, muon_params, use_muon=True, sparse_engram=False, lr_val=muon_lr, wd_val=weight_decay)
+        _append_group(groups, adam_decay, use_muon=False, sparse_engram=False, lr_val=adam_lr, wd_val=weight_decay)
+        _append_group(groups, adam_nodecay, use_muon=False, sparse_engram=False, lr_val=adam_lr, wd_val=0.0)
+        for mult, params in ((embed_lr_mult, embed_params), (lm_head_lr_mult, head_params)):
+            _append_group(groups, params, use_muon=False, sparse_engram=False, lr_val=adam_lr * mult, wd_val=0.0)
+        _append_group(
+            groups,
+            engram_params,
+            use_muon=False,
+            sparse_engram=True,
+            lr_val=engram_lr if engram_lr is not None else adam_lr * 2.0,
+            wd_val=0.0,
+        )
         return cls(
             groups,
             lr=adam_lr,
@@ -2284,6 +2306,32 @@ class HybridMuonAdamW(Optimizer):
         self._total_unique_rows = int(tel.get("total_unique_rows", 0))
         self._last_unique_rows = int(tel.get("last_unique_rows", 0))
 
+    def state_bytes(self, device_type: str | None = None) -> int:
+        """Alias for `optimizer_state_bytes(device_type)` matching `SNOOOuterOptimizer.state_bytes`."""
+        return self.optimizer_state_bytes(device_type)
+
+    def newton_schulz_step_flops(self, *, steps: int | None = None, assume_syrk: bool = True) -> int:
+        """Estimate total per-step Newton-Schulz FLOPs across Muon param groups using `self.ns_mode`."""
+        total = 0
+        ns_mode = self.ns_mode if self.ns_mode in ALL_NS_MODES else "standard"
+        for grp in self.param_groups:
+            if not grp.get("use_muon", False):
+                continue
+            ns_steps = int(steps if steps is not None else grp.get("ns_steps", 5))
+            grp_mode = str(grp.get("ns_mode", ns_mode))
+            if grp_mode not in ALL_NS_MODES:
+                grp_mode = ns_mode
+            for p in grp.get("params", ()):
+                if p.ndim >= 2:
+                    total += newton_schulz_flops(
+                        int(p.shape[0]),
+                        int(p.numel() // max(1, p.shape[0])),
+                        steps=ns_steps,
+                        mode=grp_mode,
+                        assume_syrk=assume_syrk,
+                    )
+        return total
+
     def optimizer_state_bytes(self, device_type: str | None = None) -> int:
         total = 0
         for st in self.state.values():
@@ -2484,15 +2532,17 @@ class HybridMuonAdamW(Optimizer):
                 seed=self._next_sr_triton_seed(p.device),
             )
             return
-        p32 = p.float()
-        upd32 = orth.float()
-        if wd != 0.0:
-            if self.cautious_wd:
-                _cautious_decay_(p32, upd32, lr * wd)
-            else:
-                p32.mul_(1.0 - lr * wd)
-        p32.add_(upd32, alpha=-lr * scale)
-        store_state_(p, p32, self._sr_generator(p.device))
+        from .lowprec_training import sr_weight_update_
+
+        sr_weight_update_(
+            p,
+            orth,
+            lr=lr,
+            step_scale=scale,
+            weight_decay=wd,
+            cautious_wd=self.cautious_wd,
+            generator=self._sr_generator(p.device),
+        )
 
     def _init_int8_momentum_state(self, st: dict[str, Any], p: torch.nn.Parameter) -> None:
         n_blocks = (p.numel() + self.int8_block_size - 1) // self.int8_block_size
@@ -3197,10 +3247,12 @@ class DualOptimizer:
         core_optimizer: Optimizer | None,
         engram_optimizer: Optimizer | None = None,
         engram_module: Any = None,
+        router_rows: dict | None = None,
     ):
         self.core_optimizer = core_optimizer
         self.engram_optimizer = engram_optimizer
         self._engram_module = engram_module
+        self.router_rows = router_rows or {}
         self._core_step_ms: float = 0.0
         self._engram_step_ms: float = 0.0
         self._total_core_step_ms: float = 0.0
@@ -3246,6 +3298,12 @@ class DualOptimizer:
         return merged
 
     def zero_grad(self, set_to_none: bool = True) -> None:
+        # Autograd accumulates into the full checkpoint parameter, Adam owns the two views.
+        for full in self.router_rows:
+            if set_to_none:
+                full.grad = None
+            elif full.grad is not None:
+                full.grad.zero_()
         if self.core_optimizer is not None:
             self.core_optimizer.zero_grad(set_to_none=set_to_none)
         if self.engram_optimizer is not None:
@@ -3260,6 +3318,12 @@ class DualOptimizer:
 
         core_ms = 0.0
         if self.core_optimizer is not None:
+            # Slice only after accumulation, finite checks and global clipping. No LR
+            # scaling here. Each leaf has a separate native Adam step and moments.
+            for full, (prefix, suffix) in self.router_rows.items():
+                n = prefix.shape[0]
+                prefix.grad = full.grad[:n] if prefix.requires_grad and full.grad is not None else None
+                suffix.grad = full.grad[n:] if full.grad is not None else None
             _timing_sync(self.sync_timing)
             t0 = time.perf_counter()
             self.core_optimizer.step()
@@ -3362,6 +3426,41 @@ class DualOptimizer:
         self._core_steps = int(tel.get("core_steps", 0))
         self._engram_steps = int(tel.get("engram_steps", 0))
 
+    def state_bytes(self, device_type: str | None = None) -> int:
+        """Alias for `optimizer_state_bytes(device_type)` matching `SNOOOuterOptimizer.state_bytes`."""
+        return self.optimizer_state_bytes(device_type)
+
+    def newton_schulz_step_flops(self, *, steps: int | None = None, assume_syrk: bool = True) -> int:
+        """Estimate total per-step Newton-Schulz FLOPs across Muon param groups in `core_optimizer`."""
+        core = self.core_optimizer
+        if core is None:
+            return 0
+        if hasattr(core, "newton_schulz_step_flops"):
+            return int(core.newton_schulz_step_flops(steps=steps, assume_syrk=assume_syrk))
+        if not hasattr(core, "param_groups"):
+            return 0
+        fallback_mode = str(getattr(core, "ns_mode", "standard"))
+        if fallback_mode not in ALL_NS_MODES:
+            fallback_mode = "standard"
+        total = 0
+        for grp in core.param_groups:
+            if not grp.get("use_muon", False):
+                continue
+            ns_steps = int(steps if steps is not None else grp.get("ns_steps", 5))
+            ns_mode = str(grp.get("ns_mode", fallback_mode))
+            if ns_mode not in ALL_NS_MODES:
+                ns_mode = fallback_mode
+            for p in grp.get("params", ()):
+                if p.ndim >= 2:
+                    total += newton_schulz_flops(
+                        int(p.shape[0]),
+                        int(p.numel() // max(1, p.shape[0])),
+                        steps=ns_steps,
+                        mode=ns_mode,
+                        assume_syrk=assume_syrk,
+                    )
+        return total
+
     def optimizer_state_bytes(self, device_type: str | None = None) -> int:
         total = 0
         for opt in (self.core_optimizer, self.engram_optimizer):
@@ -3425,6 +3524,9 @@ def build_fused_adamw_with_sparse_engram(
     betas: tuple[float, float] = (0.9, 0.95),
     eps: float = 1e-8,
     fused: bool | None = None,
+    donor_lr_mult: float = 1.0,
+    donor_param_ids: Collection[int] | None = None,
+    router_rows: dict[torch.nn.Parameter, tuple[torch.nn.Parameter, torch.nn.Parameter]] | None = None,
 ) -> DualOptimizer:
     """Pair native AdamW on core params with sparse CPU Engram Adam.
 
@@ -3446,7 +3548,12 @@ def build_fused_adamw_with_sparse_engram(
             continue
         seen.add(id(p))
         lname = name.lower()
-        if "engram.table" in lname or getattr(p, "_orrery_sparse_embed", False):
+        if router_rows and p in router_rows:
+            prefix, suffix = router_rows[p]
+            adam_nodecay.append(suffix)
+            if prefix.requires_grad:
+                adam_nodecay.append(prefix)
+        elif "engram.table" in lname or getattr(p, "_orrery_sparse_embed", False):
             engram_params.append(p)
         elif "kv_conv" in lname or "short_conv" in lname or "router" in lname:
             adam_nodecay.append(p)  # conv taps & routing weights: exempt from weight decay
@@ -3455,11 +3562,34 @@ def build_fused_adamw_with_sparse_engram(
         else:
             adam_nodecay.append(p)
 
+    if not (math.isfinite(donor_lr_mult) and 0.0 < donor_lr_mult <= 1.0):
+        raise ValueError(f"donor_lr_mult must be finite and in (0, 1], got {donor_lr_mult!r}")
+    donor_ids_set = frozenset(donor_param_ids) if donor_param_ids else frozenset()
+
+    def _split_adam_group(
+        out_groups: list[dict[str, Any]],
+        params: list[torch.nn.Parameter],
+        *,
+        lr_val: float,
+        wd_val: float,
+    ) -> None:
+        if not params:
+            return
+        if donor_ids_set and donor_lr_mult < 1.0:
+            g_params = [p for p in params if id(p) not in donor_ids_set]
+            d_params = [p for p in params if id(p) in donor_ids_set]
+            if g_params:
+                out_groups.append({"params": g_params, "lr": lr_val, "weight_decay": wd_val, "is_donor": False})
+            if d_params:
+                out_groups.append(
+                    {"params": d_params, "lr": lr_val * donor_lr_mult, "weight_decay": wd_val, "is_donor": True}
+                )
+        else:
+            out_groups.append({"params": params, "lr": lr_val, "weight_decay": wd_val})
+
     core_groups: list[dict[str, Any]] = []
-    if adam_decay:
-        core_groups.append({"params": adam_decay, "lr": lr, "weight_decay": weight_decay})
-    if adam_nodecay:
-        core_groups.append({"params": adam_nodecay, "lr": lr, "weight_decay": 0.0})
+    _split_adam_group(core_groups, adam_decay, lr_val=lr, wd_val=weight_decay)
+    _split_adam_group(core_groups, adam_nodecay, lr_val=lr, wd_val=0.0)
 
     core_all = adam_decay + adam_nodecay
     core_foreach = False if any(p.device.type == "privateuseone" for p in core_all) else None
@@ -3494,11 +3624,13 @@ def build_fused_adamw_with_sparse_engram(
 
     engram_mod = _find_engram_module(model)
     eng_lr = engram_lr if engram_lr is not None else lr * 2.0
+    engram_groups: list[dict[str, Any]] = []
+    _split_adam_group(engram_groups, engram_params, lr_val=eng_lr, wd_val=0.0)
     engram_opt: Optimizer | None = None
     if engram_params:
         if any(p.device.type == "cpu" or getattr(p, "_orrery_sparse_embed", False) for p in engram_params):
             engram_opt = SparseEngramAdamW(
-                [{"params": engram_params, "lr": eng_lr, "weight_decay": 0.0}],
+                engram_groups,
                 lr=eng_lr,
                 betas=betas,
                 eps=eps,
@@ -3511,7 +3643,7 @@ def build_fused_adamw_with_sparse_engram(
             engram_optimizer_cls = _DirectMLAdamW if engram_foreach is False else torch.optim.AdamW
             try:
                 engram_opt = engram_optimizer_cls(
-                    [{"params": engram_params, "lr": eng_lr, "weight_decay": 0.0}],
+                    engram_groups,
                     lr=eng_lr,
                     betas=betas,
                     eps=eps,
@@ -3534,6 +3666,7 @@ def build_fused_adamw_with_sparse_engram(
         core_optimizer=core_opt,
         engram_optimizer=engram_opt,
         engram_module=engram_mod,
+        router_rows=router_rows,
     )
 
 

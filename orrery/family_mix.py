@@ -51,6 +51,7 @@ _OPTIONAL_SPEC_KEYS = frozenset(
         "fim_mode",
         "fim_ast_fraction",
         "fim_ast_sidecar",
+        "fim_ast_report",
         "fim_ast_max_span",
         "loss_mask_sidecar",
     }
@@ -73,6 +74,7 @@ class FamilySpec:
     fim_ast_sidecar: str | None = None
     fim_ast_max_span: int | None = None
     loss_mask_sidecar: str | None = None
+    fim_ast_report: str | None = None
 
     @property
     def data_dir(self) -> Path:
@@ -91,6 +93,7 @@ class FamilySpec:
             "fim_mode",
             "fim_ast_fraction",
             "fim_ast_sidecar",
+            "fim_ast_report",
             "fim_ast_max_span",
             "loss_mask_sidecar",
         ):
@@ -125,7 +128,7 @@ def parse_family_specs(spec: str | os.PathLike[str] | Sequence[Mapping[str, Any]
     """Parse a family spec: a JSON file path, an inline JSON string (starting with ``[``), or a list of mappings.
 
     Each entry is ``{"name": str, "manifest": path, "weight": number}`` plus optional per-family loader overrides
-    (``fim_rate``, ``fim_spm_rate``, ``fim_mode``, ``fim_ast_fraction``, ``fim_ast_sidecar``, ``fim_ast_max_span``,
+    (``fim_rate``, ``fim_spm_rate``, ``fim_mode``, ``fim_ast_fraction``, ``fim_ast_sidecar``, ``fim_ast_report``, ``fim_ast_max_span``,
     ``loss_mask_sidecar``) with no other keys. ``manifest`` may name a ``manifest.json`` file or the directory holding
     it; relative paths resolve against the spec file's directory (or the current directory for an inline spec). Names
     must be unique and non-empty; weights finite and > 0.
@@ -215,6 +218,12 @@ def parse_family_specs(spec: str | os.PathLike[str] | Sequence[Mapping[str, Any]
             fim_ast_sidecar: str | None = fim_ast_sidecar_raw.strip()
         else:
             fim_ast_sidecar = None
+        fim_ast_report = entry.get("fim_ast_report")
+        if fim_ast_report is not None:
+            if not isinstance(fim_ast_report, str):
+                raise ValueError(f"family {name!r}: fim_ast_report must be a relative path string")
+            if fim_ast_report.startswith(("/", "\\")) or ":" in fim_ast_report or "\x00" in fim_ast_report or ".." in fim_ast_report.replace("\\", "/").split("/"):
+                raise ValueError(f"family {name!r}: fim_ast_report must stay inside the family data directory")
         fim_ast_max_span_raw = entry.get("fim_ast_max_span")
         if fim_ast_max_span_raw is not None:
             if isinstance(fim_ast_max_span_raw, bool) or not isinstance(fim_ast_max_span_raw, int) or fim_ast_max_span_raw < 1:
@@ -240,6 +249,7 @@ def parse_family_specs(spec: str | os.PathLike[str] | Sequence[Mapping[str, Any]
                 fim_mode=fim_mode,
                 fim_ast_fraction=fim_ast_fraction,
                 fim_ast_sidecar=fim_ast_sidecar,
+                fim_ast_report=fim_ast_report,
                 fim_ast_max_span=fim_ast_max_span,
                 loss_mask_sidecar=loss_mask_sidecar,
             )

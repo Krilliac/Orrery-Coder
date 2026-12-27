@@ -362,6 +362,34 @@ class SpanDeltaHead(_dc.DeltaOutputHead):
         end_idx = e_logits.argmax(dim=-1)  # [B, T_q]
         return {"span_prob": gate_prob, "start_idx": start_idx, "end_idx": end_idx}
 
+    @torch.no_grad()
+    def evaluate_proposals(
+        self,
+        h_q_norm: torch.Tensor,
+        h_ctx_norm: torch.Tensor,
+        kv_mask: torch.Tensor,
+        q_abs_positions: torch.Tensor,
+        *,
+        enable_span_proposals: bool = False,
+        target_start_idx: torch.Tensor | None = None,
+        target_end_idx: torch.Tensor | None = None,
+        target_gate: torch.Tensor | None = None,
+        gate_threshold: float = 0.5,
+    ) -> dict[str, Any]:
+        """Evaluate opt-in causal span proposals via ``evaluate_span_delta_proposals``."""
+        return evaluate_span_delta_proposals(
+            self,
+            h_q_norm,
+            h_ctx_norm,
+            kv_mask,
+            q_abs_positions,
+            enable_span_proposals=enable_span_proposals,
+            target_start_idx=target_start_idx,
+            target_end_idx=target_end_idx,
+            target_gate=target_gate,
+            gate_threshold=gate_threshold,
+        )
+
     def compute_span_supervision_loss(
         self,
         h_norm: torch.Tensor,
@@ -476,6 +504,114 @@ class SpanDeltaHead(_dc.DeltaOutputHead):
         e_loss = F.cross_entropy(e_logits, pe)
 
         return 0.25 * gate_bce + 0.5 * (s_loss + e_loss)
+
+
+@torch.no_grad()
+def evaluate_span_delta_proposals(
+    span_head: SpanDeltaHead,
+    h_q_norm: torch.Tensor,
+    h_ctx_norm: torch.Tensor,
+    kv_mask: torch.Tensor,
+    q_abs_positions: torch.Tensor,
+    *,
+    enable_span_proposals: bool = False,
+    target_start_idx: torch.Tensor | None = None,
+    target_end_idx: torch.Tensor | None = None,
+    target_gate: torch.Tensor | None = None,
+    gate_threshold: float = 0.5,
+) -> dict[str, Any]:
+    """Opt-in evaluation helper around ``SpanDeltaHead.predict_span`` with strict causal/shape guards.
+
+    When ``enable_span_proposals`` is ``False``, returns immediately without invoking ``predict_span``
+    so disabled evaluation paths remain byte-identical.
+    """
+    if not enable_span_proposals:
+        return {"enabled": False, "proposals_evaluated": 0}
+    if not isinstance(span_head, SpanDeltaHead):
+        raise TypeError(f"span_head must be a SpanDeltaHead, got {type(span_head).__name__}")
+    if not (0.0 <= float(gate_threshold) <= 1.0) or not math.isfinite(float(gate_threshold)):
+        raise ValueError(f"gate_threshold must be finite in [0.0, 1.0], got {gate_threshold!r}")
+    if h_q_norm.ndim != 3 or h_ctx_norm.ndim != 3:
+        raise ValueError(
+            f"Expected 3D query/context tensors, got h_q_norm={tuple(h_q_norm.shape)} h_ctx_norm={tuple(h_ctx_norm.shape)}"
+        )
+    bsz, t_q, h_q = h_q_norm.shape
+    bsz_c, kv_len, h_c = h_ctx_norm.shape
+    if bsz < 1 or t_q < 1 or kv_len < 1:
+        raise ValueError(f"Empty batch/query/context buffer rejected: B={bsz}, T_q={t_q}, KV={kv_len}")
+    if bsz != bsz_c or h_q != span_head.hidden_size or h_c != span_head.hidden_size:
+        raise ValueError(
+            f"Shape mismatch for SpanDeltaHead(hidden_size={span_head.hidden_size}): "
+            f"h_q_norm={tuple(h_q_norm.shape)}, h_ctx_norm={tuple(h_ctx_norm.shape)}"
+        )
+    if kv_mask.ndim != 2 or tuple(kv_mask.shape) != (bsz, kv_len):
+        raise ValueError(f"kv_mask must have shape {(bsz, kv_len)}, got {tuple(kv_mask.shape)}")
+    mask_bool = kv_mask.to(dtype=torch.bool)
+    if q_abs_positions.ndim != 1 or q_abs_positions.shape[0] != t_q:
+        raise ValueError(f"q_abs_positions must have shape {(t_q,)}, got {tuple(q_abs_positions.shape)}")
+    if q_abs_positions.dtype == torch.bool or q_abs_positions.is_floating_point():
+        raise ValueError(f"q_abs_positions must be an integer tensor, got {q_abs_positions.dtype}")
+    q_pos = q_abs_positions.to(dtype=torch.long)
+    if bool((q_pos < 0).any().item()) or bool((q_pos >= kv_len).any().item()):
+        raise ValueError(f"q_abs_positions out of bounds for KV length {kv_len}")
+
+    k_idx = torch.arange(kv_len, device=h_q_norm.device, dtype=torch.long).view(1, 1, kv_len)
+    causal_valid = (k_idx <= q_pos.view(1, t_q, 1)) & mask_bool.view(bsz, 1, kv_len)
+    if not bool(causal_valid.any(dim=-1).all().item()):
+        raise ValueError("One or more queries have zero valid causal keys in kv_mask")
+
+    preds = span_head.predict_span(h_q_norm, h_ctx_norm, mask_bool, q_pos)
+    span_prob = preds["span_prob"].float()
+    start_idx = preds["start_idx"].to(dtype=torch.long)
+    end_idx = preds["end_idx"].to(dtype=torch.long)
+    if not bool(torch.isfinite(span_prob).all().item()):
+        raise ValueError("SpanDeltaHead.predict_span produced non-finite gate probabilities")
+    q_pos_grid = q_pos.view(1, t_q).expand(bsz, t_q)
+    if bool((start_idx < 0).any().item()) or bool((start_idx > q_pos_grid).any().item()):
+        raise ValueError("Predicted start_idx violates causal query boundary")
+    if bool((end_idx < start_idx).any().item()) or bool((end_idx > q_pos_grid).any().item()):
+        raise ValueError("Predicted end_idx violates causal/start boundary")
+
+    n_total = int(bsz * t_q)
+    span_lens = (end_idx - start_idx + 1).float()
+    out: dict[str, Any] = {
+        "enabled": True,
+        "proposals_evaluated": n_total,
+        "mean_gate_prob": float(span_prob.mean().item()),
+        "gate_positive_rate": float((span_prob >= float(gate_threshold)).float().mean().item()),
+        "mean_span_len": float(span_lens.mean().item()),
+    }
+
+    if target_start_idx is not None:
+        if tuple(target_start_idx.shape) != (bsz, t_q):
+            raise ValueError(f"target_start_idx must have shape {(bsz, t_q)}, got {tuple(target_start_idx.shape)}")
+        t_s = target_start_idx.to(device=start_idx.device, dtype=torch.long)
+        s_match = start_idx == t_s
+        out["start_match_rate"] = float(s_match.float().mean().item())
+    else:
+        s_match = None
+
+    if target_end_idx is not None:
+        if tuple(target_end_idx.shape) != (bsz, t_q):
+            raise ValueError(f"target_end_idx must have shape {(bsz, t_q)}, got {tuple(target_end_idx.shape)}")
+        t_e = target_end_idx.to(device=end_idx.device, dtype=torch.long)
+        e_match = end_idx == t_e
+        out["end_match_rate"] = float(e_match.float().mean().item())
+        if s_match is not None:
+            out["exact_span_match_rate"] = float((s_match & e_match).float().mean().item())
+
+    if target_gate is not None:
+        if tuple(target_gate.shape) != (bsz, t_q):
+            raise ValueError(f"target_gate must have shape {(bsz, t_q)}, got {tuple(target_gate.shape)}")
+        t_g = target_gate.to(device=span_prob.device, dtype=torch.float32)
+        if not bool(torch.isfinite(t_g).all().item()):
+            raise ValueError("target_gate contains non-finite values")
+        out["gate_brier"] = float(((span_prob - t_g) ** 2).mean().item())
+        out["gate_accuracy"] = float(((span_prob >= float(gate_threshold)) == (t_g >= 0.5)).float().mean().item())
+        out["gate_mean_pred"] = float(span_prob.mean().item())
+        out["gate_mean_true"] = float(t_g.mean().item())
+
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1387,6 +1523,8 @@ def generate_v3_tree_search(
     pad_token_id: Any = None,
     seed: int = 42,
     return_details: bool = False,
+    enable_span_proposals: bool = False,
+    span_gate_threshold: float = 0.5,
     **generate_kwargs,
 ) -> torch.LongTensor | tuple[torch.LongTensor, dict[str, Any]]:
     """100% unassisted statement-level critic tree search for Orrery-v3."""
@@ -1410,6 +1548,60 @@ def generate_v3_tree_search(
     model.eval()
     try:
         with torch.no_grad():
+            def _attach_span_proposals(
+                out_seq: torch.Tensor,
+                seq_mask: torch.Tensor,
+                details: dict[str, Any],
+            ) -> dict[str, Any]:
+                if not enable_span_proposals:
+                    return details
+                delta_head = getattr(model, "delta_head", None)
+                if not isinstance(delta_head, SpanDeltaHead) or out_seq.shape[1] < 1:
+                    details["span_proposals"] = {"enabled": False, "proposals_evaluated": 0}
+                    return details
+                out_backbone = model.model(
+                    input_ids=out_seq,
+                    attention_mask=seq_mask,
+                    use_cache=False,
+                    return_dict=True,
+                )
+                h_norm, _k_all, _ids_all, kv_mask, _past = delta_head.prepare_copy_context(
+                    out_backbone.last_hidden_state,
+                    out_seq,
+                    cur_mask=seq_mask,
+                    use_cache=False,
+                )
+                kv_bool = kv_mask.to(dtype=torch.bool)
+                q_len = int(h_norm.shape[1])
+                q_pos = torch.arange(q_len, device=h_norm.device, dtype=torch.long)
+                k_idx = torch.arange(kv_bool.shape[1], device=h_norm.device, dtype=torch.long).view(1, 1, -1)
+                causal_valid = (k_idx <= q_pos.view(1, q_len, 1)) & kv_bool.view(kv_bool.shape[0], 1, -1)
+                row_has_valid = causal_valid.any(dim=-1)
+                if bool(row_has_valid.all().item()):
+                    details["span_proposals"] = delta_head.evaluate_proposals(
+                        h_norm,
+                        h_norm,
+                        kv_bool,
+                        q_pos,
+                        enable_span_proposals=True,
+                        gate_threshold=span_gate_threshold,
+                    )
+                else:
+                    valid_q_mask = row_has_valid.all(dim=0)
+                    if bool(valid_q_mask.any().item()):
+                        valid_q_pos = torch.nonzero(valid_q_mask, as_tuple=False).squeeze(-1)
+                        details["span_proposals"] = delta_head.evaluate_proposals(
+                            h_norm[:, valid_q_pos, :],
+                            h_norm,
+                            kv_bool,
+                            valid_q_pos,
+                            enable_span_proposals=True,
+                            gate_threshold=span_gate_threshold,
+                        )
+                    else:
+                        details["span_proposals"] = {"enabled": False, "proposals_evaluated": 0}
+                return details
+
             if max_new_tokens <= 0 or k == 1 or getattr(model, "mental_compiler_head", None) is None:
                 seq = model.generate(
                     input_ids=input_ids,
@@ -1424,7 +1616,14 @@ def generate_v3_tree_search(
                     seq = input_ids
                 if not return_details:
                     return seq
-                return seq, {"k": 1, "branches": 0, "early_exits": 1}
+                seq_mask = torch.ones(seq.shape, dtype=torch.bool, device=seq.device)
+                if attention_mask is not None and attention_mask.shape[0] == seq.shape[0]:
+                    prefix_len = min(int(attention_mask.shape[1]), int(seq.shape[1]))
+                    seq_mask[:, :prefix_len] = attention_mask[:, :prefix_len].to(
+                        device=seq.device, dtype=torch.bool
+                    )
+                details_fb: dict[str, Any] = {"k": 1, "branches": 0, "early_exits": 1}
+                return seq, _attach_span_proposals(seq, seq_mask, details_fb)
 
             bsz = input_ids.shape[0]
             rows_out: list[torch.Tensor] = []
@@ -1537,7 +1736,17 @@ def generate_v3_tree_search(
                 out_batch[b, : row.shape[0]] = row
             if not return_details:
                 return out_batch
-            return out_batch, (rows_meta[0] if bsz == 1 else {"rows": rows_meta})
+            seq_mask = torch.zeros(out_batch.shape, dtype=torch.bool, device=out_batch.device)
+            has_attn_mask = attention_mask is not None and attention_mask.shape[0] == out_batch.shape[0]
+            for b, row in enumerate(rows_out):
+                seq_mask[b, : row.shape[0]] = True
+                if has_attn_mask:
+                    prefix_len = min(int(attention_mask.shape[1]), int(row.shape[0]))
+                    seq_mask[b, :prefix_len] = attention_mask[b, :prefix_len].to(
+                        device=out_batch.device, dtype=torch.bool
+                    )
+            details_out: dict[str, Any] = rows_meta[0] if bsz == 1 else {"rows": rows_meta}
+            return out_batch, _attach_span_proposals(out_batch, seq_mask, details_out)
     finally:
         if was_training:
             model.train()
@@ -1719,3 +1928,375 @@ def upgrade_model_to_orrery_v3(
     if not base_model.training:
         upgraded.eval()
     return upgraded
+
+
+def _v3_assert_no_symlink_or_reparse_chain(
+    raw_path: Path, *, label: str, allowed_root: str | Path | None = None
+) -> None:
+    """Reject symlinks and Windows reparse points on `raw_path` and its ancestors before `realpath()`."""
+    import os
+    import stat
+
+    raw_str = str(raw_path)
+    if "\x00" in raw_str:
+        raise ValueError(f"Unsafe NUL byte in {label}: {raw_path!r}")
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    seen: set[str] = set()
+
+    def _visit(cand: str) -> None:
+        if not cand or cand in seen:
+            return
+        seen.add(cand)
+        try:
+            st = os.lstat(cand)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise ValueError(f"Cannot inspect {label} path component {cand}: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"Refusing symlink in {label} path component: {cand}")
+        if int(getattr(st, "st_file_attributes", 0) or 0) & reparse_flag:
+            raise ValueError(f"Refusing reparse point in {label} path component: {cand}")
+
+    if allowed_root is not None:
+        root_real = os.path.realpath(str(allowed_root))
+        root_pfx = root_real if root_real.endswith(os.sep) else root_real + os.sep
+        root_nc = os.path.normcase(root_real)
+        root_pfx_nc = os.path.normcase(root_pfx)
+        cand_abs = os.path.abspath(raw_str)
+        cand_nc = os.path.normcase(cand_abs)
+        if (cand_abs != root_real and not cand_abs.startswith(root_pfx)) or (
+            cand_nc != root_nc and not cand_nc.startswith(root_pfx_nc)
+        ):
+            raise ValueError(f"{label} escapes allowed_root: {raw_path}")
+        _visit(root_real)
+        rel = os.path.relpath(cand_abs, root_real)
+        if rel not in ("", "."):
+            cur_s = root_real
+            for part in Path(rel).parts:
+                if part in ("", "."):
+                    continue
+                if part == "..":
+                    raise ValueError(f"{label} escapes allowed_root: {raw_path}")
+                cur_s = os.path.join(cur_s, part)
+                _visit(cur_s)
+        return
+
+    candidates: list[str] = []
+    parts = raw_path.parts
+    if parts:
+        acc = parts[0]
+        candidates.append(acc)
+        for part in parts[1:]:
+            acc = os.path.join(acc, part)
+            candidates.append(acc)
+    cur = Path(os.path.abspath(raw_str))
+    while True:
+        candidates.append(str(cur))
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    for cand in candidates:
+        _visit(cand)
+
+
+_MAX_V3_KWARGS_JSON_CHARS = 16384
+_MAX_V3_TOKENIZER_BYTES = 64 * 1024 * 1024
+
+
+def main(argv: list[str] | tuple[str, ...] | None = None) -> int:
+    """Zero-mmap staged CLI wrapping `upgrade_model_to_orrery_v3` with SHA-256 manifest receipt."""
+    import argparse
+    import hashlib
+    import inspect
+    import json
+    import os
+    import secrets
+    import shutil
+    import stat
+    from safetensors.torch import save_file
+
+    parser = argparse.ArgumentParser(
+        description="Upgrade an Orrery checkpoint (HF dir or .pt state bundle) to Orrery-v3 (zero mmap)."
+    )
+    parser.add_argument(
+        "--upgrade-checkpoint",
+        type=Path,
+        required=True,
+        help="Source HF checkpoint directory or .pt bundle {'config': dict, 'state_dict': dict}",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        required=True,
+        help="New destination directory (must not exist or overlap source)",
+    )
+    parser.add_argument(
+        "--allowed-root",
+        type=Path,
+        required=True,
+        help="Allowed root directory confining both source and output paths",
+    )
+    parser.add_argument(
+        "--v3-kwargs-json",
+        type=str,
+        default=None,
+        help="Optional JSON object of kwargs for upgrade_model_to_orrery_v3",
+    )
+    args = parser.parse_args(argv)
+
+    _v3_assert_no_symlink_or_reparse_chain(args.allowed_root, label="allowed_root")
+    root_real = os.path.realpath(str(args.allowed_root))
+    root_pfx = root_real if root_real.endswith(os.sep) else root_real + os.sep
+    root_nc = os.path.normcase(root_real)
+    root_pfx_nc = os.path.normcase(root_pfx)
+
+    _v3_assert_no_symlink_or_reparse_chain(args.upgrade_checkpoint, label="upgrade_checkpoint", allowed_root=root_real)
+    src_real = os.path.realpath(str(args.upgrade_checkpoint))
+    if (
+        (src_real != root_real and not src_real.startswith(root_pfx))
+        or (
+            os.path.normcase(src_real) != root_nc
+            and not os.path.normcase(src_real).startswith(root_pfx_nc)
+        )
+    ):
+        raise ValueError(f"upgrade_checkpoint escapes allowed_root: {args.upgrade_checkpoint}")
+    if not os.path.exists(src_real):
+        raise FileNotFoundError(f"Source checkpoint not found: {args.upgrade_checkpoint}")
+
+    _v3_assert_no_symlink_or_reparse_chain(args.output, label="output", allowed_root=root_real)
+    dst_real = os.path.realpath(str(args.output))
+    if (
+        (dst_real != root_real and not dst_real.startswith(root_pfx))
+        or not os.path.normcase(dst_real).startswith(root_pfx_nc)
+    ):
+        raise ValueError(f"output escapes allowed_root: {args.output}")
+
+    src_nc = os.path.normcase(src_real)
+    dst_nc = os.path.normcase(dst_real)
+    src_pfx_nc = src_nc if src_nc.endswith(os.sep) else src_nc + os.sep
+    dst_pfx_nc = dst_nc if dst_nc.endswith(os.sep) else dst_nc + os.sep
+    if dst_nc == src_nc or dst_nc.startswith(src_pfx_nc) or src_nc.startswith(dst_pfx_nc):
+        raise ValueError(f"Refusing in-place or overlapping upgrade: src={src_real}, output={dst_real}")
+    if os.path.exists(dst_real):
+        raise FileExistsError(f"Destination already exists (refusing overwrite): {dst_real}")
+
+    v3_kwargs: dict[str, Any] = {}
+    if args.v3_kwargs_json is not None:
+        if len(args.v3_kwargs_json) > _MAX_V3_KWARGS_JSON_CHARS:
+            raise ValueError(f"--v3-kwargs-json exceeds {_MAX_V3_KWARGS_JSON_CHARS} chars")
+        parsed_kw = json.loads(args.v3_kwargs_json)
+        if not isinstance(parsed_kw, dict):
+            raise ValueError("--v3-kwargs-json must be a JSON object")
+        allowed_params = {
+            k for k in inspect.signature(upgrade_model_to_orrery_v3).parameters if k != "base_model"
+        }
+        bad_keys = sorted(set(parsed_kw.keys()) - allowed_params)
+        if bad_keys:
+            raise ValueError(f"Disallowed --v3-kwargs-json keys: {bad_keys}")
+        v3_kwargs = parsed_kw
+
+    dst_parent_real = os.path.realpath(os.path.dirname(dst_real))
+    dst_parent_nc = os.path.normcase(dst_parent_real)
+    if (dst_parent_real != root_real and not dst_parent_real.startswith(root_pfx)) or (
+        dst_parent_nc != root_nc and not dst_parent_nc.startswith(root_pfx_nc)
+    ):
+        raise ValueError(f"output parent escapes allowed_root: {args.output}")
+    os.makedirs(dst_parent_real, exist_ok=True)
+    dst_name = os.path.basename(dst_real)
+    if dst_name in ("", ".", "..") or any(ch in dst_name for ch in ("/", "\\", ":", "\x00")):
+        raise ValueError(f"Unsafe destination directory name: {dst_name!r}")
+
+    stage_raw = os.path.join(dst_parent_real, f".{dst_name}.tmp_v3_{os.getpid()}_{secrets.token_hex(4)}")
+    _v3_assert_no_symlink_or_reparse_chain(Path(stage_raw), label="stage_dir", allowed_root=root_real)
+    stage_real = os.path.realpath(stage_raw)
+    if not stage_real.startswith(root_pfx) or not os.path.normcase(stage_real).startswith(root_pfx_nc):
+        raise ValueError(f"Staging directory escapes allowed_root: {stage_raw}")
+    if os.path.exists(stage_real):
+        raise FileExistsError(f"Staging directory already exists: {stage_real}")
+
+    stage_created = False
+    try:
+        cfg_mod = (
+            importlib.import_module(".configuration_orrery", __package__)
+            if __package__
+            else importlib.import_module("configuration_orrery")
+        )
+        mdl_mod = (
+            importlib.import_module(".modeling_orrery", __package__)
+            if __package__
+            else importlib.import_module("modeling_orrery")
+        )
+        cfg_cls = cfg_mod.OrreryConfig
+        model_cls = mdl_mod.OrreryForCausalLM
+
+        src_is_dir = os.path.isdir(src_real)
+        if src_is_dir:
+            src_pfx = src_real if src_real.endswith(os.sep) else src_real + os.sep
+            src_pfx_nc_inner = os.path.normcase(src_pfx)
+            for entry_name in sorted(os.listdir(src_real)):
+                entry_raw = os.path.join(src_real, entry_name)
+                _v3_assert_no_symlink_or_reparse_chain(Path(entry_raw), label=entry_name, allowed_root=src_real)
+                entry_real = os.path.realpath(entry_raw)
+                if (
+                    not entry_real.startswith(src_pfx)
+                    or not os.path.normcase(entry_real).startswith(src_pfx_nc_inner)
+                    or not entry_real.startswith(root_pfx)
+                    or not os.path.normcase(entry_real).startswith(root_pfx_nc)
+                ):
+                    raise ValueError(f"Source checkpoint entry escapes source directory: {entry_name}")
+            idx_path = os.path.join(src_real, "model.safetensors.index.json")
+            if os.path.exists(idx_path):
+                rflags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+                ifd = os.open(idx_path, rflags)
+                try:
+                    with os.fdopen(ifd, "rb", closefd=False) as ifh:
+                        idx_data = json.loads(ifh.read(16 * 1024 * 1024).decode("utf-8"))
+                finally:
+                    os.close(ifd)
+                wm = idx_data.get("weight_map") if isinstance(idx_data, dict) else None
+                if isinstance(wm, dict):
+                    for shard_name in sorted(set(str(v) for v in wm.values())):
+                        shard_raw = os.path.join(src_real, shard_name)
+                        _v3_assert_no_symlink_or_reparse_chain(Path(shard_raw), label=shard_name, allowed_root=src_real)
+                        shard_real = os.path.realpath(shard_raw)
+                        if (
+                            not shard_real.startswith(src_pfx)
+                            or not os.path.normcase(shard_real).startswith(src_pfx_nc_inner)
+                        ):
+                            raise ValueError(f"Index shard escapes source directory: {shard_name}")
+            base_model = model_cls.from_pretrained(Path(src_real), local_files_only=True, disable_mmap=True)
+        else:
+            st_src = os.lstat(src_real)
+            if not stat.S_ISREG(st_src.st_mode):
+                raise ValueError(f"upgrade_checkpoint is not a regular file or directory: {args.upgrade_checkpoint}")
+            if int(st_src.st_size) <= 0:
+                raise ValueError(f"upgrade_checkpoint file is empty: {args.upgrade_checkpoint}")
+            bundle = torch.load(src_real, map_location="cpu", weights_only=True, mmap=False)
+            if not isinstance(bundle, dict) or "config" not in bundle or "state_dict" not in bundle:
+                raise ValueError(".pt upgrade bundle must be a dict with 'config' and 'state_dict'")
+            base_cfg = cfg_cls(**dict(bundle["config"]))
+            base_model = model_cls(base_cfg)
+            base_model.load_state_dict(bundle["state_dict"], strict=True)
+            base_model.eval()
+
+        upgraded = upgrade_model_to_orrery_v3(base_model, **v3_kwargs)
+        os.makedirs(stage_real, exist_ok=False)
+        stage_created = True
+        upgraded.config.save_pretrained(stage_real)
+        sd = {k: v.detach().cpu().contiguous() for k, v in upgraded.state_dict().items()}
+        if getattr(upgraded.config, "tie_word_embeddings", True):
+            sd.pop("lm_head.weight", None)
+        save_file(sd, os.path.join(stage_real, "model.safetensors"), metadata={"format": "pt"})
+
+        if src_is_dir:
+            for fname in (
+                "tokenizer.json",
+                "tokenizer_config.json",
+                "special_tokens_map.json",
+                "chat_template.jinja",
+                "generation_config.json",
+            ):
+                src_f_raw = os.path.join(src_real, fname)
+                if not os.path.exists(src_f_raw):
+                    continue
+                _v3_assert_no_symlink_or_reparse_chain(Path(src_f_raw), label=fname, allowed_root=src_real)
+                src_f_real = os.path.realpath(src_f_raw)
+                if not src_f_real.startswith(root_pfx) or not os.path.normcase(src_f_real).startswith(root_pfx_nc):
+                    raise ValueError(f"Tokenizer file escapes allowed_root: {fname}")
+                rflags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+                rfd = os.open(src_f_real, rflags)
+                try:
+                    st_tok = os.fstat(rfd)
+                    if not stat.S_ISREG(st_tok.st_mode):
+                        continue
+                    if int(st_tok.st_size) > _MAX_V3_TOKENIZER_BYTES:
+                        raise ValueError(f"Tokenizer file {fname} exceeds {_MAX_V3_TOKENIZER_BYTES} bytes")
+                    with os.fdopen(rfd, "rb", closefd=False) as rfh:
+                        content = rfh.read(_MAX_V3_TOKENIZER_BYTES + 1)
+                    if len(content) > _MAX_V3_TOKENIZER_BYTES:
+                        raise ValueError(f"Tokenizer file {fname} exceeds {_MAX_V3_TOKENIZER_BYTES} bytes")
+                finally:
+                    os.close(rfd)
+                dst_f_real = os.path.realpath(os.path.join(stage_real, fname))
+                if not dst_f_real.startswith(root_pfx) or not os.path.normcase(dst_f_real).startswith(root_pfx_nc):
+                    raise ValueError(f"Staged tokenizer file escapes allowed_root: {fname}")
+                wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+                wfd = os.open(dst_f_real, wflags, 0o600)
+                try:
+                    with os.fdopen(wfd, "wb") as wfh:
+                        wfd = -1
+                        wfh.write(content)
+                        wfh.flush()
+                        os.fsync(wfh.fileno())
+                finally:
+                    if wfd >= 0:
+                        os.close(wfd)
+
+        file_hashes: dict[str, str] = {}
+        stage_pfx = stage_real if stage_real.endswith(os.sep) else stage_real + os.sep
+        stage_pfx_nc = os.path.normcase(stage_pfx)
+        with os.scandir(stage_real) as scan_it:
+            entries = sorted(scan_it, key=lambda e: e.name)
+        for de in entries:
+            entry = de.name
+            if entry in (".", "..") or any(ch in entry for ch in ("/", "\\", ":", "\x00")):
+                continue
+            ep_raw = os.path.join(stage_real, entry)
+            _v3_assert_no_symlink_or_reparse_chain(Path(ep_raw), label=entry, allowed_root=stage_real)
+            if not de.is_file(follow_symlinks=False):
+                continue
+            ep_real = os.path.realpath(ep_raw)
+            if not ep_real.startswith(stage_pfx) or not os.path.normcase(ep_real).startswith(stage_pfx_nc):
+                continue
+            h = hashlib.sha256()
+            hflags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            hfd = os.open(ep_real, hflags)
+            try:
+                if not stat.S_ISREG(os.fstat(hfd).st_mode):
+                    continue
+                with os.fdopen(hfd, "rb") as hfh:
+                    hfd = -1
+                    for chunk in iter(lambda: hfh.read(1024 * 1024), b""):
+                        h.update(chunk)
+            finally:
+                if hfd >= 0:
+                    os.close(hfd)
+            file_hashes[entry] = h.hexdigest()
+
+        manifest = {
+            "schema": "orrery-v3-upgrade-v1",
+            "src_path": src_real,
+            "dst_path": dst_real,
+            "src_params": sum(p.numel() for p in base_model.parameters()),
+            "dst_params": sum(p.numel() for p in upgraded.parameters()),
+            "zero_mmap": True,
+            "files_sha256": file_hashes,
+        }
+        m_real = os.path.realpath(os.path.join(stage_real, "v3_upgrade_manifest.json"))
+        if not m_real.startswith(stage_pfx) or not os.path.normcase(m_real).startswith(root_pfx_nc):
+            raise ValueError(f"Manifest path escapes allowed_root: {m_real}")
+        mflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        mfd = os.open(m_real, mflags, 0o600)
+        try:
+            with os.fdopen(mfd, "w", encoding="utf-8", newline="\n") as mfh:
+                mfd = -1
+                mfh.write(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+                mfh.flush()
+                os.fsync(mfh.fileno())
+        finally:
+            if mfd >= 0:
+                os.close(mfd)
+        os.replace(stage_real, dst_real)
+        stage_created = False
+        print(json.dumps(manifest, indent=2, sort_keys=True))
+        return 0
+    except BaseException:
+        if stage_created and os.path.exists(stage_real):
+            shutil.rmtree(stage_real, ignore_errors=True)
+        raise
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

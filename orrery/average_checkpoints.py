@@ -125,6 +125,7 @@ def _wsm_weights(n: int, mode: str, tokens: Sequence[float] | None = None) -> li
       - ``wsm-linear``: s(u) = 1 - u (exact 1/n on uniform spacing; interval-proportional on irregular spacing)
       - ``wsm-1sqrt``:  s(u) = 1 - sqrt(u) (convex cooldown matching WSD 1-sqrt decay)
       - ``wsm-sqrt``:   s(u) = sqrt(1 - u) (concave decay favouring newer checkpoints)
+      - ``wsm-cosine``: s(u) = 0.1 + 0.45 * (1 + cos(pi * u)) (exact WSM Theorem 3.1 weights for WSD cosine cooldown to 0.1x)
     Uses right-shifted normalized grid u_i in [0, (n-1)/n] so the final checkpoint always carries positive weight s(u_{n-1}).
     """
     if tokens is not None:
@@ -146,6 +147,8 @@ def _wsm_weights(n: int, mode: str, tokens: Sequence[float] | None = None) -> li
         sched = lambda x: 1.0 - math.sqrt(max(0.0, min(1.0, x)))
     elif mode == "wsm-sqrt":
         sched = lambda x: math.sqrt(max(0.0, min(1.0, 1.0 - x)))
+    elif mode == "wsm-cosine":
+        sched = lambda x: 0.1 + 0.45 * (1.0 + math.cos(math.pi * max(0.0, min(1.0, x))))
     else:
         raise AverageError(f"unknown WSM mode {mode!r}")
 
@@ -185,7 +188,7 @@ def make_weights(
         if ema_decay is None or not (0.0 < ema_decay <= 1.0):
             raise AverageError("--mode ema needs --ema-decay in (0, 1]")
         raw = [ema_decay ** (n - 1 - i) for i in range(n)]
-    elif mode in ("wsm-linear", "wsm-1sqrt", "wsm-sqrt"):
+    elif mode in ("wsm-linear", "wsm-1sqrt", "wsm-sqrt", "wsm-cosine"):
         raw = _wsm_weights(n, mode, tokens=tokens)
     elif mode == "extra-merge":
         if (
@@ -223,7 +226,7 @@ def _read_json(path: Path) -> Any:
 
 def _tensor_table(path: Path) -> dict[str, tuple[tuple[int, ...], str]]:
     table: dict[str, tuple[tuple[int, ...], str]] = {}
-    with safe_open(str(path), framework="pt", device="cpu") as fh:
+    with safe_open(str(path), framework="pt", device="cpu", backend="pread") as fh:
         for key in fh.keys():
             sl = fh.get_slice(key)
             table[key] = (tuple(int(d) for d in sl.get_shape()), str(sl.get_dtype()))
@@ -291,7 +294,7 @@ def average_checkpoints(
 
     averaged: dict[str, torch.Tensor] = {}
     with contextlib.ExitStack() as stack:
-        handles = [stack.enter_context(safe_open(str(f), framework="pt", device="cpu")) for f in files]
+        handles = [stack.enter_context(safe_open(str(f), framework="pt", device="cpu", backend="pread")) for f in files]
         for key in sorted(table):
             first = handles[0].get_tensor(key)
             if not first.dtype.is_floating_point:
@@ -305,7 +308,12 @@ def average_checkpoints(
                 acc.add_(h.get_tensor(key).to(torch.float64), alpha=wi)
             if not bool(torch.isfinite(acc).all()):
                 raise AverageError(f"tensor {key!r} has non finite values in the average")
-            averaged[key] = acc.to(first.dtype).contiguous()
+            casted = acc.to(first.dtype).contiguous()
+            if not bool(torch.isfinite(casted).all()):
+                raise AverageError(
+                    f"tensor {key!r} overflowed to non finite values after casting to {first.dtype}"
+                )
+            averaged[key] = casted
             del acc
 
     weights_out = out / WEIGHTS_NAME
@@ -349,7 +357,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--out", required=True, help="output directory")
     ap.add_argument(
         "--mode",
-        choices=("uniform", "ema", "wsm-linear", "wsm-1sqrt", "wsm-sqrt", "extra-merge"),
+        choices=("uniform", "ema", "wsm-linear", "wsm-1sqrt", "wsm-sqrt", "wsm-cosine", "extra-merge"),
         default="uniform",
     )
     ap.add_argument("--ema-decay", type=float, default=None)

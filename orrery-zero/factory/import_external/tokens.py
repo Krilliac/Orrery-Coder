@@ -91,6 +91,18 @@ def _ext(path: str) -> str:
     return path.rsplit(".", 1)[-1].lower() if "." in path.rsplit("/", 1)[-1] else ""
 
 
+def plan_source_manifest_selection(
+    doc_items: list[tuple[str, int]],
+    token_budget: int,
+    *,
+    source: str = "",
+) -> dict[str, Any]:
+    """Select documents deterministically for a source token budget using ``mixcap.select_docs``."""
+    from .mixcap import select_source_docs_for_budget
+
+    return select_source_docs_for_budget(doc_items, token_budget, source=source)
+
+
 def token_report(family_dir: Path, tokenizer_dir: Path, *, v4_manifest: Optional[Path] = None,
                  mix_caps: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     from orrery.data_pipeline import compute_tokenizer_sha256

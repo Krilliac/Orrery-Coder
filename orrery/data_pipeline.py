@@ -31,6 +31,7 @@ import hashlib
 import json
 import math
 import os
+import stat
 import sys
 import tempfile
 import time
@@ -1215,6 +1216,9 @@ def prepare_shards(
     shuffle_seed: int | None = None,
     resume: bool = False,
     dataset_revision: str | None = None,
+    repo_topopack: str = "preserve",
+    repo_topopack_max_tokens: int = 8192,
+    repo_topopack_window_docs: int = 32768,
 ) -> dict[str, Any]:
     """Stream, tokenize, pack, and persist document-disjoint ``val.bin`` and train shards.
 
@@ -1305,6 +1309,19 @@ def prepare_shards(
         raise ValueError(f"shard_tokens must be >= 1 when given, got {shard_tokens}")
     if shuffle_seed is not None and int(shuffle_seed) < 0:
         raise ValueError(f"shuffle_seed must be >= 0 (or None to keep stream order), got {shuffle_seed}")
+    topopack_mode = str(repo_topopack).strip().lower()
+    if topopack_mode not in ("preserve", "dependency"):
+        raise ValueError(
+            f"repo_topopack must be 'preserve' or 'dependency', got {repo_topopack!r}"
+        )
+    if isinstance(repo_topopack_max_tokens, bool) or not isinstance(repo_topopack_max_tokens, int) or repo_topopack_max_tokens < 64:
+        raise ValueError(
+            f"repo_topopack_max_tokens must be an int >= 64, got {repo_topopack_max_tokens!r}"
+        )
+    if isinstance(repo_topopack_window_docs, bool) or not isinstance(repo_topopack_window_docs, int) or repo_topopack_window_docs < 1:
+        raise ValueError(
+            f"repo_topopack_window_docs must be an int >= 1, got {repo_topopack_window_docs!r}"
+        )
     sharded = shard_tokens is not None
     if resume and not sharded:
         raise ValueError("resume=True requires multi-shard output (shard_tokens).")
@@ -1678,6 +1695,13 @@ def prepare_shards(
                 "num_bytes": only["num_bytes"],
                 "sha256": only["sha256"],
             }
+        if topopack_mode == "dependency":
+            manifest["repo_topopack"] = {
+                "mode": "dependency",
+                "repo_order": "topological_idf",
+                "max_tokens": int(repo_topopack_max_tokens),
+                "window_docs": int(repo_topopack_window_docs),
+            }
         return manifest
 
     try:
@@ -1802,7 +1826,53 @@ def prepare_shards(
             remaining = train_tokens - total_written
             return min(batch_encode_size, max(8, (remaining // 500) + 8))
 
-        docs_gen = _iter_encoded_docs(ds_it, resume_doc, tokenizer, text_field, _adaptive_batch)
+        if topopack_mode == "dependency":
+            _chunk_target = max(32, min(3900, int(repo_topopack_max_tokens) - 64))
+            _win_cap = int(repo_topopack_window_docs)
+
+            def _iter_topopack_windows() -> Iterator[dict[str, Any]]:
+                _buf: list[dict[str, Any]] = []
+                for _row_i, _row in enumerate(ds_it):
+                    if not isinstance(_row, dict):
+                        continue
+                    _txt = _row.get(text_field, "")
+                    if not isinstance(_txt, str) or not _txt:
+                        continue
+                    _buf.append(
+                        {
+                            "repo_name": str(_row.get("repo_name") or _row.get("repo") or "repo"),
+                            "path": str(_row.get("path") or f"doc_{_row_i}.txt"),
+                            "text": _txt,
+                        }
+                    )
+                    if len(_buf) >= _win_cap:
+                        _packed = order_repo_documents_topologically(
+                            _buf,
+                            repo_order="topological_idf",
+                            capacity=int(repo_topopack_max_tokens),
+                            tokenizer=tokenizer,
+                            chunk_target=_chunk_target,
+                        )
+                        _buf.clear()
+                        for _d in _packed:
+                            yield {text_field: str(_d.get("text", ""))}
+                if _buf:
+                    _packed = order_repo_documents_topologically(
+                        _buf,
+                        repo_order="topological_idf",
+                        capacity=int(repo_topopack_max_tokens),
+                        tokenizer=tokenizer,
+                        chunk_target=_chunk_target,
+                    )
+                    _buf.clear()
+                    for _d in _packed:
+                        yield {text_field: str(_d.get("text", ""))}
+
+            train_source_it: Iterable[dict[str, Any]] = _iter_topopack_windows()
+        else:
+            train_source_it = ds_it
+
+        docs_gen = _iter_encoded_docs(train_source_it, resume_doc, tokenizer, text_field, _adaptive_batch)
         docs = docs_gen
         exhausted = False
         pending_legacy: tuple[Path, Path] | None = None
@@ -1997,33 +2067,206 @@ def sidecar_specs_from_manifest(
     return out
 
 
-def sidecar_specs_from_ast_report(
-    report_path: str | Path, manifest: Mapping[str, Any], *, name: str = "ast", verify: bool = True
-) -> dict[str, SidecarSpec]:
-    """``{name: SidecarSpec}`` for the AST-span sidecars ``build_ast_spans`` wrote next to ``ast_spans.json``.
+def _open_ast_report_file(path: Path, root: Path) -> tuple[Any, Path]:
+    """Return an owned confined regular-file stream and its canonical path; caller closes it.
 
-    The report's ``sidecars`` list (one record per train shard: ``filename``, ``shard``, ``sha256``) is checked
-    against ``manifest``'s train shard list (same count, same file names in order) and turned into the table
-    ``sidecar_specs_from_manifest`` reads; the ``.astb`` files live next to the report. ``fill_inserted`` and
-    ``fill_pad`` are 0 (an inserted FIM sentinel or a pad position carries no span mark).
+    POSIX opens each directory component relative to an owned descriptor with O_NOFOLLOW.
+    Windows validates the actual opened handle's final path. Identity checks reject leaf
+    symlinks and reparse points before reading. No shared state or thread affinity.
     """
-    report_path = Path(report_path)
-    report = json.loads(report_path.read_text(encoding="utf-8"))
+    local_paths: list[Path] = []
+    for value in (path, root):
+        text = os.fspath(value)
+        if text[:8].upper() == "\\\\?\\UNC\\":
+            raise ValueError("AST report paths must be local paths")
+        text = text.removeprefix("\\\\?\\")
+        if text.startswith(("\\\\", "//")):
+            raise ValueError("AST report paths must be local paths")
+        local_paths.append(Path(text))
+    path, root = local_paths
+    root_abs = os.path.normcase(os.path.abspath(root))
+    root_abs_pfx = root_abs if root_abs.endswith(os.sep) else root_abs + os.sep
+    path_abs = os.path.normcase(os.path.abspath(path))
+    if not path_abs.startswith(root_abs_pfx):
+        raise ValueError(f"AST file {path} is outside {root}")
+    if os.name == "nt":
+        current_abs = root_abs
+        for component in Path(os.path.relpath(path_abs, root_abs)).parts:
+            current_abs = os.path.normcase(os.path.abspath(os.path.join(current_abs, component)))
+            if not current_abs.startswith(root_abs_pfx):
+                raise ValueError(f"AST path {current_abs} is outside {root}")
+            entry = os.lstat(current_abs)
+            if stat.S_ISLNK(entry.st_mode) or getattr(entry, "st_file_attributes", 0) & 0x400:
+                raise ValueError(f"AST path {current_abs} contains a symlink or reparse point")
+    root_real = os.path.normcase(os.path.realpath(root))
+    root_pfx = root_real if root_real.endswith(os.sep) else root_real + os.sep
+    path_real = os.path.normcase(os.path.realpath(path))
+    if not path_real.startswith(root_pfx):
+        raise ValueError(f"AST file {path} resolves outside {root}")
+    if not path_abs.startswith(root_abs_pfx):
+        raise ValueError(f"AST file {path} is outside {root}")
+    before = os.lstat(path_abs)
+    if not stat.S_ISREG(before.st_mode) or getattr(before, "st_file_attributes", 0) & 0x400:
+        raise ValueError(f"AST file {path} must be a regular file without a symlink or reparse point")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    if os.name == "posix":
+        directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        directory_fd = os.open(root_real, directory_flags)
+        try:
+            components = Path(os.path.relpath(path_real, root_real)).parts
+            if not components or any(c in ("", ".", "..") for c in components):
+                raise ValueError(f"AST file {path} resolves outside {root}")
+            walk_real = root_real
+            for component in components[:-1]:
+                candidate = os.path.normcase(os.path.realpath(os.path.join(walk_real, component)))
+                if not candidate.startswith(root_pfx) or os.path.dirname(candidate) != walk_real:
+                    raise ValueError(f"AST file {path} traverses outside {root}")
+                next_fd = os.open(os.path.basename(candidate), directory_flags, dir_fd=directory_fd)
+                prev_fd = directory_fd
+                directory_fd = next_fd
+                os.close(prev_fd)
+                walk_real = candidate
+            leaf_candidate = os.path.normcase(os.path.realpath(os.path.join(walk_real, components[-1])))
+            if not leaf_candidate.startswith(root_pfx) or os.path.dirname(leaf_candidate) != walk_real:
+                raise ValueError(f"AST file {path} resolves outside {root}")
+            fd = os.open(os.path.basename(leaf_candidate), flags, dir_fd=directory_fd)
+        finally:
+            os.close(directory_fd)
+    else:
+        if not path_real.startswith(root_pfx):
+            raise ValueError(f"AST file {path} resolves outside {root}")
+        fd = os.open(path_real, flags)
+    fd_owned = True
+    try:
+        opened = os.fstat(fd)
+        if not path_abs.startswith(root_abs_pfx):
+            raise ValueError(f"AST file {path} moved outside {root}")
+        after = os.lstat(path_abs)
+        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(before, opened) or not os.path.samestat(after, opened):
+            raise ValueError(f"AST file {path} changed while opening")
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            import msvcrt
+
+            final_path = ctypes.WinDLL("kernel32", use_last_error=True).GetFinalPathNameByHandleW
+            final_path.argtypes = (wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD)
+            final_path.restype = wintypes.DWORD
+            handle = msvcrt.get_osfhandle(fd)
+            length = final_path(handle, None, 0, 0)
+            if not length:
+                raise ctypes.WinError(ctypes.get_last_error())
+            buffer = ctypes.create_unicode_buffer(length + 1)
+            copied = final_path(handle, buffer, length + 1, 0)
+            if not copied or copied > length:
+                raise ValueError(f"AST file {path} changed while resolving its opened handle")
+            handle_real = buffer.value
+            if handle_real.startswith("\\\\?\\UNC\\"):
+                handle_real = "\\\\" + handle_real[8:]
+            elif handle_real.startswith("\\\\?\\"):
+                handle_real = handle_real[4:]
+            handle_real_nc = os.path.normcase(handle_real)
+            if not handle_real_nc.startswith(root_pfx):
+                raise ValueError(f"AST file {path} opened outside {root}")
+            path_real_out = handle_real
+        else:
+            path_real_out = path_real
+        recheck_real = os.path.normcase(os.path.realpath(path_abs))
+        if not recheck_real.startswith(root_pfx):
+            raise ValueError(f"AST file {path} moved outside {root} while opening")
+        fd_owned = False
+        stream = os.fdopen(fd, "rb")
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+    return stream, Path(path_real_out)
+
+
+def sidecar_specs_from_ast_report(
+    report_path: str | Path, manifest: Mapping[str, Any], *, name: str = "ast", verify: bool = True,
+    report_root: str | Path | None = None,
+) -> dict[str, SidecarSpec]:
+    """Load a confined, at most 16 MiB AST report and its ordered per-shard sidecars.
+
+    Relative report paths resolve under report_root (default the supplied path's parent).
+    Sidecar names are plain filenames next to the report. All files are regular and confined
+    to report_root. Digest verification streams sidecars without mapping them. Returned
+    immutable specs own canonical paths and digests only, with no retained handles or thread
+    affinity. Keep the dataset stable after constructing these path-only specs.
+    """
+    raw_rp = os.fspath(report_path)
+    if raw_rp[:8].upper() == "\\\\?\\UNC\\" or raw_rp[:4] in ("\\\\?\\", "\\\\.\\") or raw_rp.startswith(("\\\\", "//")):
+        raise ValueError("AST report path must use local paths")
+    report_path = Path(raw_rp)
+    if report_root is not None:
+        raw_root = os.fspath(report_root)
+        if raw_root[:8].upper() == "\\\\?\\UNC\\" or raw_root.removeprefix("\\\\?\\").startswith(("\\\\", "//")):
+            raise ValueError("AST report root must be a local path")
+        root = Path(raw_root.removeprefix("\\\\?\\"))
+        root_real_chk = os.path.normcase(os.path.realpath(root))
+        root_pfx_chk = root_real_chk if root_real_chk.endswith(os.sep) else root_real_chk + os.sep
+        if not report_path.is_absolute():
+            joined_rp = os.path.join(root_real_chk, str(report_path))
+            candidate_rp = os.path.normcase(os.path.realpath(joined_rp))
+            if not candidate_rp.startswith(root_pfx_chk):
+                raise ValueError(f"AST report {report_path} resolves outside {root}")
+            report_path = Path(joined_rp)
+    else:
+        root = report_path.parent
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("AST sidecar name must be a non-empty string")
+    if name in (manifest.get("sidecars") or {}):
+        raise ValueError(f"duplicate sidecar name {name!r} in manifest and standalone AST report")
+    stream, report_path = _open_ast_report_file(report_path, root)
+    with stream:
+        limit = 16 * 1024 * 1024
+        size = os.fstat(stream.fileno()).st_size
+        if size > limit:
+            raise ValueError(f"AST report {report_path} exceeds 16 MiB")
+        raw = stream.read(size + 1)
+        if len(raw) != size:
+            raise ValueError(f"AST report {report_path} changed size while reading")
+    report = json.loads(raw)
+    if not isinstance(report, dict):
+        raise ValueError(f"AST report {report_path} must be a JSON object")
     recs = report.get("sidecars")
     shards = manifest_train_shards(dict(manifest))
     if not isinstance(recs, list) or len(recs) != len(shards):
-        raise ValueError(f"{report_path} lists {None if recs is None else len(recs)} sidecars for {len(shards)} train shards")
+        count = len(recs) if isinstance(recs, list) else None
+        raise ValueError(f"{report_path} lists {count} sidecars for {len(shards)} train shards")
+    paths: list[Path] = []
+    digests: list[str] = []
+    filenames: set[str] = set()
     for rec, shard in zip(recs, shards):
+        if not isinstance(rec, Mapping):
+            raise ValueError(f"{report_path}: each sidecar record must be an object")
+        filename = rec.get("filename")
+        require_plain_shard_name(filename, report_path)
+        normalized = os.path.normcase(filename)
+        if normalized in filenames:
+            raise ValueError(f"{report_path}: duplicate sidecar filename {filename!r}")
+        filenames.add(normalized)
         if rec.get("shard") != shard.get("filename"):
-            raise ValueError(f"{report_path}: sidecar {rec.get('filename')!r} was built for shard {rec.get('shard')!r}, manifest has {shard.get('filename')!r}")
+            raise ValueError(f"{report_path}: sidecar {filename!r} was built for shard {rec.get('shard')!r}, manifest has {shard.get('filename')!r}")
         if rec.get("shard_sha256") is not None and shard.get("sha256") is not None and rec["shard_sha256"] != shard["sha256"]:
-            raise ValueError(f"{report_path}: sidecar {rec.get('filename')!r} was built from a different shard than the manifest's {shard.get('filename')!r}")
-    table = {"sidecars": {name: {
-        "train_shards": [{"filename": r["filename"], "sha256": r["sha256"]} for r in recs],
-        "fill_inserted": 0,
-        "fill_pad": 0,
-    }}}
-    return sidecar_specs_from_manifest({**dict(manifest), **table}, report_path.parent, verify=verify)
+            raise ValueError(f"{report_path}: sidecar {filename!r} was built from a different shard than the manifest's {shard.get('filename')!r}")
+        digest = rec.get("sha256")
+        if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            raise ValueError(f"{report_path}: sidecar {filename!r} needs a SHA-256 hex digest")
+        path = report_path.parent / filename
+        stream, canonical_path = _open_ast_report_file(path, root)
+        with stream:
+            if verify and hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                raise ValueError(
+                    f"{report_path}: manifest pins sidecar {filename!r} whose sha256 differs from the report"
+                )
+        paths.append(canonical_path)
+        digests.append(digest)
+    return {name: SidecarSpec(paths, sha256=digests, fill_inserted=0, fill_pad=0, verified=bool(verify))}
 
 
 @dataclass(frozen=True)
@@ -2249,8 +2492,41 @@ def compute_worker_shard_bounds(
     return bounds[worker_rank], bounds[worker_rank + 1]
 
 
+def _load_readonly_array_no_mmap(
+    path: Path,
+    *,
+    dtype: np.dtype[Any],
+    expected_count: int,
+    label: str,
+) -> np.ndarray:
+    """Load a shard or sidecar into a read-only ``np.ndarray`` using regular file I/O (zero ``mmap``)."""
+    dt = np.dtype(dtype)
+    if expected_count < 0:
+        raise ValueError(f"{label} {path} has invalid expected_count={expected_count}")
+    expected_bytes = int(expected_count) * int(dt.itemsize)
+    arr = np.empty(expected_count, dtype=dt)
+    view = memoryview(arr).cast("B")
+    got_bytes = 0
+    with open(path, "rb") as fh:
+        while got_bytes < expected_bytes:
+            n = fh.readinto(view[got_bytes:])
+            if not n:
+                break
+            got_bytes += n
+        trailing = fh.read(1)
+    if got_bytes != expected_bytes or trailing != b"":
+        raise ValueError(f"{label} {path} changed size while the loader was opening it.")
+    arr.flags.writeable = False
+    return arr
+
+
 class PinnedShardLoader:
-    """Memory-mapped uint16 shard loader with disjoint worker partitioning, pinned ring H2D, and exact resume.
+    """Uint16 shard loader with disjoint worker partitioning, pinned ring H2D, and exact resume.
+
+    Defaults to memory-mapped reads (``use_mmap=True``); pass ``use_mmap=False`` or set
+    ``ORRERY_DISABLE_MMAP=1`` (also ``true``/``yes``/``on``) to load both ``uint16`` token shards
+    and ``uint8`` sidecars via regular buffered file I/O (``_load_readonly_array_no_mmap``, zero
+    ``mmap``), which avoids Windows commit-charge pressure during concurrent training.
 
     ``bin_path`` is one shard file or an ordered sequence of shard files that are read as a single
     concatenated token stream. The worker slice ``[shard_start, shard_end)`` is taken from that stream.
@@ -2267,14 +2543,17 @@ class PinnedShardLoader:
     in flight, whatever the ring size and however many batches the caller queues. On CPU there are no
     events.
 
-    Ownership/threading: owns its mmaps, host staging ring and ring events; use from one thread only;
-    ``close()`` releases the mmaps (needed on Windows before the files can be replaced). Hot path
-    (``next_batch``): no allocation on CUDA after each slot's first use (ring buffers and events are
-    reused), one or two mmap-to-host copies, one event wait (normally already complete) and one event
-    record per call. With ``doc_shuffle`` there is one copy per document piece, and with ``fim_rate > 0``
-    a ``default_rng`` and an ``np.concatenate`` per row; both run synchronously in the caller.
+    Ownership/threading: owns its shard arrays (mmaps when ``use_mmap=True``, read-only buffered
+    ``np.ndarray`` objects when ``use_mmap=False`` or ``ORRERY_DISABLE_MMAP=1``), host staging ring
+    and ring events; use from one thread only; ``close()`` releases both mmaps and buffered arrays
+    (needed on Windows before memory-mapped files can be replaced). Hot path (``next_batch``): no
+    allocation on CUDA after each slot's first use (ring buffers and events are reused), one or two
+    array-to-host copies, one event wait (normally already complete) and one event record per call.
+    With ``doc_shuffle`` there is one copy per document piece, and with ``fim_rate > 0`` a
+    ``default_rng`` and an ``np.concatenate`` per row; both run synchronously in the caller.
 
-    Sidecars (``sidecars={name: SidecarSpec}``): per-token ``uint8`` arrays that are memory-mapped with the same
+    Sidecars (``sidecars={name: SidecarSpec}``): per-token ``uint8`` arrays loaded with the same
+    ``use_mmap`` / ``ORRERY_DISABLE_MMAP`` mode (via ``np.memmap`` or ``_load_readonly_array_no_mmap``),
     slice, document-permutation, ring and epoch logic as the tokens, so ``side[name][r, t]`` always describes
     ``x[r, t]``. The FIM rewrite gathers them with the source index of ``apply_fim_row`` (inserted sentinels take
     ``fill_inserted``). With sidecars ``next_batch`` returns ``(x, y, side)`` where ``side`` maps each name to a
@@ -2327,6 +2606,7 @@ class PinnedShardLoader:
         pack_buffer_docs: int = 8192,
         pad_id: int = 0,
         worker_weights: Sequence[float] | None = None,
+        use_mmap: bool | None = None,
     ) -> None:
         if seq_len < 1:
             raise ValueError(f"seq_len must be >= 1, got {seq_len}")
@@ -2403,8 +2683,18 @@ class PinnedShardLoader:
                 f"known_sha256 has {len(known_sha256)} entries for {len(self.bin_paths)} shard files."
             )
 
+        if use_mmap is not None:
+            self.use_mmap: bool = bool(use_mmap)
+        else:
+            self.use_mmap = os.environ.get("ORRERY_DISABLE_MMAP", "").strip().lower() not in (
+                "1",
+                "true",
+                "yes",
+                "on",
+            )
+
         # ``None`` entries are shards that do not overlap this worker's slice (no map, no descriptor held).
-        self._mmaps: list[np.memmap | None] | None = []
+        self._mmaps: list[np.ndarray | None] | None = []
         self._sizes: list[int] = []
         self._ring: list[torch.Tensor] | None = None
         self._ring_np: list[np.ndarray] | None = None
@@ -2412,7 +2702,7 @@ class PinnedShardLoader:
         self._ring_events: list[Any] = [None] * int(ring_size)
         self._ring_device: torch.device | None = None
         self._sidecar_specs: dict[str, SidecarSpec] = {}
-        self._sidecar_mmaps: dict[str, list[np.memmap | None]] = {}
+        self._sidecar_mmaps: dict[str, list[np.ndarray | None]] = {}
         self.sidecar_sha256: dict[str, str] = {}
         self._side_bufs: dict[str, np.ndarray] = {}
         try:
@@ -2459,9 +2749,17 @@ class PinnedShardLoader:
             # one file descriptor) per shard in the corpus, which hits RLIMIT_NOFILE with thousands of shards.
             for i, path in enumerate(self.bin_paths):
                 if self._bounds[i] < self.shard_end and self._bounds[i + 1] > self.shard_start:
-                    mm = np.memmap(path, dtype=np.dtype("<u2"), mode="r")
-                    if int(mm.shape[0]) != self._sizes[i]:
-                        raise ValueError(f"Shard {path} changed size while the loader was opening it.")
+                    if self.use_mmap:
+                        mm: np.ndarray = np.memmap(path, dtype=np.dtype("<u2"), mode="r")
+                        if int(mm.shape[0]) != self._sizes[i]:
+                            raise ValueError(f"Shard {path} changed size while the loader was opening it.")
+                    else:
+                        mm = _load_readonly_array_no_mmap(
+                            path,
+                            dtype=np.dtype("<u2"),
+                            expected_count=self._sizes[i],
+                            label="Shard",
+                        )
                     self._mmaps.append(mm)
                 else:
                     self._mmaps.append(None)
@@ -2563,12 +2861,20 @@ class PinnedShardLoader:
                         got = compute_file_sha256(path)
                         if got != want:
                             raise ValueError(f"Sidecar {name!r} file {path} has sha256 {got} but {want} was pinned.")
-            maps: list[np.memmap | None] = []
+            maps: list[np.ndarray | None] = []
             for i, path in enumerate(spec.paths):
                 if self._bounds[i] < self.shard_end and self._bounds[i + 1] > self.shard_start:
-                    mm = np.memmap(path, dtype=np.uint8, mode="r")
-                    if int(mm.shape[0]) != self._sizes[i]:
-                        raise ValueError(f"Sidecar {path} changed size while the loader was opening it.")
+                    if self.use_mmap:
+                        mm: np.ndarray = np.memmap(path, dtype=np.uint8, mode="r")
+                        if int(mm.shape[0]) != self._sizes[i]:
+                            raise ValueError(f"Sidecar {path} changed size while the loader was opening it.")
+                    else:
+                        mm = _load_readonly_array_no_mmap(
+                            path,
+                            dtype=np.dtype(np.uint8),
+                            expected_count=self._sizes[i],
+                            label="Sidecar",
+                        )
                     maps.append(mm)
                 else:
                     maps.append(None)
@@ -3015,8 +3321,29 @@ class PinnedShardLoader:
         if self.fim_mode == "ast":
             self._warn_ast_fallbacks()
 
+        varlen_bos = getattr(self, "_rocm_varlen_bos_id", None)
+        force_varlen = bool(getattr(self, "_force_varlen_meta", False))
+        want_varlen = force_varlen or (
+            getattr(torch.version, "hip", None) is not None
+            and dev.type != "cpu"
+            and (varlen_bos is not None or self.bos_id is not None)
+        )
+        cu_cpu: torch.Tensor | None = None
+        varlen_max_len = 0
+        if want_varlen and real is None:
+            bos_for_varlen = self.bos_id if varlen_bos is None else varlen_bos
+            if bos_for_varlen is not None:
+                from orrery.modeling_orrery import (
+                    build_varlen_cu_seqlens_from_ids,
+                    set_precomputed_rocm_varlen_meta,
+                )
+
+                cu_cpu, varlen_max_len = build_varlen_cu_seqlens_from_ids(host_buf, int(bos_for_varlen))
+
         if dev.type == "cpu":
             x = host_buf.clone()
+            if cu_cpu is not None:
+                set_precomputed_rocm_varlen_meta(x, cu_cpu, varlen_max_len)
         else:
             x = host_buf.to(dev, non_blocking=use_pinned)
             if use_pinned:
@@ -3024,23 +3351,9 @@ class PinnedShardLoader:
                     slot_event = torch.cuda.Event()
                     self._ring_events[slot] = slot_event
                 slot_event.record(torch.cuda.current_stream(dev))
-            if getattr(torch.version, "hip", None) is not None:
-                varlen_bos = getattr(self, "_rocm_varlen_bos_id", None)
-                if varlen_bos is None:
-                    varlen_bos = self.bos_id
-                if varlen_bos is not None and real is None:
-                    flags = host_np.reshape(self.batch_size, self.seq_len) == int(varlen_bos)
-                    if self.seq_len > 0:
-                        flags[:, 0] = True
-                    starts = np.flatnonzero(flags.reshape(-1))
-                    bounds = np.empty(starts.size + 1, dtype=np.int32)
-                    bounds[:-1] = starts
-                    bounds[-1] = self.batch_size * self.seq_len
-                    max_len = int(np.diff(bounds).max()) if bounds.size > 1 else 0
-                    cu_dev = torch.from_numpy(bounds).to(dev, non_blocking=True)
-                    from orrery.modeling_orrery import set_precomputed_rocm_varlen_meta
-
-                    set_precomputed_rocm_varlen_meta(x, cu_dev, max_len)
+            if cu_cpu is not None:
+                cu_dev = cu_cpu.to(dev, non_blocking=(use_pinned and cu_cpu.is_pinned()))
+                set_precomputed_rocm_varlen_meta(x, cu_dev, varlen_max_len)
         side: dict[str, torch.Tensor] = {}
         for name, buf in self._side_bufs.items():
             t = torch.from_numpy(buf.reshape(self.batch_size, self.seq_len).copy())
@@ -3244,7 +3557,7 @@ class PinnedShardLoader:
         self._perm_key = None
 
     def close(self) -> None:
-        """Explicitly release underlying mmap handles (important on Windows)."""
+        """Explicitly release underlying mmap handles and read-only buffered arrays (important on Windows)."""
         if getattr(self, "_ring_events", None):
             try:
                 self._wait_ring_events()
@@ -3374,6 +3687,87 @@ def load_val_tokens(
     return [chunk.contiguous() for chunk in torch.split(seqs, batch_size, dim=0)]
 
 
+def order_repo_documents_topologically(
+    documents: Sequence[dict[str, Any]],
+    *,
+    repo_order: str = "preserve",
+    capacity: int = 8192,
+    tokenizer: Any | None = None,
+    chunk_target: int = 3900,
+    reserve: int | None = None,
+    file_sep: str = "<|file_sep|>",
+    repo_marker: str = "<|repo_name|>",
+    include_repo_header: bool = False,
+    passes: int = 2,
+    radius: int = 8,
+) -> list[dict[str, Any]]:
+    """Opt-in topological causal repository packing for document sequences.
+
+    Args:
+        documents: Sequence of dicts containing ``path`` and ``text`` (plus optional
+            ``repo_name`` / ``repo`` grouping key).
+        repo_order: ``"preserve"`` (default, untouched copy), ``"alphabetical"``,
+            or ``"topological_idf"`` (uses ``orrery.repo_topopack.order_repo_files``).
+        capacity: Maximum context window capacity in tokens.
+        file_sep: Boundary marker inserted between packed files (default ``<|file_sep|>``).
+        repo_marker: Optional marker prefixed before ``repo_name`` when ``include_repo_header=True``.
+    """
+    mode = str(repo_order).strip().lower()
+    if mode not in ("preserve", "alphabetical", "topological_idf"):
+        raise ValueError(
+            f"Unsupported repo_order={repo_order!r}; expected 'preserve', 'alphabetical', or 'topological_idf'"
+        )
+    if mode == "preserve":
+        return [dict(doc) for doc in documents]
+    if not documents:
+        return []
+
+    by_repo: dict[str, list[tuple[str, str]]] = {}
+    repo_sequence: list[str] = []
+    for doc in documents:
+        repo_name = str(doc.get("repo_name") or doc.get("repo") or "repo")
+        if repo_name not in by_repo:
+            by_repo[repo_name] = []
+            repo_sequence.append(repo_name)
+        by_repo[repo_name].append((str(doc["path"]), str(doc["text"])))
+
+    if mode == "alphabetical":
+        out_docs: list[dict[str, Any]] = []
+        for repo_name in repo_sequence:
+            for path, text in sorted(by_repo[repo_name], key=lambda item: item[0]):
+                out_docs.append({"repo_name": repo_name, "path": path, "text": text, "repo_order": mode})
+        return out_docs
+
+    from orrery.repo_topopack import order_repo_files
+
+    packed_docs: list[dict[str, Any]] = []
+    for repo_name in repo_sequence:
+        windows = order_repo_files(
+            by_repo[repo_name],
+            repo_name=repo_name,
+            tokenizer=tokenizer,
+            capacity=capacity,
+            chunk_target=chunk_target,
+            reserve=reserve,
+            passes=passes,
+            radius=radius,
+        )
+        for win_idx, entries in enumerate(windows):
+            parts = [f"{file_sep}{rel_path}\n{body}" for rel_path, body in entries]
+            prefix = f"{repo_marker}{repo_name}\n" if include_repo_header else ""
+            packed_docs.append(
+                {
+                    "repo_name": repo_name,
+                    "window_index": win_idx,
+                    "num_files": len(entries),
+                    "paths": [rel_path for rel_path, _ in entries],
+                    "text": prefix + "".join(parts),
+                    "repo_order": mode,
+                }
+            )
+    return packed_docs
+
+
 def _build_arg_parser() -> argparse.ArgumentParser:
     pkg_dir = Path(__file__).resolve().parent
     parser = argparse.ArgumentParser(description="Prepare document-disjoint pretokenized uint16 shards for Orrery.")
@@ -3435,6 +3829,25 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=1337,
         help="Seed for the document shuffle inside each train shard. -1 keeps stream order.",
+    )
+    parser.add_argument(
+        "--repo-topopack",
+        choices=("preserve", "dependency"),
+        default="preserve",
+        help="Opt-in topological causal repo packing for train documents ('preserve' keeps stream order bit-identical; "
+        "'dependency' orders train repos via orrery.repo_topopack before encoding).",
+    )
+    parser.add_argument(
+        "--repo-topopack-max-tokens",
+        type=int,
+        default=8192,
+        help="Maximum context window capacity in tokens when --repo-topopack dependency is enabled.",
+    )
+    parser.add_argument(
+        "--repo-topopack-window-docs",
+        type=int,
+        default=32768,
+        help="Maximum train documents buffered per topological packing window when --repo-topopack dependency is enabled.",
     )
     parser.add_argument(
         "--resume",
@@ -3504,6 +3917,9 @@ def main(argv: list[str] | None = None) -> int:
         resume=args.resume,
         dataset_revision=args.dataset_revision,
         data_files=args.data_files,
+        repo_topopack=args.repo_topopack,
+        repo_topopack_max_tokens=args.repo_topopack_max_tokens,
+        repo_topopack_window_docs=args.repo_topopack_window_docs,
     )
     print(json.dumps(manifest, indent=2), flush=True)
     return 0

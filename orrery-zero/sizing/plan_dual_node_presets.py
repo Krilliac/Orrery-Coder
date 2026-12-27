@@ -22,7 +22,10 @@ External-review fixes (S1-S7):
 from __future__ import annotations
 
 import json
+import math
+import os
 from pathlib import Path
+import stat
 import sys
 import tempfile
 from typing import Any
@@ -420,6 +423,52 @@ def assess_growth_compatibility(cfg: OrreryConfig) -> dict[str, Any]:
     }
 
 
+_REPARSE_FLAG = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400))
+
+
+def _assert_no_link_or_reparse_chain(raw_path: Path, *, label: str, allowed_root: str) -> str:
+    """Enforce lexical confinement inside ``allowed_root`` before ``os.lstat``, then reject symlinks/reparse points."""
+    raw_str = str(raw_path)
+    if "\x00" in raw_str:
+        raise ValueError(f"Unsafe NUL byte in {label}: {raw_path!r}")
+    root_real = os.path.realpath(allowed_root)
+    root_pfx = root_real if root_real.endswith(os.sep) else (root_real + os.sep)
+    root_nc = os.path.normcase(root_real)
+    root_pfx_nc = os.path.normcase(root_pfx)
+    cand_abs = os.path.abspath(raw_str)
+    cand_nc = os.path.normcase(cand_abs)
+    if cand_nc != root_nc and not cand_nc.startswith(root_pfx_nc):
+        raise ValueError(f"{label} escapes allowed_root {root_real}: {raw_path}")
+    for check_p in (root_real,):
+        if os.path.lexists(check_p):
+            st = os.lstat(check_p)
+            if stat.S_ISLNK(st.st_mode) or (int(getattr(st, "st_file_attributes", 0) or 0) & _REPARSE_FLAG):
+                raise ValueError(f"Refusing symlink/reparse in {label}: {check_p}")
+    rel = os.path.relpath(cand_abs, root_real)
+    if rel not in ("", "."):
+        cur = root_real
+        for part in Path(rel).parts:
+            if part in ("", "."):
+                continue
+            if part == "..":
+                raise ValueError(f"{label} contains traversal outside {root_real}: {raw_path}")
+            cur = os.path.join(cur, part)
+            cur_abs = os.path.abspath(cur)
+            if not cur_abs.startswith(root_pfx) or not os.path.normcase(cur_abs).startswith(root_pfx_nc):
+                raise ValueError(f"{label} escapes allowed_root {root_real}: {raw_path}")
+            if os.path.lexists(cur_abs):
+                st = os.lstat(cur_abs)
+                if stat.S_ISLNK(st.st_mode) or (int(getattr(st, "st_file_attributes", 0) or 0) & _REPARSE_FLAG):
+                    raise ValueError(f"Refusing symlink/reparse in {label}: {cur_abs}")
+    cand_real = os.path.realpath(cand_abs)
+    cand_real_nc = os.path.normcase(cand_real)
+    if (cand_real != root_real and not cand_real.startswith(root_pfx)) or (
+        cand_real_nc != root_nc and not cand_real_nc.startswith(root_pfx_nc)
+    ):
+        raise ValueError(f"{label} resolves outside allowed_root {root_real}: {raw_path}")
+    return cand_real
+
+
 def verify_dense_gqa_growth_preservation(
     *,
     src_hidden: int = 128,
@@ -429,9 +478,45 @@ def verify_dense_gqa_growth_preservation(
     dst_intermediate: int = 512,
     dst_layers: int = 4,
     seed: int = 91,
+    tolerance: float = 1e-4,
+    tmp_base_dir: Path | None = None,
+    allowed_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Run real dense-GQA width/depth transfer via ``grow_dense_core.expand`` and verify logit diff < 1e-4 (S4)."""
+    """Run real dense-GQA width/depth transfer via ``grow_dense_core.expand`` and verify logit diff < tolerance (S4)."""
     from orrery.grow_dense_core import expand, expanded_config
+
+    if isinstance(tolerance, bool) or not math.isfinite(float(tolerance)) or float(tolerance) <= 0.0:
+        raise ValueError(f"tolerance must be finite and > 0, got {tolerance!r}")
+    if allowed_root is not None:
+        raw_root_s = str(allowed_root)
+        if "\x00" in raw_root_s:
+            raise ValueError(f"Unsafe NUL byte in allowed_root: {allowed_root!r}")
+        cand_root = Path(os.path.abspath(raw_root_s))
+        for comp in (*reversed(cand_root.parents), cand_root):
+            comp_s = str(comp)
+            if os.path.lexists(comp_s):
+                st_c = os.lstat(comp_s)
+                if stat.S_ISLNK(st_c.st_mode) or (int(getattr(st_c, "st_file_attributes", 0) or 0) & _REPARSE_FLAG):
+                    raise ValueError(f"Refusing symlink/reparse in allowed_root: {comp_s}")
+        root_real = os.path.realpath(str(cand_root))
+        if not os.path.isdir(root_real):
+            raise ValueError(f"allowed_root must be an existing directory: {allowed_root}")
+    else:
+        root_real = os.path.realpath(os.getcwd())
+    root_pfx = root_real if root_real.endswith(os.sep) else (root_real + os.sep)
+    root_nc = os.path.normcase(root_real)
+    root_pfx_nc = os.path.normcase(root_pfx)
+    tmp_dir_arg: str | None = root_real if allowed_root is not None else None
+    if tmp_base_dir is not None:
+        tmp_real = os.path.realpath(
+            _assert_no_link_or_reparse_chain(Path(tmp_base_dir), label="tmp_dir", allowed_root=root_real)
+        )
+        if (tmp_real != root_real and not tmp_real.startswith(root_pfx)) or (
+            os.path.normcase(tmp_real) != root_nc and not os.path.normcase(tmp_real).startswith(root_pfx_nc)
+        ):
+            raise ValueError(f"tmp_dir escapes allowed_root {root_real}: {tmp_base_dir}")
+        os.makedirs(tmp_real, exist_ok=True)
+        tmp_dir_arg = tmp_real
 
     base_cfg = OrreryConfig(
         vocab_size=256,
@@ -464,7 +549,7 @@ def verify_dense_gqa_growth_preservation(
     src_model = OrreryForCausalLM(base_cfg).float().eval()
     batch = torch.randint(4, 250, (2, 16), dtype=torch.long)
 
-    with tempfile.TemporaryDirectory(prefix="orrery_s4_growth_") as tmp_s:
+    with tempfile.TemporaryDirectory(prefix="orrery_s4_growth_", dir=tmp_dir_arg) as tmp_s:
         tmp = Path(tmp_s)
         src_dir = tmp / "src_ckpt"
         dst_dir = tmp / "dst_ckpt"
@@ -503,9 +588,24 @@ def verify_dense_gqa_growth_preservation(
     except ValueError:
         hybrid_refused = True
 
+    preserved = bool(max_logit_diff < float(tolerance))
     return {
         "max_abs_logit_diff": max_logit_diff,
-        "preserved_within_1e4": max_logit_diff < 1e-4,
+        "tolerance_limit": float(tolerance),
+        "preserved_within_1e4": bool(max_logit_diff < 1e-4),
+        "passed": bool(preserved and hybrid_refused),
+        "seed": int(seed),
+        "device": "cpu",
+        "src_dims": {
+            "hidden_size": int(src_hidden),
+            "intermediate_size": int(src_intermediate),
+            "num_layers": int(src_layers),
+        },
+        "dst_dims": {
+            "hidden_size": int(dst_hidden),
+            "intermediate_size": int(dst_intermediate),
+            "num_layers": int(dst_layers),
+        },
         "source_params": report["source_params"],
         "grown_params": report["grown_params"],
         "hybrid_refused_by_grow_dense_core": hybrid_refused,
@@ -642,10 +742,116 @@ def build_dual_node_sizing_plan() -> dict[str, Any]:
     )
 
 
-def main(out_path: Path | None = None) -> dict[str, Any]:
+def _atomic_write_confined_json(out_path: Path, payload: str, *, allowed_root: str, label: str) -> None:
+    root_real = os.path.realpath(allowed_root)
+    root_pfx = root_real if root_real.endswith(os.sep) else (root_real + os.sep)
+    root_nc = os.path.normcase(root_real)
+    root_pfx_nc = os.path.normcase(root_pfx)
+    dest_real = os.path.realpath(_assert_no_link_or_reparse_chain(out_path, label=label, allowed_root=root_real))
+    if (dest_real != root_real and not dest_real.startswith(root_pfx)) or (
+        os.path.normcase(dest_real) != root_nc and not os.path.normcase(dest_real).startswith(root_pfx_nc)
+    ):
+        raise ValueError(f"{label} escapes allowed_root {root_real}: {out_path}")
+    parent_real = os.path.realpath(os.path.dirname(dest_real))
+    if (parent_real != root_real and not parent_real.startswith(root_pfx)) or (
+        os.path.normcase(parent_real) != root_nc and not os.path.normcase(parent_real).startswith(root_pfx_nc)
+    ):
+        raise ValueError(f"{label} parent escapes allowed_root {root_real}: {out_path}")
+    os.makedirs(parent_real, exist_ok=True)
+    tfd, tmp_name = tempfile.mkstemp(prefix=".orrery_plan_", suffix=".tmp", dir=parent_real)
+    tmp_real = os.path.realpath(tmp_name)
+    if not tmp_real.startswith(root_pfx) or not os.path.normcase(tmp_real).startswith(root_pfx_nc):
+        os.close(tfd)
+        raise ValueError(f"Temp path for {label} escapes allowed_root {root_real}")
+    try:
+        with os.fdopen(tfd, "w", encoding="utf-8", newline="\n") as fh:
+            tfd = -1
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_real, dest_real)
+    except BaseException:
+        if tfd >= 0:
+            os.close(tfd)
+        if os.path.exists(tmp_real):
+            try:
+                os.unlink(tmp_real)
+            except OSError:
+                pass
+        raise
+
+
+def main(out_path: Path | None = None, argv: list[str] | None = None) -> dict[str, Any]:
+    if out_path is not None and argv is None:
+        args = None
+        target = out_path
+        verify_only = False
+        allowed_root_real = os.path.realpath(str(Path(out_path).parent))
+    else:
+        import argparse
+
+        parser = argparse.ArgumentParser(description="Build dual-node sizing plan and optionally verify dense-GQA growth preservation.")
+        parser.add_argument("--out", type=Path, default=out_path, help="Output sizing plan JSON path")
+        parser.add_argument(
+            "--allowed-root",
+            type=Path,
+            default=None,
+            help="Confinement root for --tmp-dir, --verification-receipt-out, and --out (default: cwd)",
+        )
+        parser.add_argument(
+            "--verify-growth-preservation",
+            action="store_true",
+            help="Execute CPU dense-GQA growth preservation check with deterministic seed and emit receipt",
+        )
+        parser.add_argument(
+            "--verification-receipt-out",
+            type=Path,
+            default=None,
+            help="Optional path to write the growth preservation verification receipt JSON",
+        )
+        parser.add_argument("--seed", type=int, default=91, help="Deterministic seed for preservation verification")
+        parser.add_argument("--tolerance", type=float, default=1e-4, help="Max allowed absolute logit error")
+        parser.add_argument("--tmp-dir", type=Path, default=None, help="Optional confined base directory for temporary fixtures")
+        args = parser.parse_args(argv)
+        allowed_root_real = os.path.realpath(str(args.allowed_root) if args.allowed_root is not None else os.getcwd())
+        target = args.out if args.out is not None else Path(__file__).with_name("DUAL-NODE-SIZING-PLAN.json")
+        verify_only = bool(args.verify_growth_preservation)
+
+    if verify_only:
+        assert args is not None
+        if not math.isfinite(float(args.tolerance)) or float(args.tolerance) <= 0.0:
+            raise ValueError(f"--tolerance must be finite and > 0, got {args.tolerance!r}")
+        if args.verification_receipt_out is not None:
+            _assert_no_link_or_reparse_chain(
+                Path(args.verification_receipt_out),
+                label="verification_receipt_out",
+                allowed_root=allowed_root_real,
+            )
+        receipt = verify_dense_gqa_growth_preservation(
+            seed=int(args.seed),
+            tolerance=float(args.tolerance),
+            tmp_base_dir=args.tmp_dir,
+            allowed_root=Path(allowed_root_real),
+        )
+        rendered = json.dumps(receipt, indent=2, sort_keys=True) + "\n"
+        if args.verification_receipt_out is not None:
+            _atomic_write_confined_json(
+                Path(args.verification_receipt_out),
+                rendered,
+                allowed_root=allowed_root_real,
+                label="verification_receipt_out",
+            )
+        print(rendered, end="")
+        if not receipt.get("passed", False):
+            raise SystemExit(1)
+        return receipt
+
     plan = build_dual_node_sizing_plan()
-    target = out_path if out_path is not None else Path(__file__).with_name("DUAL-NODE-SIZING-PLAN.json")
-    target.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8", newline="\n")
+    rendered_plan = json.dumps(plan, indent=2) + "\n"
+    if args is not None:
+        _atomic_write_confined_json(target, rendered_plan, allowed_root=allowed_root_real, label="out")
+    else:
+        target.write_text(rendered_plan, encoding="utf-8", newline="\n")
     summary = {
         name: {
             "total_params": p["parameter_summary"]["total_params"],

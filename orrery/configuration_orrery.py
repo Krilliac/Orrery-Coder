@@ -73,10 +73,6 @@ def validate_core_v2_config(config: Any) -> None:
                 "intra_doc_mask=True is incompatible with kv_short_conv: the K/V short convolution mixes the last "
                 "tokens of the previous document into the first tokens of the next one."
             )
-        if getattr(config, "use_engram", False):
-            raise ValueError(
-                "intra_doc_mask=True is incompatible with use_engram: engram hashes n-grams that span document boundaries."
-            )
         if has_adaptive:
             raise ValueError(
                 "intra_doc_mask=True is not supported together with the adaptive / boundary-deliberation middle loop."
@@ -100,11 +96,139 @@ def validate_core_v2_config(config: Any) -> None:
         raise ValueError(f"attn_value_residual_per_head must be a bool, got {vr_per_head!r}")
     if vr_per_head and not getattr(config, "attn_value_residual", False):
         raise ValueError("attn_value_residual_per_head=True requires attn_value_residual=True.")
+    vr_dynamic = getattr(config, "attn_value_residual_dynamic", False)
+    if not isinstance(vr_dynamic, bool):
+        raise ValueError(f"attn_value_residual_dynamic must be a bool, got {vr_dynamic!r}")
+    if vr_dynamic and not getattr(config, "attn_value_residual", False):
+        raise ValueError("attn_value_residual_dynamic=True requires attn_value_residual=True.")
+    if vr_dynamic and vr_per_head:
+        raise ValueError(
+            "attn_value_residual_dynamic=True already produces per-KV-head dynamic gates; "
+            "do not combine with static attn_value_residual_per_head=True."
+        )
+    for cplm_bool in (
+        "use_cplm_head",
+        "cplm_use_induction",
+        "cplm_use_pmi_prior",
+        "cplm_use_uncertainty_gate",
+        "cplm_use_support_tilt",
+        "cplm_use_novel_lexical_mem",
+        "cplm_use_dirichlet_backoff",
+        "cplm_use_mkn_backoff",
+        "cplm_use_skip_bigram",
+        "cplm_use_rich_lex_gate",
+        "cplm_use_subword_morphology",
+    ):
+        val_b = getattr(config, cplm_bool, False if cplm_bool != "cplm_use_induction" else True)
+        if not isinstance(val_b, bool):
+            raise ValueError(f"{cplm_bool} must be a bool, got {val_b!r}")
+    if getattr(config, "cplm_use_uncertainty_gate", False):
+        if not getattr(config, "use_cplm_head", False):
+            raise ValueError("cplm_use_uncertainty_gate=True requires use_cplm_head=True.")
+        if not getattr(config, "cplm_use_induction", True):
+            raise ValueError("cplm_use_uncertainty_gate=True requires cplm_use_induction=True.")
+    if getattr(config, "cplm_use_support_tilt", False):
+        if not getattr(config, "use_cplm_head", False):
+            raise ValueError("cplm_use_support_tilt=True requires use_cplm_head=True.")
+        if not getattr(config, "cplm_use_induction", True):
+            raise ValueError("cplm_use_support_tilt=True requires cplm_use_induction=True.")
+        if not getattr(config, "cplm_use_uncertainty_gate", False):
+            raise ValueError("cplm_use_support_tilt=True requires cplm_use_uncertainty_gate=True.")
+    if getattr(config, "cplm_use_novel_lexical_mem", False):
+        if not getattr(config, "use_cplm_head", False):
+            raise ValueError("cplm_use_novel_lexical_mem=True requires use_cplm_head=True.")
+        if not getattr(config, "cplm_use_induction", True):
+            raise ValueError("cplm_use_novel_lexical_mem=True requires cplm_use_induction=True.")
+        if not getattr(config, "cplm_use_uncertainty_gate", False):
+            raise ValueError("cplm_use_novel_lexical_mem=True requires cplm_use_uncertainty_gate=True.")
+    if getattr(config, "cplm_use_dirichlet_backoff", False):
+        if not getattr(config, "use_cplm_head", False):
+            raise ValueError("cplm_use_dirichlet_backoff=True requires use_cplm_head=True.")
+        if not getattr(config, "cplm_use_induction", True):
+            raise ValueError("cplm_use_dirichlet_backoff=True requires cplm_use_induction=True.")
+        if not getattr(config, "cplm_use_uncertainty_gate", False):
+            raise ValueError("cplm_use_dirichlet_backoff=True requires cplm_use_uncertainty_gate=True.")
+        if not getattr(config, "cplm_use_novel_lexical_mem", False):
+            raise ValueError("cplm_use_dirichlet_backoff=True requires cplm_use_novel_lexical_mem=True.")
+    if getattr(config, "cplm_use_mkn_backoff", False):
+        if getattr(config, "cplm_use_dirichlet_backoff", False):
+            raise ValueError("cplm_use_mkn_backoff=True is mutually exclusive with cplm_use_dirichlet_backoff=True.")
+        if not getattr(config, "use_cplm_head", False):
+            raise ValueError("cplm_use_mkn_backoff=True requires use_cplm_head=True.")
+        if not getattr(config, "cplm_use_induction", True):
+            raise ValueError("cplm_use_mkn_backoff=True requires cplm_use_induction=True.")
+        if not getattr(config, "cplm_use_uncertainty_gate", False):
+            raise ValueError("cplm_use_mkn_backoff=True requires cplm_use_uncertainty_gate=True.")
+        if not getattr(config, "cplm_use_novel_lexical_mem", False):
+            raise ValueError("cplm_use_mkn_backoff=True requires cplm_use_novel_lexical_mem=True.")
+    if getattr(config, "cplm_use_skip_bigram", False):
+        if not getattr(config, "use_cplm_head", False):
+            raise ValueError("cplm_use_skip_bigram=True requires use_cplm_head=True.")
+        if not getattr(config, "cplm_use_induction", True):
+            raise ValueError("cplm_use_skip_bigram=True requires cplm_use_induction=True.")
+        if not getattr(config, "cplm_use_uncertainty_gate", False):
+            raise ValueError("cplm_use_skip_bigram=True requires cplm_use_uncertainty_gate=True.")
+        if not getattr(config, "cplm_use_novel_lexical_mem", False):
+            raise ValueError("cplm_use_skip_bigram=True requires cplm_use_novel_lexical_mem=True.")
+    if getattr(config, "cplm_use_rich_lex_gate", False):
+        if not getattr(config, "use_cplm_head", False):
+            raise ValueError("cplm_use_rich_lex_gate=True requires use_cplm_head=True.")
+        if not getattr(config, "cplm_use_induction", True):
+            raise ValueError("cplm_use_rich_lex_gate=True requires cplm_use_induction=True.")
+        if not getattr(config, "cplm_use_uncertainty_gate", False):
+            raise ValueError("cplm_use_rich_lex_gate=True requires cplm_use_uncertainty_gate=True.")
+        if not getattr(config, "cplm_use_novel_lexical_mem", False):
+            raise ValueError("cplm_use_rich_lex_gate=True requires cplm_use_novel_lexical_mem=True.")
+    if getattr(config, "cplm_use_subword_morphology", False):
+        if not getattr(config, "use_cplm_head", False):
+            raise ValueError("cplm_use_subword_morphology=True requires use_cplm_head=True.")
+        if not getattr(config, "cplm_use_induction", True):
+            raise ValueError("cplm_use_subword_morphology=True requires cplm_use_induction=True.")
+        if not getattr(config, "cplm_use_uncertainty_gate", False):
+            raise ValueError("cplm_use_subword_morphology=True requires cplm_use_uncertainty_gate=True.")
+    cplm_lex_k = getattr(config, "cplm_lexical_top_k", 32)
+    if isinstance(cplm_lex_k, bool) or not isinstance(cplm_lex_k, int) or not (1 <= cplm_lex_k <= 256):
+        raise ValueError(f"cplm_lexical_top_k must be an int in [1, 256], got {cplm_lex_k!r}")
+    cplm_dim = getattr(config, "cplm_dim", 64)
+    if isinstance(cplm_dim, bool) or not isinstance(cplm_dim, int) or cplm_dim < 4 or (cplm_dim % 2) != 0:
+        raise ValueError(f"cplm_dim must be an even int >= 4, got {cplm_dim!r}")
+    cplm_tile = getattr(config, "cplm_query_tile_size", 256)
+    if isinstance(cplm_tile, bool) or not isinstance(cplm_tile, int) or cplm_tile < 1:
+        raise ValueError(f"cplm_query_tile_size must be an int >= 1, got {cplm_tile!r}")
+    for cplm_flt in ("cplm_copy_bias_offset", "cplm_sink_bias"):
+        val_f = getattr(config, cplm_flt, 0.0)
+        if isinstance(val_f, bool) or not isinstance(val_f, (int, float)) or not math.isfinite(float(val_f)):
+            raise ValueError(f"{cplm_flt} must be a finite float, got {val_f!r}")
+    if getattr(config, "use_cplm_head", False):
+        if getattr(config, "use_delta_head", False) or getattr(config, "use_span_delta", False):
+            raise ValueError("use_cplm_head=True cannot be combined with use_delta_head or use_span_delta.")
+        if has_adaptive:
+            raise ValueError("use_cplm_head=True is not supported together with the adaptive / boundary-deliberation loop.")
     hero_router = getattr(config, "use_hero_router", False)
     if not isinstance(hero_router, bool):
         raise ValueError(f"use_hero_router must be a bool, got {hero_router!r}")  # noqa: TRY004
     if hero_router and int(getattr(config, "num_experts", 1) or 1) <= 1:
         raise ValueError("use_hero_router=True requires num_experts > 1")
+    moe_dom_router = getattr(config, "moe_use_domain_posterior_router", False)
+    if not isinstance(moe_dom_router, bool):
+        raise ValueError(f"moe_use_domain_posterior_router must be a bool, got {moe_dom_router!r}")
+    moe_num_domains = getattr(config, "moe_num_domains", 3)
+    if isinstance(moe_num_domains, bool) or not isinstance(moe_num_domains, int) or moe_num_domains < 1:
+        raise ValueError(f"moe_num_domains must be an int >= 1, got {moe_num_domains!r}")
+    if moe_dom_router:
+        if int(getattr(config, "num_experts", 1) or 1) <= 1:
+            raise ValueError("moe_use_domain_posterior_router=True requires num_experts > 1")
+        if moe_num_domains < 2:
+            raise ValueError(
+                f"moe_use_domain_posterior_router=True requires moe_num_domains >= 2, got {moe_num_domains}"
+            )
+    moe_adapter_rank = getattr(config, "moe_ordinary_shared_adapter_rank", 0)
+    if isinstance(moe_adapter_rank, bool) or not isinstance(moe_adapter_rank, int) or not (0 <= moe_adapter_rank <= 256):
+        raise ValueError(
+            f"moe_ordinary_shared_adapter_rank must be an int in [0, 256], got {moe_adapter_rank!r}"
+        )
+    if moe_adapter_rank > 0 and int(getattr(config, "num_experts", 1) or 1) <= 1:
+        raise ValueError("moe_ordinary_shared_adapter_rank > 0 requires num_experts > 1")
     rb_mode = getattr(config, "router_bias_mode", "sign")
     if not isinstance(rb_mode, str) or rb_mode not in ROUTER_BIAS_MODES:
         raise ValueError(f"router_bias_mode must be one of {ROUTER_BIAS_MODES}, got {rb_mode!r}")
@@ -390,6 +514,10 @@ class OrreryConfig(PretrainedConfig):
         router_bias_update_speed: float = 0.001,
         router_bias_mode: str = "sign",
         use_hero_router: bool = False,
+        # Opt-in Wave-13 Lane 06 C3 solo-safe ordinary-dispatch routing & shared-expert adapter (default off)
+        moe_use_domain_posterior_router: bool = False,
+        moe_num_domains: int = 3,
+        moe_ordinary_shared_adapter_rank: int = 0,
         # Standard transformer & speedup hyperparameters
         max_position_embeddings: int = 2048,
         rope_theta: float = 10000.0,
@@ -409,8 +537,26 @@ class OrreryConfig(PretrainedConfig):
         intra_doc_mask: bool = False,
         attn_value_residual: bool = False,
         attn_value_residual_per_head: bool = False,
+        attn_value_residual_dynamic: bool = False,
         resid_dropout: float = 0.0,
         embed_dropout: float = 0.0,
+        # Opt-in Wave-6/7 CPLM / Bifocal Induction Pointer Head (default off; sidecar-exportable for pure GGUF)
+        use_cplm_head: bool = False,
+        cplm_dim: int = 64,
+        cplm_use_induction: bool = True,
+        cplm_use_pmi_prior: bool = False,
+        cplm_use_uncertainty_gate: bool = False,
+        cplm_use_support_tilt: bool = False,
+        cplm_use_novel_lexical_mem: bool = False,
+        cplm_use_dirichlet_backoff: bool = False,
+        cplm_use_mkn_backoff: bool = False,
+        cplm_use_skip_bigram: bool = False,
+        cplm_use_rich_lex_gate: bool = False,
+        cplm_use_subword_morphology: bool = False,
+        cplm_lexical_top_k: int = 32,
+        cplm_copy_bias_offset: float = -2.2,
+        cplm_sink_bias: float = 1.0,
+        cplm_query_tile_size: int = 256,
         # Residual-pathway options (modded-nanogpt style). All default off; each changes inference math, so a model
         # trained with one is not exportable to Qwen3 / GGUF (the exporters refuse it).
         unet_skips: bool = False,  # first-half layer outputs -> mirrored second-half layer inputs, scalar gates init 0
@@ -535,6 +681,9 @@ class OrreryConfig(PretrainedConfig):
         if use_hero_router and num_experts <= 1:
             raise ValueError("use_hero_router=True requires num_experts > 1")
         self.use_hero_router = bool(use_hero_router)
+        self.moe_use_domain_posterior_router = moe_use_domain_posterior_router
+        self.moe_num_domains = moe_num_domains
+        self.moe_ordinary_shared_adapter_rank = moe_ordinary_shared_adapter_rank
 
         self.max_position_embeddings = max_position_embeddings
         self.rope_theta = rope_theta
@@ -563,8 +712,33 @@ class OrreryConfig(PretrainedConfig):
         self.intra_doc_mask = bool(intra_doc_mask)
         self.attn_value_residual = bool(attn_value_residual)
         self.attn_value_residual_per_head = attn_value_residual_per_head
+        self.attn_value_residual_dynamic = attn_value_residual_dynamic
         self.resid_dropout = float(resid_dropout)
         self.embed_dropout = float(embed_dropout)
+        self.use_cplm_head = use_cplm_head
+        self.cplm_dim = cplm_dim
+        self.cplm_use_induction = cplm_use_induction
+        self.cplm_use_pmi_prior = cplm_use_pmi_prior
+        self.cplm_use_uncertainty_gate = cplm_use_uncertainty_gate
+        self.cplm_use_support_tilt = cplm_use_support_tilt
+        self.cplm_use_novel_lexical_mem = cplm_use_novel_lexical_mem
+        self.cplm_use_dirichlet_backoff = cplm_use_dirichlet_backoff
+        self.cplm_use_mkn_backoff = cplm_use_mkn_backoff
+        self.cplm_use_skip_bigram = cplm_use_skip_bigram
+        self.cplm_use_rich_lex_gate = cplm_use_rich_lex_gate
+        self.cplm_use_subword_morphology = cplm_use_subword_morphology
+        self.cplm_lexical_top_k = cplm_lexical_top_k
+        self.cplm_copy_bias_offset = (
+            float(cplm_copy_bias_offset)
+            if not isinstance(cplm_copy_bias_offset, bool) and isinstance(cplm_copy_bias_offset, (int, float))
+            else cplm_copy_bias_offset
+        )
+        self.cplm_sink_bias = (
+            float(cplm_sink_bias)
+            if not isinstance(cplm_sink_bias, bool) and isinstance(cplm_sink_bias, (int, float))
+            else cplm_sink_bias
+        )
+        self.cplm_query_tile_size = cplm_query_tile_size
         self.unet_skips = unet_skips
         self.smear_gate = smear_gate
         self.value_embeds = value_embeds
@@ -684,6 +858,9 @@ class OrreryConfig(PretrainedConfig):
             router_aux_loss_coef=0.0,
             router_bias_mode="sign",
             use_hero_router=False,
+            moe_use_domain_posterior_router=False,
+            moe_num_domains=3,
+            moe_ordinary_shared_adapter_rank=0,
             max_position_embeddings=int(max_position_embeddings),
             rope_theta=float(rope_theta),
             logit_softcap=0.0,
@@ -697,8 +874,14 @@ class OrreryConfig(PretrainedConfig):
             intra_doc_mask=False,
             attn_value_residual=False,
             attn_value_residual_per_head=False,
+            attn_value_residual_dynamic=False,
             resid_dropout=0.0,
             embed_dropout=0.0,
+            use_cplm_head=False,
+            cplm_use_uncertainty_gate=False,
+            cplm_use_support_tilt=False,
+            cplm_use_novel_lexical_mem=False,
+            cplm_use_dirichlet_backoff=False,
             unet_skips=False,
             smear_gate=False,
             value_embeds=0,
@@ -731,6 +914,13 @@ class OrreryConfig(PretrainedConfig):
     @property
     def has_v3_pillars(self) -> bool:
         return has_any_v3_pillar(self)
+
+    def pillar_summary(self) -> dict[str, Any]:
+        return {
+            "has_delta_pillars": bool(self.has_delta_pillars),
+            "has_v3_pillars": bool(self.has_v3_pillars),
+            "effective_depth": int(self.effective_depth()),
+        }
 
 
 OrreryConfig.register_for_auto_class()

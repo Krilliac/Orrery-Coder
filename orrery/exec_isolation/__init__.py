@@ -34,3 +34,21 @@ def isolation_counters() -> dict:
         if session is not None:
             out[key] = session.summary()
     return out
+
+
+def seccomp_policy_summary(arch: str | None = None) -> dict:
+    """Read-only summary of unconditionally denied seccomp syscalls (pure stdlib, zero spawn)."""
+    from .guest import seccomp
+
+    target = seccomp.machine_arch() if arch is None else arch
+    canonical = {"amd64": "x86_64", "arm64": "aarch64"}.get(target, target)
+    if canonical not in seccomp.ARCHES:
+        if arch is not None:
+            raise ValueError(f"Unsupported seccomp architecture: {arch!r}")
+        canonical = "x86_64"
+    actions = seccomp.denied_actions(canonical)
+    return {
+        "arch": canonical,
+        "denied_syscall_count": len(actions),
+        "enosys_syscalls": sorted(name for name, (_nr, err) in actions.items() if err == seccomp.ENOSYS),
+    }

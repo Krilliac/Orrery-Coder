@@ -62,7 +62,7 @@ import time
 import types
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PureWindowsPath
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 
 if TYPE_CHECKING:
     from orrery.family_mix import FamilySpec
@@ -117,6 +117,7 @@ from orrery.data_pipeline import (  # noqa: E402
     resolve_doc_start,
     resolve_manifest_tokenizer_dir,
     row_group_stride_order,
+    sidecar_specs_from_ast_report,
     sidecar_specs_from_manifest,
     verify_manifest,
 )
@@ -130,6 +131,7 @@ from orrery.family_mix import (  # noqa: E402
 )
 from orrery.modeling_orrery import (  # noqa: E402
     ATTENTION_BACKENDS,
+    FlexOlmoMoEFFN,
     DELTANET_BACKENDS,
     GRAD_CHECKPOINT_MODES,
     INTRA_DOC_BACKENDS,
@@ -977,6 +979,591 @@ def apply_checkpoint_mode(model: torch.nn.Module, mode: str) -> str:
     return mode
 
 
+def apply_explicit_selective_checkpoint(
+    model: torch.nn.Module,
+    *,
+    full_layers: str | None = None,
+    attn_layers: str | None = None,
+    ffn_layers: str | None = None,
+) -> list[str] | None:
+    """Parse range specs and apply disjoint full/attn-only/ffn-only activation checkpointing on ``model.model``."""
+    if full_layers is None and attn_layers is None and ffn_layers is None:
+        return None
+    from orrery.modeling_orrery import parse_layer_range_spec
+
+    full_idx = parse_layer_range_spec(full_layers, flag_name="--grad-checkpoint-layers") if full_layers is not None else []
+    attn_idx = (
+        parse_layer_range_spec(attn_layers, flag_name="--grad-checkpoint-attn-layers")
+        if attn_layers is not None
+        else []
+    )
+    ffn_idx = (
+        parse_layer_range_spec(ffn_layers, flag_name="--grad-checkpoint-ffn-layers")
+        if ffn_layers is not None
+        else []
+    )
+    inner = getattr(unwrap_model(model), "model", None)
+    setter = getattr(inner, "configure_selective_checkpointing", None)
+    if setter is None:
+        raise ValueError(
+            "Explicit selective checkpointing needs OrreryModel.configure_selective_checkpointing, "
+            "which this model does not expose."
+        )
+    return setter(full_layers=full_idx, attn_layers=attn_idx, ffn_layers=ffn_idx)
+
+
+def resolve_growth_layer_indices(
+    model: torch.nn.Module | None,
+    *,
+    resume_dir: str | Path | None = None,
+    train_layers_arg: str | None = None,
+) -> list[int]:
+    """Resolve depth-upcycle growth trunk indices from config, ``growth.json``, or ``--train-layers``."""
+    cfg = getattr(unwrap_model(model), "config", None) if model is not None else None
+    cfg_growth = getattr(cfg, "growth_layer_indices", None)
+    if cfg_growth is not None:
+        if not isinstance(cfg_growth, (list, tuple)) or not cfg_growth:
+            raise ValueError(f"config.growth_layer_indices must be a non-empty list of ints, got {cfg_growth!r}")
+        out_cfg: list[int] = []
+        for entry in cfg_growth:
+            if isinstance(entry, bool) or not isinstance(entry, int) or entry < 0:
+                raise ValueError(f"Invalid config.growth_layer_indices entry: {entry!r}")
+            out_cfg.append(entry)
+        return out_cfg
+    if resume_dir is not None:
+        from orrery.cplm_lexical import _assert_no_symlink_or_reparse_chain
+
+        base_dir = Path(resume_dir)
+        growth_path = base_dir / "growth.json"
+        if growth_path.exists() or growth_path.is_symlink():
+            _assert_no_symlink_or_reparse_chain(growth_path, label="growth.json")
+            rbase = os.path.normcase(os.path.realpath(str(base_dir)))
+            rpfx = rbase if rbase.endswith(os.sep) else rbase + os.sep
+            gp = os.path.normcase(os.path.realpath(str(growth_path)))
+            if not gp.startswith(rpfx) or os.path.dirname(gp) != rbase:
+                raise ValueError(f"growth.json resolves outside resume directory {rbase}: {growth_path}")
+            if not growth_path.is_file():
+                raise ValueError(f"growth.json is not a regular file: {growth_path}")
+            if int(growth_path.stat().st_size) > 16 * 1024 * 1024:
+                raise ValueError(f"growth.json exceeds 16 MiB cap: {growth_path}")
+            growth_meta = json.loads(growth_path.read_text(encoding="utf-8"))
+            if not isinstance(growth_meta, dict):
+                raise ValueError(f"{growth_path} root must be a JSON object, got {type(growth_meta).__name__}")
+            inserted = growth_meta.get("inserted_layer_indices")
+            if not isinstance(inserted, list) or not inserted:
+                raise ValueError(
+                    f"{growth_path} does not declare non-empty inserted_layer_indices (got {inserted!r})"
+                )
+            out_json: list[int] = []
+            for entry in inserted:
+                if isinstance(entry, bool) or not isinstance(entry, int) or entry < 0:
+                    raise ValueError(
+                        f"{growth_path} inserted_layer_indices must contain non-negative integers, got {entry!r}"
+                    )
+                out_json.append(entry)
+            return out_json
+    if train_layers_arg is not None:
+        tl_raw = str(train_layers_arg).strip()
+        if tl_raw and tl_raw.lower() != "growth":
+            out_cli: list[int] = []
+            for part in tl_raw.split(","):
+                p = part.strip()
+                if not p or not (p.isascii() and p.isdigit()) or len(p) > 6:
+                    raise ValueError(f"--train-layers contains invalid layer index {part!r}")
+                out_cli.append(int(p))
+            if out_cli:
+                return out_cli
+    raise ValueError(
+        "S3 differential donor-LR schedule requires growth layer indices from "
+        "config.growth_layer_indices, <resume>/growth.json['inserted_layer_indices'], "
+        "or an explicit comma-separated --train-layers list."
+    )
+
+
+def _is_growth_trunk_param_name(name: str, growth_indices: frozenset[int]) -> bool:
+    clean = name.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
+    if clean.startswith("model.trunk."):
+        rest = clean[len("model.trunk.") :]
+    elif clean.startswith("trunk."):
+        rest = clean[len("trunk.") :]
+    else:
+        return False
+    dot = rest.find(".")
+    if dot <= 0:
+        return False
+    idx_s = rest[:dot]
+    return idx_s.isascii() and idx_s.isdigit() and int(idx_s) in growth_indices
+
+
+def split_growth_router_rows(model, growth_indices):
+    """Produce stable, disjoint optimizer leaves after device placement.
+
+    The model keeps its original Parameters for autograd, clipping, and serialization.
+    The two views share storage with them and survive the optimizer rebuild at thaw.
+    """
+    rows = {}
+    growth = frozenset(growth_indices)
+    for name, block in unwrap_model(model).named_modules():
+        if not isinstance(block, FlexOlmoMoEFFN) or not block.append_mode:
+            continue
+        if _is_growth_trunk_param_name(name, growth):
+            continue
+        for full in (block.router.weight, block.hero_alpha, block.router_logit_bias,
+                     block.router_domain_bias.weight if block.router_domain_bias is not None else None):
+            if full is None:
+                continue
+            base = block.append_base
+            if not full.requires_grad or not (0 < base < full.shape[0] == block.num_experts):
+                raise ValueError(f"Invalid split router in {name}")
+            rows[full] = (torch.nn.Parameter(full.detach()[:base]), torch.nn.Parameter(full.detach()[base:]))
+    return rows
+
+
+def rehearsal_expert(
+    step: int,
+    base: int,
+    width: int,
+    every: int,
+    *,
+    phase1_every: int = 0,
+    switch_step: int = 0,
+) -> int:
+    """Round-robin domains, reserving every Nth visit per domain for its original.
+
+    Optional two-phase annealing (proven by the 24-trial J3 A/B): use ``phase1_every``
+    (e.g. 2 = 50%) while ``step < switch_step``, then ``every`` (e.g. 5 = 20%) thereafter.
+    """
+    eff_every = phase1_every if (phase1_every > 0 and switch_step > 0 and step < switch_step) else every
+    visit, domain = divmod(step, base)
+    if (visit + 1) % eff_every == 0:
+        return domain
+    branches = range(base + domain, width, base)
+    return branches[(visit - visit // eff_every) % len(branches)]
+
+
+class SpecialistRehearsal:
+    """One extra supervised sequence per microbatch, with no extra loader cursor."""
+
+    def __init__(self, model, weight, every, *, phase1_every: int = 0, switch_step: int = 0):
+        self.blocks = [m for m in unwrap_model(model).modules()
+                       if isinstance(m, FlexOlmoMoEFFN) and m.num_experts > 1]
+        if not self.blocks or every < 2 or not math.isfinite(weight) or weight <= 0:
+            raise ValueError("Invalid specialist rehearsal configuration")
+        if phase1_every != 0 and phase1_every < 2:
+            raise ValueError("phase1_every must be 0 (disabled) or >= 2")
+        if switch_step < 0:
+            raise ValueError("switch_step must be >= 0")
+        self.weight, self.every = weight, every
+        self.phase1_every, self.switch_step = int(phase1_every), int(switch_step)
+        self.base, self.width = self.blocks[0].append_base, self.blocks[0].num_experts
+        if not (0 < self.base <= self.width // 2) or any(
+            not m.append_mode or m.top_k != 1 or (m.append_base, m.num_experts) != (self.base, self.width)
+            or (m.domain_posterior_proj is not None and m.moe_num_domains != self.base)
+            or m._active_branch_expert is not None for m in self.blocks
+        ):
+            raise ValueError("Rehearsal needs ordinary top-1 warm append with a new expert per original domain")
+
+    def mixed_forward(self, model, x, y, step, *, split_block_at: int | None = None):
+        expert = rehearsal_expert(
+            step,
+            self.base,
+            self.width,
+            self.every,
+            phase1_every=self.phase1_every,
+            switch_step=self.switch_step,
+        )
+        domain = expert % self.base
+        valid = y[:, 1:] != -100
+        # For plain donors prefer domain-interleaved rows. For C3 use the
+        # best-matching window, scored on supervised contexts of the first FFN.
+        scores = (torch.arange(x.shape[0], device=x.device) == domain % x.shape[0]).float()
+        first = self.blocks[0]
+        fwd_kwargs = {"split_block_at": split_block_at} if split_block_at is not None else {}
+        if first.domain_posterior_proj is not None:
+            @torch.no_grad()
+            def score(block, inputs):
+                nonlocal scores
+                proj = block.domain_posterior_proj
+                h = inputs[0][:, :-1].float()
+                dp_bias = proj.bias.float() if proj.bias is not None else None
+                q = torch.nn.functional.linear(h, proj.weight.float(), dp_bias).float().softmax(-1)
+                scores = (q[..., domain] * valid).sum(-1) / valid.sum(-1).clamp_min(1)
+
+            with first.register_forward_pre_hook(score):
+                out = model(input_ids=x, labels=y, **fwd_kwargs)
+        else:
+            out = model(input_ids=x, labels=y, **fwd_kwargs)
+        index = scores.masked_fill(~valid.any(-1), -1.0).argmax().reshape(1)
+        return out, (expert, x.index_select(0, index), y.index_select(0, index))
+
+    @contextlib.contextmanager
+    def force(self, expert):
+        routes = [(m, m._active_branch_expert, m._force_active_branch_weight,
+                   getattr(m, "_forced_rehearsal", False)) for m in self.blocks]
+        try:
+            for m in self.blocks:
+                m._active_branch_expert = expert
+                m._force_active_branch_weight = 1.0
+                m._forced_rehearsal = True
+            yield
+        finally:
+            for m, active, scale, forced in routes:
+                m._active_branch_expert = active
+                m._force_active_branch_weight = scale
+                m._forced_rehearsal = forced
+
+    def backward(self, model, sub_batch, micro_weight, autocast, *, split_block_at: int | None = None):
+        expert, x, y = sub_batch
+        fwd_kwargs = {"split_block_at": split_block_at} if split_block_at is not None else {}
+        # Finish ordinary backward first. Keep the override through forced
+        # backward so activation-checkpoint recomputation sees the same branch.
+        with self.force(expert):
+            with autocast:
+                out = model(input_ids=x, labels=y, return_pure_ce=True, **fwd_kwargs)
+                loss = out.ce_loss * self.weight * micro_weight
+            loss.backward()
+        return loss.detach()
+
+
+def classify_growth_donor_params(
+    model: torch.nn.Module,
+    growth_indices: Collection[int],
+) -> tuple[set[int], set[int]]:
+    """Partition parameters by layer, appended branch and live ordinary-only controls.
+
+    Tied parameters are assigned once (donor takes precedence if referenced outside growth layers,
+    e.g., ``embed_tokens.weight`` / ``lm_head.weight``).
+    """
+    growth_set = frozenset(int(i) for i in growth_indices)
+    if not growth_set:
+        raise ValueError("growth_indices must be non-empty for S3 donor/growth classification")
+    base_model = unwrap_model(model)
+    appended = set()
+    for m in base_model.modules():
+        if isinstance(m, FlexOlmoMoEFFN) and m.append_mode:
+            appended.update(id(p) for expert in list(m.experts)[m.append_base:] for p in expert.parameters())
+            # Whole router leaves are replaced with optimizer views in copied layers.
+            appended.update(id(p) for p in (m.router.weight, m.hero_alpha, m.router_logit_bias,
+                                            m.router_log_temp) if p is not None)
+            for sub in (m.router_domain_bias, m.ordinary_adapter_u, m.ordinary_adapter_v):
+                if sub is not None:
+                    appended.update(id(p) for p in sub.parameters())
+    growth_ids: set[int] = set()
+    donor_ids: set[int] = set()
+    for name, param in base_model.named_parameters():
+        pid = id(param)
+        if ".domain_posterior_proj." in name:
+            # Fitted predictors are never thawed, including post-W resume.
+            if param.requires_grad:
+                raise ValueError("S3 expects frozen domain predictors")
+            continue
+        if pid in appended or _is_growth_trunk_param_name(name, growth_set):
+            if pid not in donor_ids:
+                growth_ids.add(pid)
+        else:
+            growth_ids.discard(pid)
+            donor_ids.add(pid)
+    return growth_ids, donor_ids
+
+
+def freeze_donor_params_for_growth_warmup(
+    model: torch.nn.Module,
+    donor_param_ids: Collection[int],
+) -> list[torch.nn.Parameter]:
+    """Freeze currently trainable donor parameters for S3 growth warmup; return list to unfreeze later."""
+    donor_set = frozenset(donor_param_ids)
+    frozen: list[torch.nn.Parameter] = []
+    seen: set[int] = set()
+    for p in unwrap_model(model).parameters():
+        pid = id(p)
+        if pid in donor_set and pid not in seen and p.requires_grad:
+            seen.add(pid)
+            p.requires_grad_(False)
+            frozen.append(p)
+    return frozen
+
+
+def _snapshot_optimizer_state_by_param_id(optimizer: Any) -> tuple[dict[int, dict[str, Any]], dict[Any, Any], Any]:
+    state_map: dict[int, dict[str, Any]] = {}
+    sr_gens: dict[Any, Any] = {}
+    sr_triton_counter = getattr(optimizer, "_sr_triton_counter", None)
+    if hasattr(optimizer, "core_optimizer") or hasattr(optimizer, "engram_optimizer"):
+        for sub_name in ("core_optimizer", "engram_optimizer"):
+            sub = getattr(optimizer, sub_name, None)
+            if sub is not None and hasattr(sub, "state"):
+                for p, st in sub.state.items():
+                    if st:
+                        state_map[id(p)] = dict(st)
+    elif hasattr(optimizer, "state"):
+        for p, st in optimizer.state.items():
+            if st:
+                state_map[id(p)] = dict(st)
+    if getattr(optimizer, "_sr_generators", None):
+        sr_gens = dict(optimizer._sr_generators)
+    return state_map, sr_gens, sr_triton_counter
+
+
+def _restore_optimizer_state_by_param_id(
+    optimizer: Any,
+    state_map: Mapping[int, dict[str, Any]],
+    sr_gens: Mapping[Any, Any],
+    sr_triton_counter: Any = None,
+) -> int:
+    restored = 0
+    if hasattr(optimizer, "core_optimizer") or hasattr(optimizer, "engram_optimizer"):
+        for sub_name in ("core_optimizer", "engram_optimizer"):
+            sub = getattr(optimizer, sub_name, None)
+            if sub is None:
+                continue
+            for grp in sub.param_groups:
+                for p in grp["params"]:
+                    st = state_map.get(id(p))
+                    if st is not None:
+                        sub.state[p] = dict(st)
+                        restored += 1
+    else:
+        for grp in optimizer.param_groups:
+            for p in grp["params"]:
+                st = state_map.get(id(p))
+                if st is not None:
+                    optimizer.state[p] = dict(st)
+                    restored += 1
+    if sr_gens and hasattr(optimizer, "_sr_generators"):
+        optimizer._sr_generators.update(sr_gens)
+    if sr_triton_counter is not None and hasattr(optimizer, "_sr_triton_counter"):
+        optimizer._sr_triton_counter = sr_triton_counter
+    return restored
+
+
+def peek_s3_resume_unfrozen(
+    resume_file: Path | None,
+    *,
+    growth_warmup_steps: int,
+    trust_legacy_pickle: bool = False,
+) -> bool | None:
+    """Inspect a resume state (CPU, ``mmap=False``) to determine whether S3 donor params are already unfrozen.
+
+    Returns ``True`` if post-unfreeze, ``False`` if still in growth warmup, or ``None`` if no resume state.
+    Uses ``extra["s3_donor_unfrozen"]`` when present; falls back to ``step > growth_warmup_steps`` when absent
+    (distinguishing end-of-step ``W-1`` pre-unfreeze from mid-step ``W`` post-unfreeze whenever recorded).
+    """
+    if resume_file is None or growth_warmup_steps <= 0:
+        return None
+    from orrery.checkpointing import load_state_file
+
+    raw = load_state_file(
+        resume_file,
+        map_location="cpu",
+        mmap=False,
+        trust_legacy_pickle=trust_legacy_pickle,
+    )
+    if not isinstance(raw, dict):
+        return None
+    extra = raw.get("extra")
+    if isinstance(extra, dict) and "s3_donor_unfrozen" in extra:
+        return bool(extra["s3_donor_unfrozen"])
+    saved_step = int(raw.get("step", 0))
+    return saved_step > int(growth_warmup_steps)
+
+
+def validate_warm_append_ramp(
+    ramp_steps: int,
+    *,
+    warm_append_mode: str | None,
+    warm_append_progress: float,
+    train_expert: int | None,
+) -> None:
+    """Validate ``--append-ramp-steps`` against the model's warm-append state and routing mode."""
+    if ramp_steps < 0 or (ramp_steps and (not warm_append_mode or train_expert is not None)):
+        raise ValueError("--append-ramp-steps needs a warm append and ordinary routing")
+    if warm_append_mode and warm_append_progress < 1.0 and not ramp_steps and train_expert is None:
+        raise ValueError("Set --append-ramp-steps to open appended experts")
+
+
+def resolve_warm_append_origin(
+    *,
+    start_step: int,
+    ramp_steps: int,
+    saved_progress: float,
+    resumed_extra: dict[str, Any] | None = None,
+) -> tuple[int, float, int]:
+    """Return ``(origin_step, origin_progress, denom_steps)`` without double-counting on resume."""
+    if (
+        isinstance(resumed_extra, dict)
+        and "warm_append_origin_step" in resumed_extra
+        and "warm_append_origin_progress" in resumed_extra
+    ):
+        origin_step = int(resumed_extra["warm_append_origin_step"])
+        origin_progress = float(resumed_extra["warm_append_origin_progress"])
+        raw_denom = resumed_extra.get("warm_append_origin_denom")
+        if raw_denom is not None:
+            if isinstance(raw_denom, bool) or not isinstance(raw_denom, int):
+                raise ValueError(f"warm_append_origin_denom must be an integer >= 1, got {raw_denom!r}")
+            denom = raw_denom
+            if denom <= 0:
+                raise ValueError(f"warm_append_origin_denom must be >= 1, got {denom}")
+        elif origin_step > 0:
+            # Backward compatibility for pre-fix states written by a resume from a legacy state
+            # that omitted warm_append_origin_denom: preserve the shortened remaining denominator.
+            denom = max(1, int(ramp_steps) - origin_step) if int(ramp_steps) > origin_step else 1
+        else:
+            denom = max(1, int(ramp_steps))
+        return origin_step, origin_progress, denom
+    if start_step > 0:
+        # Legacy .pt state without origin metadata: continue smoothly from start_step / saved_progress.
+        denom = max(1, int(ramp_steps) - int(start_step)) if int(ramp_steps) > int(start_step) else 1
+        return int(start_step), float(saved_progress), denom
+    return 0, float(saved_progress), max(1, int(ramp_steps))
+
+
+def compute_warm_append_progress(
+    completed_steps: int,
+    *,
+    ramp_steps: int,
+    origin_step: int = 0,
+    origin_progress: float = 0.0,
+) -> float:
+    """Compute bounded warm-append progress ``p in [0.0, 1.0]`` from ``origin_step``/``origin_progress``."""
+    if ramp_steps <= 0:
+        raise ValueError(f"ramp_steps must be > 0, got {ramp_steps}")
+    if not (math.isfinite(origin_progress) and 0.0 <= origin_progress <= 1.0):
+        raise ValueError(f"origin_progress must be finite and in [0, 1], got {origin_progress!r}")
+    elapsed = max(0, int(completed_steps) - int(origin_step))
+    frac = min(1.0, elapsed / float(ramp_steps))
+    return min(1.0, origin_progress + (1.0 - origin_progress) * frac)
+
+
+def unfreeze_donor_and_rebuild_optimizer(
+    model: torch.nn.Module,
+    optimizer: Any,
+    *,
+    frozen_donor_params: Sequence[torch.nn.Parameter],
+    donor_param_ids: Collection[int],
+    donor_lr_mult: float,
+    build_optimizer_fn: Callable[..., Any],
+) -> tuple[Any, list[float], list[float], list[torch.nn.Parameter], set[int], int]:
+    """End S3 growth warmup: unfreeze donor params, rebuild optimizer with ``donor_lr_mult``, preserve growth state."""
+    state_map, sr_gens, sr_triton_counter = _snapshot_optimizer_state_by_param_id(optimizer)
+    for p in frozen_donor_params:
+        p.requires_grad_(True)
+    new_opt = build_optimizer_fn(donor_param_ids=donor_param_ids, donor_lr_mult=donor_lr_mult)
+    restored = _restore_optimizer_state_by_param_id(new_opt, state_map, sr_gens, sr_triton_counter)
+    new_clip_params = core_parameters(model)
+    new_clip_ids = {id(p) for p in new_clip_params}
+    new_base_lrs = [g["lr"] for g in new_opt.param_groups]
+    new_base_wds = [g["weight_decay"] for g in new_opt.param_groups]
+    return new_opt, new_base_lrs, new_base_wds, new_clip_params, new_clip_ids, restored
+
+
+def _compute_lexical_train_refs(
+    args: argparse.Namespace,
+    *,
+    manifest_info: dict[str, Any] | None,
+    family_specs: Sequence[Any],
+    family_manifests: dict[str, dict[str, Any]],
+    resume_file: Path | None,
+    ddp_active: bool,
+) -> tuple[list[Path], list[Path], list[tuple[Path, int, int]]]:
+    """Collect train/val shard refs and sound bounded train slice ranges for CPLM lexical disjointness checks."""
+
+    def _safe_lex_ref_shard(root_dir: Path, raw_name: Any) -> Path:
+        if (
+            not isinstance(raw_name, str)
+            or not raw_name
+            or "\x00" in raw_name
+            or "/" in raw_name
+            or "\\" in raw_name
+            or ":" in raw_name
+            or raw_name in (".", "..")
+        ):
+            raise ValueError(f"Unsafe shard filename in data manifest: {raw_name!r}")
+        root_base = os.path.realpath(str(root_dir))
+        prefix = root_base if root_base.endswith(os.sep) else root_base + os.sep
+        resolved_str = os.path.realpath(os.path.join(root_base, raw_name))
+        if not resolved_str.startswith(prefix) or os.path.dirname(resolved_str) != root_base:
+            raise ValueError(f"Manifest shard {raw_name!r} resolves outside data dir {root_base}")
+        return Path(resolved_str)
+
+    train_ref_shards: list[Path] = []
+    val_ref_shards: list[Path] = []
+    train_slice_bounds: list[tuple[Path, int, int]] = []
+    if family_specs:
+        for f_spec in family_specs:
+            f_man = family_manifests[f_spec.name]
+            for s_info in manifest_train_shards(f_man):
+                if isinstance(s_info, dict) and isinstance(s_info.get("filename"), str):
+                    train_ref_shards.append(_safe_lex_ref_shard(f_spec.data_dir, s_info["filename"]))
+            _val_info = (f_man.get("shards") or {}).get("val")
+            if isinstance(_val_info, dict) and isinstance(_val_info.get("filename"), str):
+                val_ref_shards.append(_safe_lex_ref_shard(f_spec.data_dir, _val_info["filename"]))
+    elif manifest_info is not None and args.data_dir is not None:
+        _dd = Path(args.data_dir)
+        _t_shards: list[Path] = []
+        for s_info in manifest_train_shards(manifest_info):
+            if isinstance(s_info, dict) and isinstance(s_info.get("filename"), str):
+                _t_shards.append(_safe_lex_ref_shard(_dd, s_info["filename"]))
+        train_ref_shards.extend(_t_shards)
+        _val_info = (manifest_info.get("shards") or {}).get("val")
+        if isinstance(_val_info, dict) and isinstance(_val_info.get("filename"), str):
+            val_ref_shards.append(_safe_lex_ref_shard(_dd, _val_info["filename"]))
+        # Only bound [0, planned_toks) when single-process sequential concat with zero wrap/shuffle/resume.
+        _can_bound = (
+            resume_file is None
+            and not ddp_active
+            and int(getattr(args, "world_size", 1)) == 1
+            and str(getattr(args, "pack_mode", "concat")) == "concat"
+            and not bool(getattr(args, "randomize_data_order", False))
+            and not bool(getattr(args, "doc_shuffle", False))
+            and not bool(getattr(args, "allow_epochs", False))
+        )
+        _planned_toks = int(args.steps) * int(args.batch_size) * int(args.grad_accum) * int(args.seq_len)
+        if _can_bound and len(_t_shards) == 1 and _planned_toks > 0:
+            train_slice_bounds.append((_t_shards[0], 0, _planned_toks))
+    return train_ref_shards, val_ref_shards, train_slice_bounds
+
+
+def _stream_shard_unigram_counts(
+    shard_paths: list[Path],
+    vocab_size: int,
+    *,
+    weights: list[float] | None = None,
+    max_tokens_per_shard: int = 16_777_216,
+) -> tuple[torch.Tensor, int]:
+    """Stream uint16 token counts from train shard `.bin` files in 4 MiB slabs (zero `mmap`)."""
+    import numpy as np  # train_lm does not import numpy at module level
+
+    acc = np.zeros(int(vocab_size), dtype=np.float64)
+    total_tokens = 0
+    chunk_bytes = 4 * 1024 * 1024  # 2M uint16 tokens per read
+    eff_weights = weights if weights is not None else [1.0] * len(shard_paths)
+    for sp, w in zip(shard_paths, eff_weights, strict=True):
+        if not sp.is_file():
+            continue
+        rem_tokens = max(1, int(max_tokens_per_shard))
+        local_counts = np.zeros(int(vocab_size), dtype=np.int64)
+        local_seen = 0
+        with sp.open("rb") as fh:
+            while rem_tokens > 0:
+                want_bytes = min(chunk_bytes, rem_tokens * 2)
+                raw = fh.read(want_bytes)
+                if not raw:
+                    break
+                even_len = len(raw) & ~1
+                if even_len <= 0:
+                    break
+                arr = np.frombuffer(memoryview(raw)[:even_len], dtype=np.dtype("<u2"))
+                if arr.size == 0:
+                    break
+                bc = np.bincount(arr, minlength=int(vocab_size))
+                local_counts += bc[: int(vocab_size)]
+                local_seen += int(arr.size)
+                rem_tokens -= int(arr.size)
+        if local_seen > 0:
+            acc += float(w) * local_counts.astype(np.float64)
+            total_tokens += local_seen
+    return torch.from_numpy(acc.astype(np.float32)), total_tokens
+
+
 def _load_moe_branch_preserve_inactive_dtype(
     resume_dir: Path,
     active_expert_idx: int | None,
@@ -991,6 +1578,7 @@ def _load_moe_branch_preserve_inactive_dtype(
     """
     from safetensors import safe_open
     from orrery.configuration_orrery import OrreryConfig
+    from orrery.cplm_lexical import _assert_no_symlink_or_reparse_chain
     from orrery.modeling_orrery import (
         _checkpoint_dir_has_fused_keys,
         _dir_weights_sha256,
@@ -998,6 +1586,11 @@ def _load_moe_branch_preserve_inactive_dtype(
     )
     from orrery.stream_grow_coder import _should_keep_fp32
 
+    import stat as _stat
+
+    _assert_no_symlink_or_reparse_chain(resume_dir, label="selective resume directory")
+    rbase = os.path.normcase(os.path.realpath(str(resume_dir)))
+    rpfx = rbase if rbase.endswith(os.sep) else rbase + os.sep
     cfg_local = OrreryConfig.from_pretrained(resume_dir, local_files_only=True)
     if _checkpoint_dir_has_fused_keys(resume_dir):
         return OrreryForCausalLM.from_pretrained(resume_dir, dtype=torch.float32)
@@ -1010,11 +1603,68 @@ def _load_moe_branch_preserve_inactive_dtype(
             )
     index_path = resume_dir / "model.safetensors.index.json"
     single_st = resume_dir / "model.safetensors"
+    _assert_no_symlink_or_reparse_chain(index_path, label="selective resume index")
+    _assert_no_symlink_or_reparse_chain(single_st, label="selective resume shard")
+
+    def _validate_and_confine_shard(sname_raw: Any) -> tuple[str, str]:
+        if (
+            not isinstance(sname_raw, str)
+            or not sname_raw
+            or "\x00" in sname_raw
+            or "/" in sname_raw
+            or "\\" in sname_raw
+            or ":" in sname_raw
+            or sname_raw in (".", "..")
+        ):
+            raise ValueError(f"Rejected unsafe shard path in selective resume weight_map: {sname_raw!r}")
+        joined = resume_dir / sname_raw
+        _assert_no_symlink_or_reparse_chain(joined, label="selective resume shard")
+        real_shard = os.path.normcase(os.path.realpath(str(joined)))
+        if not real_shard.startswith(rpfx) or os.path.dirname(real_shard) != rbase:
+            raise ValueError(f"Selective resume shard {sname_raw!r} resolves outside {rbase}")
+        return sname_raw, real_shard
+
+    resolved_shards: list[tuple[str, str]]
     if index_path.is_file():
-        wm = json.loads(index_path.read_text(encoding="utf-8"))["weight_map"]
-        shards = sorted(set(wm.values()))
+        idx_real = os.path.normcase(os.path.realpath(str(index_path)))
+        if not idx_real.startswith(rpfx) or os.path.dirname(idx_real) != rbase:
+            raise ValueError(f"Selective resume index resolves outside {rbase}")
+        idx_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        idx_fd = os.open(idx_real, idx_flags)
+        try:
+            if not _stat.S_ISREG(os.fstat(idx_fd).st_mode):
+                raise ValueError(f"Selective resume index is not a regular file: {index_path}")
+            with os.fdopen(idx_fd, "rb", closefd=False) as idx_fh:
+                idx_bytes = idx_fh.read(16 * 1024 * 1024 + 1)
+        finally:
+            os.close(idx_fd)
+        if len(idx_bytes) > 16 * 1024 * 1024:
+            raise ValueError(f"Selective resume index exceeds 16 MiB cap: {index_path}")
+        idx_obj = json.loads(idx_bytes.decode("utf-8"))
+        wm = idx_obj.get("weight_map") if isinstance(idx_obj, dict) else None
+        if not isinstance(wm, dict) or not wm:
+            raise ValueError(f"Invalid or empty weight_map in {index_path}")
+        validated_names: set[str] = set()
+        for k_wm, v_wm in wm.items():
+            if not isinstance(k_wm, str):
+                raise ValueError(f"Invalid non-string weight_map key in {index_path}: {k_wm!r}")
+            if not isinstance(v_wm, str):
+                raise ValueError(f"Invalid non-string shard name in weight_map for {k_wm!r}: {v_wm!r}")
+            validated_names.add(v_wm)
+        norm_seen: dict[str, str] = {}
+        resolved_shards = []
+        for sname_raw in sorted(validated_names):
+            sname, real_shard = _validate_and_confine_shard(sname_raw)
+            snorm = os.path.normcase(sname)
+            if snorm in norm_seen and norm_seen[snorm] != sname:
+                raise ValueError(
+                    f"Case-colliding shard names in selective resume weight_map: {norm_seen[snorm]!r} vs {sname!r}"
+                )
+            norm_seen[snorm] = sname
+            resolved_shards.append((sname, real_shard))
     elif single_st.is_file():
-        wm, shards = None, ["model.safetensors"]
+        wm = None
+        resolved_shards = [_validate_and_confine_shard("model.safetensors")]
     else:
         return OrreryForCausalLM.from_pretrained(resume_dir, dtype=torch.float32)
 
@@ -1029,16 +1679,29 @@ def _load_moe_branch_preserve_inactive_dtype(
         parent = loaded_model.get_submodule(parent_name) if parent_name else loaded_model
         buffer_persistent[b_name] = leaf not in getattr(parent, "_non_persistent_buffers_set", set())
 
+    _LEX_DYNAMIC_KEYS = frozenset({
+        "cplm_head.lex_uni_keys",
+        "cplm_head.lex_uni_ids",
+        "cplm_head.lex_uni_cnts",
+        "cplm_head.lex_bi_keys",
+        "cplm_head.lex_bi_ids",
+        "cplm_head.lex_bi_cnts",
+    })
+    _lex_group_rows: dict[str, int] = {}
     loaded_keys: set[str] = set()
-    for shard_name in shards:
-        with safe_open(str(resume_dir / shard_name), framework="pt", device="cpu") as f:
+    for shard_name, shard_real in resolved_shards:
+        # Inline realpath confinement barrier directly before safe_open for CodeQL taint hygiene.
+        confined_shard = os.path.normcase(os.path.realpath(shard_real))
+        if not confined_shard.startswith(rpfx) or os.path.dirname(confined_shard) != rbase:
+            raise ValueError(f"Selective resume shard {shard_name!r} resolves outside {rbase}")
+        with safe_open(confined_shard, framework="pt", device="cpu", backend="pread") as f:
             for raw_key in f.keys():
                 if wm is not None:
                     if raw_key not in wm:
                         raise ValueError(
                             f"Unmapped tensor key {raw_key!r} in shard {shard_name!r} (absent from weight_map)"
                         )
-                    if wm[raw_key] != shard_name:
+                    if os.path.normcase(wm[raw_key]) != os.path.normcase(shard_name):
                         continue
                 if raw_key in params:
                     expected_tensor = params[raw_key]
@@ -1049,7 +1712,25 @@ def _load_moe_branch_preserve_inactive_dtype(
                 else:
                     raise ValueError(f"Unexpected checkpoint tensor key during selective MoE load: {raw_key!r}")
                 t = f.get_tensor(raw_key)
-                if tuple(t.shape) != tuple(expected_tensor.shape):
+                if raw_key in _LEX_DYNAMIC_KEYS:
+                    if (
+                        t.ndim != expected_tensor.ndim
+                        or t.shape[1:] != expected_tensor.shape[1:]
+                        or t.dtype != expected_tensor.dtype
+                    ):
+                        raise ValueError(
+                            f"Incompatible lexical buffer {raw_key!r}: checkpoint shape={tuple(t.shape)} dtype={t.dtype} "
+                            f"vs model shape={tuple(expected_tensor.shape)} dtype={expected_tensor.dtype}"
+                        )
+                    grp = "uni" if raw_key.startswith("cplm_head.lex_uni_") else "bi"
+                    prev_m = _lex_group_rows.get(grp)
+                    cur_m = int(t.shape[0])
+                    if prev_m is not None and prev_m != cur_m:
+                        raise ValueError(
+                            f"Inconsistent row count for CPLM lexical {grp} buffers: {raw_key!r} has {cur_m} rows, expected {prev_m}"
+                        )
+                    _lex_group_rows[grp] = cur_m
+                elif tuple(t.shape) != tuple(expected_tensor.shape):
                     raise ValueError(
                         f"Shape mismatch for {raw_key!r}: checkpoint {tuple(t.shape)} vs model {tuple(expected_tensor.shape)}"
                     )
@@ -1203,25 +1884,29 @@ def place_model_on_device(
     engram_mode: str,
 ) -> OrreryForCausalLM:
     """Move model to `device` with ZERO GPU round-trip for CPU Engram AND inactive FlexOlmo experts."""
-    if device.type == "cpu":
-        return model.to(device)
     raw = unwrap_model(model)
     inner = getattr(raw, "model", raw)
     engram = getattr(inner, "engram", None)
     saved_engram_table = None
-    if engram_mode == "cpu" and engram is not None and getattr(engram, "table", None) is not None:
+    if device.type != "cpu" and engram_mode == "cpu" and engram is not None and getattr(engram, "table", None) is not None:
         saved_engram_table = engram.table
         engram.table = None
 
-    # Detach inactive FlexOlmo sibling experts so they stay in CPU RAM (zero GPU VRAM allocation!)
+    # Detach inactive FlexOlmo sibling experts so they stay on CPU RAM (or meta) across all device moves!
     detached_experts: list[tuple[Any, int, Any]] = []
     for mod in raw.modules():
         active_idx = getattr(mod, "_active_branch_expert", None)
+        unloaded = bool(getattr(mod, "_unloaded_inactive_experts", False))
         if active_idx is not None and hasattr(mod, "experts"):
+            if device.type == "cpu" and not unloaded:
+                continue
             for j in range(len(mod.experts)):
                 if j != active_idx:
                     detached_experts.append((mod.experts, j, mod.experts[j]))
                     mod.experts._modules[str(j)] = None
+
+    if device.type == "cpu" and not detached_experts:
+        return model.to(device)
 
     try:
         model.to(device)
@@ -2217,8 +2902,11 @@ def evaluate_val(
     mtp_disabled = False
     use_cpu_bf16 = device.type == "cpu" and any(p.dtype == torch.bfloat16 for p in raw_model.parameters())
     split_state = ValBlobSplit(blob_opener) if isinstance(blob_opener, torch.Tensor) else blob_opener
-    if split_state is not None and split_state.unavailable is None and getattr(raw_model, "delta_head", None) is not None:
-        split_state.unavailable = "the model has a delta/span head, whose logits are not the plain LM-head logits"
+    if split_state is not None and split_state.unavailable is None and (
+        getattr(raw_model, "delta_head", None) is not None
+        or getattr(raw_model, "cplm_head", None) is not None
+    ):
+        split_state.unavailable = "the model has a delta/span or CPLM pointer head, whose logits are not the plain LM-head logits"
     split_sums: list[torch.Tensor] | None = None
     split_opener: torch.Tensor | None = None
     split_softcap = float(getattr(getattr(raw_model, "config", None), "logit_softcap", 0.0))
@@ -2880,20 +3568,26 @@ def package_hf_release(
     # Unwrap both top-level and per-block torch.compile wrappers so safetensors keys are 100% clean
     raw_model = unwrap_compiled_blocks(model)
     if any(p.device.type == "privateuseone" for p in raw_model.parameters()):
-        # Transformers inspects storage addresses for safetensors, which DirectML tensors hide.
-        # Preserve each Parameter/buffer alias while copying the export to ordinary CPU storage.
-        state = raw_model.state_dict()
-        aliases = {name: id(value) for name, value in raw_model.named_parameters(remove_duplicate=False)}
-        aliases.update({name: id(value) for name, value in raw_model.named_buffers(remove_duplicate=False)})
-        copied: dict[int, torch.Tensor] = {}
-        for name, value in state.items():
-            alias = aliases.get(name, id(value))
-            if alias not in copied:
-                copied[alias] = value.detach().cpu()
-            state[name] = copied[alias]
-        if any(getattr(m, "fused_projections", False) for m in raw_model.modules()):
-            state = unfuse_projection_state_dict(state, raw_model.config)
-        raw_model.save_pretrained(out_dir, safe_serialization=True, state_dict=state)
+        if getattr(raw_model, "_unloaded_inactive_experts_source_dir", None) is not None:
+            # Move live PrivateUse1 parameters/buffers to CPU while keeping unloaded meta experts intact
+            # so save_pretrained streams donor shards instead of bypassing _save_pretrained_with_unloaded_experts.
+            place_model_on_device(raw_model, torch.device("cpu"), "off")
+            raw_model.save_pretrained(out_dir, safe_serialization=True)
+        else:
+            # Transformers inspects storage addresses for safetensors, which DirectML tensors hide.
+            # Preserve each Parameter/buffer alias while copying the export to ordinary CPU storage.
+            state = raw_model.state_dict()
+            aliases = {name: id(value) for name, value in raw_model.named_parameters(remove_duplicate=False)}
+            aliases.update({name: id(value) for name, value in raw_model.named_buffers(remove_duplicate=False)})
+            copied: dict[int, torch.Tensor] = {}
+            for name, value in state.items():
+                alias = aliases.get(name, id(value))
+                if alias not in copied:
+                    copied[alias] = value.detach().cpu()
+                state[name] = copied[alias]
+            if any(getattr(m, "fused_projections", False) for m in raw_model.modules()):
+                state = unfuse_projection_state_dict(state, raw_model.config)
+            raw_model.save_pretrained(out_dir, safe_serialization=True, state_dict=state)
     else:
         raw_model.save_pretrained(out_dir, safe_serialization=True)
     tokenizer.save_pretrained(out_dir)
@@ -3223,8 +3917,47 @@ def _build_config_from_args(
         if start_id is None:
             raise ValueError(f"--intra-doc-mask needs a document-start token, but there is none ({start_kind})")
         preset_cfg["bos_token_id"] = int(start_id)
-    if getattr(args, "attn_value_residual", False):
+    if getattr(args, "attn_value_residual", False) or getattr(args, "attn_value_residual_dynamic", False):
         preset_cfg["attn_value_residual"] = True
+    if getattr(args, "attn_value_residual_dynamic", False):
+        preset_cfg["attn_value_residual_dynamic"] = True
+    if (
+        getattr(args, "use_cplm_head", False)
+        or getattr(args, "use_cplm_uncertainty_gate", False)
+        or getattr(args, "use_cplm_support_tilt", False)
+        or getattr(args, "use_cplm_novel_lexical_mem", False)
+        or getattr(args, "use_cplm_dirichlet_backoff", False)
+        or getattr(args, "use_cplm_mkn_backoff", False)
+        or getattr(args, "use_cplm_skip_bigram", False)
+        or getattr(args, "use_cplm_rich_lex_gate", False)
+        or getattr(args, "use_cplm_subword_morphology", False)
+    ):
+        preset_cfg["use_cplm_head"] = True
+        preset_cfg["cplm_dim"] = int(getattr(args, "cplm_dim", 64))
+        preset_cfg["cplm_use_induction"] = not bool(getattr(args, "no_cplm_induction", False))
+        preset_cfg["cplm_use_pmi_prior"] = bool(getattr(args, "use_cplm_pmi_prior", False))
+        preset_cfg["cplm_use_uncertainty_gate"] = bool(
+            getattr(args, "use_cplm_uncertainty_gate", False)
+            or getattr(args, "use_cplm_support_tilt", False)
+            or getattr(args, "use_cplm_novel_lexical_mem", False)
+            or getattr(args, "use_cplm_dirichlet_backoff", False)
+            or getattr(args, "use_cplm_mkn_backoff", False)
+            or getattr(args, "use_cplm_skip_bigram", False)
+            or getattr(args, "use_cplm_rich_lex_gate", False)
+            or getattr(args, "use_cplm_subword_morphology", False)
+        )
+        preset_cfg["cplm_use_support_tilt"] = bool(getattr(args, "use_cplm_support_tilt", False))
+        preset_cfg["cplm_use_novel_lexical_mem"] = bool(getattr(args, "use_cplm_novel_lexical_mem", False))
+        preset_cfg["cplm_use_dirichlet_backoff"] = bool(getattr(args, "use_cplm_dirichlet_backoff", False))
+        preset_cfg["cplm_use_mkn_backoff"] = bool(getattr(args, "use_cplm_mkn_backoff", False))
+        preset_cfg["cplm_use_skip_bigram"] = bool(getattr(args, "use_cplm_skip_bigram", False))
+        preset_cfg["cplm_use_rich_lex_gate"] = bool(getattr(args, "use_cplm_rich_lex_gate", False))
+        preset_cfg["cplm_use_subword_morphology"] = bool(getattr(args, "use_cplm_subword_morphology", False))
+        if getattr(args, "cplm_lexical_top_k", None) is not None:
+            lex_k = int(args.cplm_lexical_top_k)
+            if not (1 <= lex_k <= 256):
+                raise ValueError(f"--cplm-lexical-top-k must be in [1, 256], got {lex_k}")
+            preset_cfg["cplm_lexical_top_k"] = lex_k
     if getattr(args, "resid_dropout", None) is not None:
         preset_cfg["resid_dropout"] = float(args.resid_dropout)
     if getattr(args, "embed_dropout", None) is not None:
@@ -3233,6 +3966,12 @@ def _build_config_from_args(
         preset_cfg["rope_theta"] = float(args.rope_theta)
     if getattr(args, "use_hero_router", False):
         preset_cfg["use_hero_router"] = True
+    if getattr(args, "moe_use_domain_posterior_router", False):
+        preset_cfg["moe_use_domain_posterior_router"] = True
+    if getattr(args, "moe_num_domains", None) is not None:
+        preset_cfg["moe_num_domains"] = int(args.moe_num_domains)
+    if getattr(args, "moe_ordinary_shared_adapter_rank", None) is not None:
+        preset_cfg["moe_ordinary_shared_adapter_rank"] = int(args.moe_ordinary_shared_adapter_rank)
     if getattr(args, "router_bias_mode", None) is not None:
         preset_cfg["router_bias_mode"] = str(args.router_bias_mode)
 
@@ -3546,6 +4285,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Keep narrow GQA k_proj/v_proj (<1024 dim, below FP8 roofline ridge point) in BF16 under --ocp-fp8-linear",
     )
     parser.add_argument(
+        "--fp8-verify-weight-scales",
+        action="store_true",
+        help="Opt-in outer post-resume / periodic FP8 weight-scale cache verification & maintenance (outside compiled forward paths)",
+    )
+    parser.add_argument(
         "--fp8-decay-to-bf16-frac",
         type=float,
         default=0.0,
@@ -3590,6 +4334,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--export-gguf", choices=["f32", "f16", "bf16"], default=None, help="Automatically export a GGUF file after training")
     parser.add_argument("--grad-checkpoint", action="store_true")
     parser.add_argument(
+        "--split-block-at",
+        type=int,
+        default=None,
+        metavar="BLOCK_IDX",
+        help="Optional 2-stage split-block training boundary (1 <= BLOCK_IDX < n_blocks); runs run_blocks in two ranges over one autograd graph into head_loss.",
+    )
+    parser.add_argument(
         "--grad-checkpoint-mode",
         choices=list(GRAD_CHECKPOINT_MODES),
         default="full",
@@ -3600,6 +4351,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--grad-checkpoint-every", type=int, default=1, metavar="K",
         help="With --grad-checkpoint: leave every K-th block un-checkpointed (spends ~322 MiB per kept 1B block to "
              "save recompute; 1 = checkpoint all). Needs OrreryModel.set_checkpoint_skip_layers.",
+    )
+    parser.add_argument(
+        "--grad-checkpoint-layers", type=str, default=None, metavar="RANGES",
+        help="With --grad-checkpoint (full mode, --grad-checkpoint-every 1): zero-based stack indices/ranges to "
+             "full-block checkpoint (e.g. '1-14' or '0,2,4-10').",
+    )
+    parser.add_argument(
+        "--grad-checkpoint-attn-layers", type=str, default=None, metavar="RANGES",
+        help="With --grad-checkpoint (full mode, --grad-checkpoint-every 1): zero-based stack indices/ranges to "
+             "checkpoint attention sub-block only while keeping FFN uncheckpointed (e.g. '15-23').",
+    )
+    parser.add_argument(
+        "--grad-checkpoint-ffn-layers", type=str, default=None, metavar="RANGES",
+        help="With --grad-checkpoint (full mode, --grad-checkpoint-every 1): zero-based stack indices/ranges to "
+             "checkpoint FFN sub-block only while keeping attention uncheckpointed.",
     )
     parser.add_argument(
         "--fused-projections",
@@ -3640,6 +4406,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fim-mode", choices=list(FIM_MODES), default="random", help="FIM cut points: random, or ast (cuts on AST spans; needs the --fim-ast-sidecar sidecar)")
     parser.add_argument("--fim-ast-fraction", type=float, default=0.9, help="With --fim-mode ast: fraction of FIM rewrites that try an AST span (the rest cut randomly)")
     parser.add_argument("--fim-ast-sidecar", default="ast", help="With --fim-mode ast: name of the AST-span sidecar in the manifest")
+    parser.add_argument("--fim-ast-report", default=None, metavar="RELATIVE_PATH", help="Standalone AST report inside each data directory; per-family fim_ast_report overrides this path (empty string disables it)")
     parser.add_argument("--fim-ast-max-span", type=int, default=512, help="With --fim-mode ast: longest span (tokens) used as the FIM middle")
     parser.add_argument(
         "--pack-mode",
@@ -3679,6 +4446,100 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # Core-v2 model flags (new models only; a --resume checkpoint keeps its own config)
     parser.add_argument("--intra-doc-mask", action="store_true", help="Block-diagonal attention over documents in a packed row (all-GQA models)")
     parser.add_argument("--attn-value-residual", action="store_true", help="ResFormer value residual from the first GQA layer")
+    parser.add_argument(
+        "--attn-value-residual-dynamic",
+        action="store_true",
+        help="Zero-init token-gated per-KV-head dynamic value residual (MUDDFormer + MHAR; implies --attn-value-residual)",
+    )
+    parser.add_argument(
+        "--use-cplm-head",
+        action="store_true",
+        help="Enable opt-in <|file_sep|>-isolated exact-normalized CPLM / Bifocal ICPLM pointer output head (sidecar-exportable)",
+    )
+    parser.add_argument("--cplm-dim", type=int, default=64, help="Pointer projection dimension for --use-cplm-head (even int >= 4)")
+    parser.add_argument("--no-cplm-induction", action="store_true", help="Use symbol-only CPLM+RoPE instead of Bifocal Symbol+Induction ICPLM")
+    parser.add_argument("--use-cplm-pmi-prior", action="store_true", help="Enable Output Embedding Centering + unigram log-prior buffer inside CPLM head")
+    parser.add_argument(
+        "--use-cplm-uncertainty-gate",
+        action="store_true",
+        help="Enable Wave-7 10-feature stop-grad uncertainty + suffix/pointer match-margin mixture gate inside CPLM head",
+    )
+    parser.add_argument(
+        "--use-cplm-support-tilt",
+        action="store_true",
+        help="Enable 12-feature zero-init active-support log-odds partition tilt (+13 params, Z_t = 1 + u_t(exp(delta_t) - 1)) inside CPLM head",
+    )
+    parser.add_argument(
+        "--use-cplm-novel-lexical-mem",
+        action="store_true",
+        help="Enable exclusive novel-token 1/2-gram train-only lexical memory branch inside CPLM head",
+    )
+    parser.add_argument(
+        "--use-cplm-dirichlet-backoff",
+        action="store_true",
+        help="Enable Wave-11 A/B #13 H1 smooth Bayesian Dirichlet bi+uni backoff + sub-linear count power inside CPLM novel lexical memory",
+    )
+    parser.add_argument(
+        "--use-cplm-mkn-backoff",
+        action="store_true",
+        help="Enable Wave-12 A/B #14 projected Modified Kneser-Ney U16 log2 fixed-point scoring (mutually exclusive with --use-cplm-dirichlet-backoff)",
+    )
+    parser.add_argument(
+        "--use-cplm-skip-bigram",
+        action="store_true",
+        help="Enable intra-document <|file_sep|>-isolated gapped skip-bigram (t_{i-2}, *, t_i) lexical lookup inside CPLM novel lexical memory",
+    )
+    parser.add_argument(
+        "--use-cplm-rich-lex-gate",
+        action="store_true",
+        help="Enable zero-byte runtime lexical confidence features in CPLM novel_lex_gate_proj",
+    )
+    parser.add_argument(
+        "--use-cplm-subword-morphology",
+        action="store_true",
+        help="Enable static 125.5 KiB ByteLevel subword morphology stem CSR transfer with exact repeat preservation inside CPLM head",
+    )
+    parser.add_argument(
+        "--cplm-morphology-tokenizer-json",
+        type=Path,
+        default=None,
+        help="Path to tokenizer.json used to build the static subword morphology stem CSR graph when --use-cplm-subword-morphology is set",
+    )
+    parser.add_argument(
+        "--cplm-lexical-data-dir",
+        type=Path,
+        default=None,
+        help="Directory containing disjoint uint16 .bin shard(s) (or manifest.json) for building CPLM novel lexical memory (zero-mmap streaming)",
+    )
+    parser.add_argument(
+        "--cplm-lexical-max-tokens",
+        type=int,
+        default=6_000_000,
+        help="Maximum tokens streamed from --cplm-lexical-data-dir when building CPLM novel lexical memory",
+    )
+    parser.add_argument(
+        "--cplm-lexical-top-k",
+        type=int,
+        default=32,
+        help="Top-K successors kept per 1-gram/2-gram context in CPLM novel lexical memory",
+    )
+    parser.add_argument(
+        "--cplm-lexical-min-count",
+        type=int,
+        default=2,
+        help="Minimum occurrence count required to retain a successor entry in CPLM novel lexical memory",
+    )
+    parser.add_argument(
+        "--cplm-lexical-disjoint-skip-tokens",
+        type=int,
+        default=0,
+        help="Leading tokens skipped in --cplm-lexical-data-dir to keep lexical counts provably disjoint from the training slice",
+    )
+    parser.add_argument(
+        "--moe-zero-sync-dispatch",
+        action="store_true",
+        help="Runtime-only opt-in zero-host-sync padded MoE dispatch (eliminates per-block counts_i64.tolist() D2H syncs; ideal for 3x1 top_k=2)",
+    )
     parser.add_argument("--resid-dropout", type=float, default=None, help="Dropout on each residual branch output (default: the config's 0.0)")
     parser.add_argument("--embed-dropout", type=float, default=None, help="Dropout on the token embeddings (default: the config's 0.0)")
     parser.add_argument(
@@ -3754,18 +4615,63 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "(e.g. '1,5,9,13') or 'growth' to read inserted_layer_indices from <resume>/growth.json.",
     )
     parser.add_argument(
+        "--donor-lr-mult",
+        type=float,
+        default=1.0,
+        metavar="M",
+        help="S3 differential depth-upcycle schedule: scale learning rate on non-growth donor parameter groups "
+        "by M (0 < M <= 1.0; e.g. 0.35) while keeping growth layers at 1.0x.",
+    )
+    parser.add_argument(
+        "--forced-rehearsal-weight", type=float, default=0.0,
+        help="Add this multiple of one forced specialist sequence's CE per microbatch (0 disables).",
+    )
+    parser.add_argument(
+        "--orig-rehearsal-every", type=int, default=5,
+        help="Rehearse the original specialist on every Nth visit to each domain, N >= 2.",
+    )
+    parser.add_argument(
+        "--orig-rehearsal-every-phase1", type=int, default=0,
+        help="Optional two-phase annealed rehearsal: phase-1 cadence N >= 2 (e.g. 2 = 50%%) before switch step (0 disables).",
+    )
+    parser.add_argument(
+        "--orig-rehearsal-switch-step", type=int, default=0,
+        help="Step at which annealed rehearsal switches from --orig-rehearsal-every-phase1 to --orig-rehearsal-every.",
+    )
+    parser.add_argument(
+        "--append-ramp-steps",
+        type=int,
+        default=0,
+        help="Steps to open a warm append during ordinary router training",
+    )
+    parser.add_argument(
+        "--growth-warmup-steps",
+        type=int,
+        default=0,
+        metavar="W",
+        help="S3 differential depth-upcycle schedule: freeze non-growth donor layers for steps < W (growth layers "
+        "update at 1.0x LR), then unfreeze donor layers at step W with --donor-lr-mult.",
+    )
+    parser.add_argument(
         "--train-expert-force-route",
         action="store_true",
         help="With --train-expert, feed every token through the target expert at fixed 1/top_k weight "
         "so newly appended experts never starve behind trained router rows (calibrate router afterwards).",
     )
     parser.add_argument(
+        "--unload-inactive-experts",
+        action="store_true",
+        help="With --resume, --train-expert K, and --train-expert-force-route, skip loading inactive "
+        "routed experts (j != K) into host CPU RAM (meta placeholders, 0 B RAM) and stream-copy them "
+        "directly from disk when saving full release checkpoints.",
+    )
+    parser.add_argument(
         "--tune",
-        choices=("full", "sparse-expert-outputs", "routers-only"),
+        choices=("full", "sparse-expert-outputs", "routers-only", "cplm-head", "solo-safe-c3"),
         default="full",
         help="Parameter subset to train: full (default), sparse-expert-outputs (routers + routed expert down_proj "
-        "for shard-based FlexOlmo joint router calibration), or routers-only (fast post-merge router calibration; "
-        "arXiv:2603.02217, arXiv:2609.32821).",
+        "for shard-based FlexOlmo joint router calibration), routers-only (fast post-merge router calibration; "
+        "arXiv:2603.02217, arXiv:2609.32821), or cplm-head (freeze 100%% of base model and train only cplm_head).",
     )
     parser.add_argument(
         "--use-aux-loss-free-router",
@@ -3796,6 +4702,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enable HERO-MoE zero-init cross-layer router fusion (`hero_alpha` in FP32, no weight decay; "
         "arXiv:2609.32581) on scratch MoE configs or in-place on --resume MoE checkpoints.",
+    )
+    parser.add_argument(
+        "--moe-use-domain-posterior-router",
+        action="store_true",
+        help="Enable opt-in Wave-13 Lane 06 C3 solo-safe ordinary-dispatch domain-posterior router bias + temperature.",
+    )
+    parser.add_argument(
+        "--moe-num-domains",
+        type=int,
+        default=3,
+        help="Number of domains D (>= 2 when --moe-use-domain-posterior-router is set) for C3 domain-posterior routing.",
+    )
+    parser.add_argument(
+        "--moe-ordinary-shared-adapter-rank",
+        type=int,
+        default=0,
+        help="Rank r in [0, 256] for opt-in C3 solo-safe ordinary-dispatch shared-expert adapter (0 = off).",
     )
 
     # Eval, sharding, logging & resume options
@@ -4267,6 +5190,24 @@ def snoo_opts_from_args(args: argparse.Namespace) -> dict[str, Any]:
 _SNOO_OPT_DEFAULTS: dict[str, Any] = snoo_opts_from_args(argparse.Namespace())
 
 
+def run_ocp_fp8_cache_maintenance(
+    model: torch.nn.Module,
+    *,
+    force: bool = False,
+    verify_weight_scales: bool = True,
+    invalidate_on_mismatch: bool = True,
+) -> dict[str, int]:
+    """Opt-in outer post-resume / periodic FP8 weight-scale cache maintenance helper (outside torch.compile)."""
+    from orrery.lowprec_training import maintain_ocp_fp8_weight_scale_cache
+
+    return maintain_ocp_fp8_weight_scale_cache(
+        model,
+        force=force,
+        verify_weight_scales=verify_weight_scales,
+        invalidate_on_mismatch=invalidate_on_mismatch,
+    )
+
+
 def lowprec_opts_from_args(args: argparse.Namespace) -> dict[str, Any]:
     """The Tier-B low-precision & SAMuon-lite options (all default off), recorded in ``run_config``."""
     return {
@@ -4310,6 +5251,7 @@ def _loader_feature_problems(args: argparse.Namespace) -> list[str]:
             ("--sidecars", getattr(args, "sidecars", None) is not None),
             ("--loss-mask-sidecar", getattr(args, "loss_mask_sidecar", None) is not None),
             ("--fim-mode", getattr(args, "fim_mode", "random") != "random"),
+            ("--fim-ast-report", bool(getattr(args, "fim_ast_report", None))),
         ):
             if given:
                 problems.append(f"{flag} acts on shards; pass --data-dir or --data-families")
@@ -4334,6 +5276,9 @@ def _fit_receipt(args: argparse.Namespace, ns_bucket_bytes: int | None) -> dict[
         "autocast_cache_enabled": not ckpt,
         "grad_checkpoint_every": int(getattr(args, "grad_checkpoint_every", 1)) if ckpt else None,
         "grad_checkpoint_mode": str(getattr(args, "grad_checkpoint_mode", "full")) if ckpt else None,
+        "grad_checkpoint_layers": getattr(args, "grad_checkpoint_layers", None) if ckpt else None,
+        "grad_checkpoint_attn_layers": getattr(args, "grad_checkpoint_attn_layers", None) if ckpt else None,
+        "grad_checkpoint_ffn_layers": getattr(args, "grad_checkpoint_ffn_layers", None) if ckpt else None,
         "fused_projections": bool(getattr(args, "fused_projections", False)),
     }
 
@@ -4372,6 +5317,13 @@ def _validate_run_args(args: argparse.Namespace) -> None:
             problems.append(f"--rope-theta must be a finite value >= 100, got {args.rope_theta}")
     if getattr(args, "train_expert_force_route", False) and args.train_expert is None:
         problems.append("--train-expert-force-route requires --train-expert")
+    if getattr(args, "unload_inactive_experts", False):
+        if args.train_expert is None:
+            problems.append("--unload-inactive-experts requires --train-expert")
+        if not getattr(args, "train_expert_force_route", False):
+            problems.append("--unload-inactive-experts requires --train-expert-force-route")
+        if args.resume is None:
+            problems.append("--unload-inactive-experts requires --resume")
     if getattr(args, "tune", "full") != "full" and args.train_expert is not None:
         problems.append(f"--tune {args.tune} cannot be combined with --train-expert")
     if getattr(args, "train_layers", None) is not None:
@@ -4391,6 +5343,41 @@ def _validate_run_args(args: argparse.Namespace) -> None:
                 if not _part or not (_part.isascii() and _part.isdigit()):
                     problems.append(f"--train-layers contains invalid layer index {_part!r}")
                     break
+    donor_lr_mult = float(getattr(args, "donor_lr_mult", 1.0))
+    if not (math.isfinite(donor_lr_mult) and 0.0 < donor_lr_mult <= 1.0):
+        problems.append(f"--donor-lr-mult must be finite and in (0, 1], got {getattr(args, 'donor_lr_mult', 1.0)}")
+    growth_warmup_steps = int(getattr(args, "growth_warmup_steps", 0) or 0)
+    if growth_warmup_steps < 0:
+        problems.append(f"--growth-warmup-steps must be >= 0, got {growth_warmup_steps}")
+    rehearsal_weight = float(getattr(args, "forced_rehearsal_weight", 0.0))
+    if not math.isfinite(rehearsal_weight) or rehearsal_weight < 0:
+        problems.append("--forced-rehearsal-weight must be finite and nonnegative")
+    if getattr(args, "orig_rehearsal_every", 5) < 2:
+        problems.append("--orig-rehearsal-every must be >= 2")
+    p1_every = int(getattr(args, "orig_rehearsal_every_phase1", 0) or 0)
+    sw_step = int(getattr(args, "orig_rehearsal_switch_step", 0) or 0)
+    if p1_every != 0 and p1_every < 2:
+        problems.append("--orig-rehearsal-every-phase1 must be 0 or >= 2")
+    if sw_step < 0:
+        problems.append("--orig-rehearsal-switch-step must be >= 0")
+    if rehearsal_weight and (
+        args.train_expert is not None or getattr(args, "train_layers", None) is not None
+        or getattr(args, "tune", "full") != "full" or int(getattr(args, "world_size", 1) or 1) > 1
+        or getattr(args, "compile", False) or getattr(args, "ddp", False)
+        or getattr(args, "coordinator", None) or getattr(args, "diloco_role", None)
+    ):
+        problems.append("Forced rehearsal requires single-process full tuning without --compile or layer selection")
+    if donor_lr_mult < 1.0 or growth_warmup_steps > 0:
+        if args.train_expert is not None:
+            problems.append("--donor-lr-mult / --growth-warmup-steps cannot be combined with --train-expert")
+        if getattr(args, "tune", "full") != "full":
+            problems.append(
+                f"--donor-lr-mult / --growth-warmup-steps cannot be combined with --tune {args.tune}"
+            )
+        if growth_warmup_steps > 0 and int(getattr(args, "world_size", 1) or 1) > 1:
+            problems.append(
+                "--growth-warmup-steps > 0 is not supported with DDP (--world-size > 1, find_unused_parameters=False)"
+            )
     if getattr(args, "router_bias_update_speed", None) is not None:
         _rbs = float(args.router_bias_update_speed)
         if not (math.isfinite(_rbs) and _rbs >= 0.0):
@@ -4447,6 +5434,36 @@ def _validate_run_args(args: argparse.Namespace) -> None:
             f"--grad-checkpoint-mode {ckpt_mode} selects how checkpointed blocks save activations, "
             "so it needs --grad-checkpoint (without it no block is checkpointed)"
         )
+    explicit_ckpt_specs = {
+        "--grad-checkpoint-layers": getattr(args, "grad_checkpoint_layers", None),
+        "--grad-checkpoint-attn-layers": getattr(args, "grad_checkpoint_attn_layers", None),
+        "--grad-checkpoint-ffn-layers": getattr(args, "grad_checkpoint_ffn_layers", None),
+    }
+    if any(v is not None for v in explicit_ckpt_specs.values()):
+        if not getattr(args, "grad_checkpoint", False):
+            problems.append("Explicit --grad-checkpoint-*-layers flags require --grad-checkpoint")
+        if getattr(args, "grad_checkpoint_every", 1) != 1:
+            problems.append("Explicit --grad-checkpoint-*-layers flags cannot be combined with --grad-checkpoint-every > 1")
+        if ckpt_mode != "full":
+            problems.append("Explicit --grad-checkpoint-*-layers flags require --grad-checkpoint-mode full")
+        from orrery.modeling_orrery import parse_layer_range_spec
+
+        assigned_ckpt: dict[int, str] = {}
+        for flag_name, raw_spec in explicit_ckpt_specs.items():
+            if raw_spec is None:
+                continue
+            try:
+                parsed_idxs = parse_layer_range_spec(raw_spec, flag_name=flag_name)
+            except ValueError as exc:
+                problems.append(str(exc))
+                continue
+            for idx in parsed_idxs:
+                if idx in assigned_ckpt:
+                    problems.append(
+                        f"Layer {idx} appears in both {assigned_ckpt[idx]} and {flag_name}; sets must be disjoint"
+                    )
+                    break
+                assigned_ckpt[idx] = flag_name
     at_least("--ns-bucket-mib", getattr(args, "ns_bucket_mib", None), 0)
     at_least("--max-params", args.max_params, 1)
     at_least("--wall-margin-seconds", args.wall_margin_seconds, 0)
@@ -4520,13 +5537,87 @@ def _validate_run_args(args: argparse.Namespace) -> None:
     if getattr(args, "resume", None) is not None and (
         getattr(args, "intra_doc_mask", False)
         or getattr(args, "attn_value_residual", False)
+        or getattr(args, "attn_value_residual_dynamic", False)
         or getattr(args, "resid_dropout", None) is not None
         or getattr(args, "embed_dropout", None) is not None
     ):
         problems.append(
-            "--intra-doc-mask, --attn-value-residual, --resid-dropout and --embed-dropout configure a new model; "
-            "a --resume checkpoint keeps the config it was saved with"
+            "--intra-doc-mask, --attn-value-residual, --attn-value-residual-dynamic, --resid-dropout and --embed-dropout "
+            "configure a new model; a --resume checkpoint keeps the config it was saved with"
         )
+    if getattr(args, "cplm_dim", 64) < 4 or (int(getattr(args, "cplm_dim", 64)) % 2) != 0:
+        problems.append(f"--cplm-dim must be an even int >= 4, got {args.cplm_dim}")
+    if getattr(args, "use_cplm_uncertainty_gate", False):
+        if bool(getattr(args, "no_cplm_induction", False)):
+            problems.append("--use-cplm-uncertainty-gate cannot be combined with --no-cplm-induction")
+        if not getattr(args, "use_cplm_head", False) and getattr(args, "resume", None) is None:
+            problems.append("--use-cplm-uncertainty-gate on a fresh model requires --use-cplm-head")
+    if getattr(args, "use_cplm_support_tilt", False):
+        if bool(getattr(args, "no_cplm_induction", False)):
+            problems.append("--use-cplm-support-tilt cannot be combined with --no-cplm-induction")
+        if not getattr(args, "use_cplm_head", False) and getattr(args, "resume", None) is None:
+            problems.append("--use-cplm-support-tilt on a fresh model requires --use-cplm-head")
+    if getattr(args, "use_cplm_novel_lexical_mem", False):
+        if bool(getattr(args, "no_cplm_induction", False)):
+            problems.append("--use-cplm-novel-lexical-mem cannot be combined with --no-cplm-induction")
+        if not getattr(args, "use_cplm_head", False) and getattr(args, "resume", None) is None:
+            problems.append("--use-cplm-novel-lexical-mem on a fresh model requires --use-cplm-head")
+        lex_dir = getattr(args, "cplm_lexical_data_dir", None)
+        if lex_dir is None and getattr(args, "resume", None) is None:
+            problems.append("--use-cplm-novel-lexical-mem requires --cplm-lexical-data-dir (disjoint uint16 .bin shard dir)")
+        elif lex_dir is not None and not Path(lex_dir).is_dir():
+            problems.append(f"--cplm-lexical-data-dir does not exist or is not a directory: {lex_dir}")
+        if int(getattr(args, "cplm_lexical_max_tokens", 6_000_000)) < 1:
+            problems.append(f"--cplm-lexical-max-tokens must be >= 1, got {args.cplm_lexical_max_tokens}")
+        if not (1 <= int(getattr(args, "cplm_lexical_top_k", 32)) <= 256):
+            problems.append(f"--cplm-lexical-top-k must be >= 1 and <= 256, got {args.cplm_lexical_top_k}")
+        if int(getattr(args, "cplm_lexical_min_count", 2)) < 1:
+            problems.append(f"--cplm-lexical-min-count must be >= 1, got {args.cplm_lexical_min_count}")
+        if int(getattr(args, "cplm_lexical_disjoint_skip_tokens", 0)) < 0:
+            problems.append(
+                f"--cplm-lexical-disjoint-skip-tokens must be >= 0, got {args.cplm_lexical_disjoint_skip_tokens}"
+            )
+    elif getattr(args, "cplm_lexical_data_dir", None) is not None:
+        problems.append("--cplm-lexical-data-dir requires --use-cplm-novel-lexical-mem")
+    if getattr(args, "use_cplm_dirichlet_backoff", False):
+        if bool(getattr(args, "no_cplm_induction", False)):
+            problems.append("--use-cplm-dirichlet-backoff cannot be combined with --no-cplm-induction")
+        if not getattr(args, "use_cplm_novel_lexical_mem", False) and getattr(args, "resume", None) is None:
+            problems.append("--use-cplm-dirichlet-backoff on a fresh model requires --use-cplm-novel-lexical-mem")
+    if getattr(args, "use_cplm_mkn_backoff", False) and getattr(args, "use_cplm_dirichlet_backoff", False):
+        problems.append("--use-cplm-mkn-backoff is mutually exclusive with --use-cplm-dirichlet-backoff")
+    for _w13_attr, _w13_flag in (
+        ("use_cplm_mkn_backoff", "--use-cplm-mkn-backoff"),
+        ("use_cplm_skip_bigram", "--use-cplm-skip-bigram"),
+        ("use_cplm_rich_lex_gate", "--use-cplm-rich-lex-gate"),
+    ):
+        if getattr(args, _w13_attr, False):
+            if bool(getattr(args, "no_cplm_induction", False)):
+                problems.append(f"{_w13_flag} cannot be combined with --no-cplm-induction")
+            if not getattr(args, "use_cplm_novel_lexical_mem", False) and getattr(args, "resume", None) is None:
+                problems.append(f"{_w13_flag} on a fresh model requires --use-cplm-novel-lexical-mem")
+    if getattr(args, "use_cplm_subword_morphology", False) and bool(getattr(args, "no_cplm_induction", False)):
+        problems.append("--use-cplm-subword-morphology cannot be combined with --no-cplm-induction")
+    if getattr(args, "moe_use_domain_posterior_router", False):
+        if int(getattr(args, "moe_num_domains", 3)) < 2:
+            problems.append(
+                f"--moe-num-domains must be >= 2 when --moe-use-domain-posterior-router is set, got {args.moe_num_domains}"
+            )
+    _c3_rank = int(getattr(args, "moe_ordinary_shared_adapter_rank", 0))
+    if not (0 <= _c3_rank <= 256):
+        problems.append(f"--moe-ordinary-shared-adapter-rank must be in [0, 256], got {_c3_rank}")
+    if getattr(args, "tune", "full") == "cplm-head" and not (
+        getattr(args, "use_cplm_head", False)
+        or getattr(args, "use_cplm_uncertainty_gate", False)
+        or getattr(args, "use_cplm_support_tilt", False)
+        or getattr(args, "use_cplm_novel_lexical_mem", False)
+        or getattr(args, "use_cplm_dirichlet_backoff", False)
+        or getattr(args, "use_cplm_mkn_backoff", False)
+        or getattr(args, "use_cplm_skip_bigram", False)
+        or getattr(args, "use_cplm_rich_lex_gate", False)
+        or getattr(args, "use_cplm_subword_morphology", False)
+    ) and getattr(args, "resume", None) is None:
+        problems.append("--tune cplm-head on a fresh model requires --use-cplm-head")
     opts = optim_opts_from_args(args)
     snoo_opts = snoo_opts_from_args(args)
     ns_mode = str(getattr(args, "muon_ns_mode", "standard"))
@@ -5006,7 +6097,7 @@ def _wanted_sidecar_names(args: argparse.Namespace) -> list[str]:
         if part.strip():
             names.append(part.strip())
     extra = [getattr(args, "loss_mask_sidecar", None)]
-    if getattr(args, "fim_rate", 0.0) > 0.0 and getattr(args, "fim_mode", "random") == "ast":
+    if getattr(args, "fim_ast_report", None) or (getattr(args, "fim_rate", 0.0) > 0.0 and getattr(args, "fim_mode", "random") == "ast"):
         extra.append(getattr(args, "fim_ast_sidecar", "ast"))
     for name in extra:
         if name is not None and name not in names:
@@ -5017,11 +6108,25 @@ def _wanted_sidecar_names(args: argparse.Namespace) -> list[str]:
 def _manifest_sidecar_specs(
     args: argparse.Namespace, manifest: dict[str, Any], shard_dir: Path, label: str
 ) -> dict[str, Any]:
-    """``SidecarSpec`` per wanted sidecar from the manifest's table (digests verified); empty when none is wanted."""
+    """Verified wanted sidecars from the manifest and optional per-family standalone AST report."""
     wanted = _wanted_sidecar_names(args)
     if not wanted:
         return {}
+    report = getattr(args, "fim_ast_report", None)
+    if report is not None and report != "" and not str(report).strip():
+        raise ValueError(f"{label}: --fim-ast-report must not be whitespace-only")
+    ast_name = getattr(args, "fim_ast_sidecar", "ast")
+    if report and getattr(args, "fim_mode", "random") != "ast":
+        raise ValueError(f"{label}: --fim-ast-report requires --fim-mode ast")
+    if report and ast_name in (manifest.get("sidecars") or {}):
+        raise ValueError(f"{label}: duplicate sidecar name {ast_name!r} in manifest and standalone AST report")
     table = sidecar_specs_from_manifest(manifest, shard_dir)
+    if report:
+        # Validate before filesystem access, including on Windows where UNC names can contact a server.
+        text = str(report).strip()
+        if not text or text.startswith(("/", "\\")) or ":" in text or "\x00" in text or ".." in text.replace("\\", "/").split("/"):
+            raise ValueError(f"{label}: --fim-ast-report must be a relative path inside the data directory")
+        table.update(sidecar_specs_from_ast_report(text, manifest, name=ast_name, report_root=shard_dir))
     missing = [n for n in wanted if n not in table]
     if missing:
         raise ValueError(f"{label}: manifest has no sidecar(s) {missing} (it lists {sorted(table)})")
@@ -5252,6 +6357,8 @@ def _data_order_config(args: argparse.Namespace) -> dict[str, Any]:
             fim_ast_sidecar=str(args.fim_ast_sidecar),
             fim_ast_max_span=int(args.fim_ast_max_span),
         )
+    if getattr(args, "fim_ast_report", None):
+        cfg["fim_ast_report"] = str(args.fim_ast_report)
     if getattr(args, "pack_mode", "concat") != "concat":
         cfg.update(pack_mode=str(args.pack_mode), pack_buffer_docs=int(args.pack_buffer_docs), pad_id=int(args.pad_id))
     if getattr(args, "loss_mask_sidecar", None) is not None:
@@ -5395,6 +6502,150 @@ def _resume_schedule_report(
         "remaining": max(0, int(schedule.total) - int(position)),
         "fp8_decay_start": fp8_start,
         "fp8_active": fp8_active,
+    }
+
+
+def _startup_rocm_tunableop(
+    tunableop_file: str | Path | None,
+    *,
+    tuning: bool,
+    is_rocm_fn: Callable[[], bool] | None = None,
+    configure_fn: Callable[..., dict[str, str]] | None = None,
+    load_csv_fn: Callable[[str | Path], int] | None = None,
+    environ: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Configure ROCm TunableOp at trainer startup, using explicit replay loader only in replay-only mode."""
+    if is_rocm_fn is None:
+        from orrery.low_precision import _is_rocm as is_rocm_fn
+    if configure_fn is None:
+        from orrery.fused_rocm_ops import configure_rocm_tunableop as configure_fn
+    if load_csv_fn is None:
+        from orrery.low_precision import load_rocm_tunableop_csv as load_csv_fn
+
+    target_env = os.environ if environ is None else environ
+    replay_mode = tunableop_file is not None and not bool(tuning) and bool(is_rocm_fn())
+    if replay_mode:
+        env_updates = configure_fn(tunableop_file, tuning=False, environ=target_env)
+        target_env.update(env_updates)
+        loaded_n = int(load_csv_fn(tunableop_file))
+        result = dict(env_updates)
+        result["TUNABLEOP_MODE"] = "replay"
+        result["TUNABLEOP_REPLAY_LOADER"] = "load_rocm_tunableop_csv"
+        result["TUNABLEOP_LOADED_ENTRIES"] = str(loaded_n)
+        result["TUNABLEOP_READ_STATUS"] = "ok" if loaded_n > 0 else "empty"
+        return result
+
+    env_updates = configure_fn(tunableop_file, tuning=bool(tuning), environ=environ)
+    result = dict(env_updates)
+    result["TUNABLEOP_MODE"] = "tuning" if bool(tuning) else "configured"
+    result["TUNABLEOP_REPLAY_LOADER"] = "skipped"
+    return result
+
+
+def _collect_ocp_fp8_cache_telemetry(
+    model: torch.nn.Module,
+    *,
+    active: bool,
+    precision_mode: str,
+    state: dict[str, Any],
+    get_stats_fn: Callable[[torch.nn.Module], Mapping[str, int]] | None,
+) -> dict[str, Any] | None:
+    """Collect rank-local cumulative and interval-delta OCP FP8 weight/scale cache stats."""
+    if not active or get_stats_fn is None:
+        if state.get("active") or state.get("precision_mode") != precision_mode:
+            state["active"] = False
+            state["precision_mode"] = precision_mode
+            state["baseline"] = None
+        return None
+    unwrapped = unwrap_model(model)
+    raw = get_stats_fn(unwrapped)
+    modules = int(raw.get("modules", 0))
+    hits = int(raw.get("hits", 0))
+    misses = int(raw.get("misses", 0))
+    invalidations = int(raw.get("invalidations", 0))
+
+    prev_active = bool(state.get("active", False))
+    prev_mode = state.get("precision_mode")
+    baseline = state.get("baseline")
+    mode_changed = prev_mode is not None and prev_mode != precision_mode
+    baseline_reset = False
+
+    if not prev_active or baseline is None or mode_changed:
+        if mode_changed:
+            d_hits = d_misses = d_invalidations = 0
+            baseline_reset = True
+        else:
+            d_hits = hits
+            d_misses = misses
+            d_invalidations = invalidations
+    else:
+        prev_h = int(baseline.get("hits", 0))
+        prev_m = int(baseline.get("misses", 0))
+        prev_i = int(baseline.get("invalidations", 0))
+        if hits < prev_h or misses < prev_m or invalidations < prev_i:
+            d_hits = hits
+            d_misses = misses
+            d_invalidations = invalidations
+            baseline_reset = True
+        else:
+            d_hits = hits - prev_h
+            d_misses = misses - prev_m
+            d_invalidations = invalidations - prev_i
+
+    state["active"] = True
+    state["precision_mode"] = precision_mode
+    state["baseline"] = {"hits": hits, "misses": misses, "invalidations": invalidations}
+    out: dict[str, Any] = {
+        "scope": "rank_local",
+        "precision_mode": precision_mode,
+        "modules": modules,
+        "hits": hits,
+        "misses": misses,
+        "invalidations": invalidations,
+        "delta_hits": d_hits,
+        "delta_misses": d_misses,
+        "delta_invalidations": d_invalidations,
+    }
+    if baseline_reset:
+        out["baseline_reset"] = True
+    return out
+
+
+def _collect_pkm_dead_slot_stats(model: torch.nn.Module) -> dict[str, Any] | None:
+    """Collect rank-local ``since_load`` PKM slot utilization across enabled non-meta PKM modules."""
+    unwrapped = unwrap_model(model)
+    modules = 0
+    skipped_meta = 0
+    total_active = 0
+    total_slots = 0
+    for mod in unwrapped.modules():
+        stats_fn = getattr(mod, "dead_slot_stats", None)
+        hit_counts = getattr(mod, "slot_hit_counts", None)
+        if not callable(stats_fn) or not isinstance(hit_counts, torch.Tensor):
+            continue
+        if not bool(getattr(mod, "enabled", True)):
+            continue
+        if hit_counts.is_meta or hit_counts.device.type == "meta":
+            skipped_meta += 1
+            continue
+        st = stats_fn()
+        mod_total = int(st.get("total_slots", 0))
+        mod_active = int(st.get("active_slots", 0))
+        total_slots += max(0, mod_total)
+        total_active += max(0, min(mod_active, max(0, mod_total)))
+        modules += 1
+    if modules == 0:
+        return None
+    total_dead = max(0, total_slots - total_active)
+    return {
+        "window": "since_load",
+        "scope": "rank_local",
+        "modules": modules,
+        "skipped_meta_modules": skipped_meta,
+        "active_slots": total_active,
+        "total_slots": total_slots,
+        "dead_slots": total_dead,
+        "dead_slot_pct": round(100.0 * total_dead / max(1, total_slots), 2),
     }
 
 
@@ -5584,9 +6835,7 @@ def _main_body(
 
     rocm_tunableop_env: dict[str, str] | None = None
     if getattr(args, "tunableop_file", None) is not None or getattr(args, "tunableop_tuning", False):
-        from orrery.fused_rocm_ops import configure_rocm_tunableop
-
-        rocm_tunableop_env = configure_rocm_tunableop(
+        rocm_tunableop_env = _startup_rocm_tunableop(
             getattr(args, "tunableop_file", None),
             tuning=bool(getattr(args, "tunableop_tuning", False)),
         )
@@ -5676,7 +6925,19 @@ def _main_body(
     lowprec_opts = lowprec_opts_from_args(args)
 
     if args.resume is not None:
-        if args.train_expert is not None and lowprec_opts["sr_bf16_weights"]:
+        if getattr(args, "unload_inactive_experts", False):
+            model = OrreryForCausalLM.from_pretrained(
+                Path(args.resume),
+                dtype=torch.float32,
+                active_routed_expert_only=int(args.train_expert),
+            )
+            print(
+                f"Lazy unloaded-expert resume: skipped loading inactive sibling experts into host RAM "
+                f"(active expert {args.train_expert} + core/norms/router/value_lam/embed in FP32; "
+                f"inactive experts remain meta, 0 B RAM)",
+                flush=True,
+            )
+        elif args.train_expert is not None and lowprec_opts["sr_bf16_weights"]:
             model = _load_moe_branch_preserve_inactive_dtype(Path(args.resume), int(args.train_expert))
             print(
                 f"Selective MoE resume: kept frozen inactive experts in stored dtype on CPU "
@@ -5685,7 +6946,7 @@ def _main_body(
             )
         elif (
             getattr(args, "train_layers", None) is not None
-            or getattr(args, "tune", "full") == "routers-only"
+            or getattr(args, "tune", "full") in ("routers-only", "sparse-expert-outputs", "cplm-head", "solo-safe-c3")
         ) and lowprec_opts["sr_bf16_weights"]:
             model = _load_moe_branch_preserve_inactive_dtype(
                 Path(args.resume), None, preserve_bf16_2d=True
@@ -5698,7 +6959,7 @@ def _main_body(
         else:
             # Load straight into FP32 so transformers never silently truncates FP32 norms, routers,
             # embeddings, or ResFormer value_lam through config.dtype="bfloat16" on mixed checkpoints.
-            model = OrreryForCausalLM.from_pretrained(args.resume, dtype=torch.float32)
+            model = OrreryForCausalLM.from_pretrained(args.resume, dtype=torch.float32, disable_mmap=True)
             if any(p.is_floating_point() and p.dtype != torch.float32 for p in model.parameters()):
                 model = model.to(dtype=torch.float32)
                 if getattr(model.config, "tie_word_embeddings", True) and hasattr(model, "tie_weights"):
@@ -5835,8 +7096,273 @@ def _main_body(
             flush=True,
         )
 
+    had_populated_ckpt_pmi = bool(
+        args.resume is not None
+        and model.cplm_head is not None
+        and model.cplm_head.use_pmi_prior
+        and bool((model.cplm_head.unigram_log_prior != 0).any().item())
+    )
+    if (
+        getattr(args, "use_cplm_head", False)
+        or getattr(args, "use_cplm_uncertainty_gate", False)
+        or getattr(args, "use_cplm_support_tilt", False)
+        or getattr(args, "use_cplm_novel_lexical_mem", False)
+        or getattr(args, "use_cplm_dirichlet_backoff", False)
+        or getattr(args, "use_cplm_mkn_backoff", False)
+        or getattr(args, "use_cplm_skip_bigram", False)
+        or getattr(args, "use_cplm_rich_lex_gate", False)
+        or getattr(args, "use_cplm_subword_morphology", False)
+        or getattr(args, "use_cplm_pmi_prior", False)
+    ):
+        if (
+            args.resume is not None
+            and getattr(args, "use_cplm_dirichlet_backoff", False)
+            and not getattr(args, "use_cplm_novel_lexical_mem", False)
+            and not bool(getattr(model.config, "cplm_use_novel_lexical_mem", False))
+        ):
+            raise ValueError(
+                "--use-cplm-dirichlet-backoff on --resume requires a checkpoint with "
+                "cplm_use_novel_lexical_mem=True or passing --use-cplm-novel-lexical-mem"
+            )
+        if getattr(args, "use_cplm_mkn_backoff", False) and getattr(args, "use_cplm_dirichlet_backoff", False):
+            raise ValueError("--use-cplm-mkn-backoff is mutually exclusive with --use-cplm-dirichlet-backoff")
+        had_existing_cplm = model.cplm_head is not None
+        cli_args = sys.argv[1:] if argv is None else argv
+        explicit_cplm_dim = any(a == "--cplm-dim" or a.startswith("--cplm-dim=") for a in cli_args)
+        cplm_mod = model.enable_cplm_head(
+            cplm_dim=int(getattr(args, "cplm_dim", 64)) if (not had_existing_cplm or explicit_cplm_dim) else None,
+            use_induction=(
+                False
+                if bool(getattr(args, "no_cplm_induction", False))
+                else (True if not had_existing_cplm else None)
+            ),
+            use_pmi_prior=True if bool(getattr(args, "use_cplm_pmi_prior", False)) else None,
+            use_uncertainty_gate=(
+                True
+                if (
+                    getattr(args, "use_cplm_uncertainty_gate", False)
+                    or getattr(args, "use_cplm_support_tilt", False)
+                    or getattr(args, "use_cplm_novel_lexical_mem", False)
+                    or getattr(args, "use_cplm_dirichlet_backoff", False)
+                    or getattr(args, "use_cplm_mkn_backoff", False)
+                    or getattr(args, "use_cplm_skip_bigram", False)
+                    or getattr(args, "use_cplm_rich_lex_gate", False)
+                    or getattr(args, "use_cplm_subword_morphology", False)
+                )
+                else None
+            ),
+            use_support_tilt=True if getattr(args, "use_cplm_support_tilt", False) else None,
+            use_novel_lexical_mem=True if getattr(args, "use_cplm_novel_lexical_mem", False) else None,
+            use_dirichlet_backoff=True if getattr(args, "use_cplm_dirichlet_backoff", False) else None,
+            use_mkn_backoff=True if getattr(args, "use_cplm_mkn_backoff", False) else None,
+            use_skip_bigram=True if getattr(args, "use_cplm_skip_bigram", False) else None,
+            use_rich_lex_gate=True if getattr(args, "use_cplm_rich_lex_gate", False) else None,
+            use_subword_morphology=True if getattr(args, "use_cplm_subword_morphology", False) else None,
+            lexical_top_k=(
+                int(getattr(args, "cplm_lexical_top_k", 32))
+                if (
+                    getattr(args, "use_cplm_novel_lexical_mem", False)
+                    and (not had_existing_cplm or any(a == "--cplm-lexical-top-k" or a.startswith("--cplm-lexical-top-k=") for a in cli_args))
+                )
+                else None
+            ),
+        )
+        print(
+            f"CPLM pointer head active: copy_dim={cplm_mod.copy_dim}, "
+            f"induction={cplm_mod.use_induction}, pmi_prior={cplm_mod.use_pmi_prior}, "
+            f"uncertainty_gate={cplm_mod.use_uncertainty_gate}, support_tilt={cplm_mod.use_support_tilt}, "
+            f"novel_lexical_mem={cplm_mod.use_novel_lexical_mem}, dirichlet_backoff={cplm_mod.use_dirichlet_backoff}, "
+            f"mkn_backoff={cplm_mod.use_mkn_backoff}, skip_bigram={cplm_mod.use_skip_bigram}, "
+            f"rich_lex_gate={cplm_mod.use_rich_lex_gate}, subword_morphology={cplm_mod.use_subword_morphology}, "
+            f"lexical_top_k={cplm_mod.lexical_top_k}",
+            flush=True,
+        )
+
+    if getattr(args, "moe_zero_sync_dispatch", False):
+        n_zs = model.set_moe_dispatch_mode("padded_zero_sync")
+        print(f"MoE dispatch mode set to padded_zero_sync on {n_zs} routed block(s)", flush=True)
+
+    if (
+        model.cplm_head is not None
+        and model.cplm_head.use_pmi_prior
+        and not had_populated_ckpt_pmi
+        and resume_file is None
+    ):
+        def _safe_manifest_shard(root_dir: Path, raw_name: Any) -> Path:
+            if (
+                not isinstance(raw_name, str)
+                or not raw_name
+                or "\x00" in raw_name
+                or "/" in raw_name
+                or "\\" in raw_name
+                or ":" in raw_name
+                or raw_name in (".", "..")
+            ):
+                raise ValueError(f"Unsafe shard filename in data manifest: {raw_name!r}")
+            root_base = os.path.realpath(str(root_dir))
+            root_prefix = root_base + os.sep
+            resolved_str = os.path.realpath(os.path.join(root_base, raw_name))
+            if not resolved_str.startswith(root_prefix) or os.path.dirname(resolved_str) != root_base:
+                raise ValueError(f"Manifest shard {raw_name!r} resolves outside data dir {root_base}")
+            if not os.path.isfile(resolved_str):
+                raise FileNotFoundError(f"Manifest shard {raw_name!r} does not exist in {root_base}")
+            return Path(resolved_str)
+
+        shard_paths: list[Path] = []
+        shard_weights: list[float] = []
+        if family_specs:
+            for f_spec in family_specs:
+                f_shards = manifest_train_shards(family_manifests[f_spec.name])
+                per_w = float(f_spec.weight) / max(1, len(f_shards))
+                for s_info in f_shards:
+                    shard_paths.append(_safe_manifest_shard(f_spec.data_dir, s_info["filename"]))
+                    shard_weights.append(per_w)
+        elif manifest_info is not None and args.data_dir is not None:
+            for s_info in manifest_train_shards(manifest_info):
+                shard_paths.append(_safe_manifest_shard(Path(args.data_dir), s_info["filename"]))
+                shard_weights.append(1.0)
+        if shard_paths:
+            counts_vec, counted_toks = _stream_shard_unigram_counts(
+                shard_paths, int(cfg.vocab_size), weights=shard_weights
+            )
+            if counted_toks > 0:
+                model.cplm_head.set_unigram_counts(counts_vec, smoothing=1.0)
+                print(
+                    f"CPLM PMI unigram log-prior populated from {len(shard_paths)} train shard(s) "
+                    f"({counted_toks:,} tokens counted, Laplace +1.0 smoothing)",
+                    flush=True,
+                )
+
+    cplm_lexical_receipt: dict[str, Any] | None = None
+    if model.cplm_head is not None and model.cplm_head.use_novel_lexical_mem:
+        had_populated_lex = bool(
+            model.cplm_head.lex_uni_keys.numel() > 0 or model.cplm_head.lex_bi_keys.numel() > 0
+        )
+        lex_dir_arg = getattr(args, "cplm_lexical_data_dir", None)
+        if not had_populated_lex and lex_dir_arg is None:
+            raise ValueError(
+                "CPLM novel lexical memory is enabled with empty buffers; pass --cplm-lexical-data-dir "
+                "pointing to a disjoint uint16 .bin shard directory."
+            )
+        if lex_dir_arg is not None and (not had_populated_lex or resume_file is None):
+            from orrery.cplm_lexical import build_cplm_lexical_memory_from_dir
+
+            _train_ref_shards, _val_ref_shards, _train_slice_bounds = _compute_lexical_train_refs(
+                args,
+                manifest_info=manifest_info,
+                family_specs=family_specs,
+                family_manifests=family_manifests,
+                resume_file=resume_file,
+                ddp_active=ddp_active,
+            )
+            _lex_receipt_file = Path(args.out) / "cplm_lexical_receipt.json" if getattr(args, "out", None) is not None else None
+            cplm_lexical_receipt = build_cplm_lexical_memory_from_dir(
+                model.cplm_head,
+                lexical_data_dir=Path(lex_dir_arg),
+                max_tokens=int(getattr(args, "cplm_lexical_max_tokens", 6_000_000)),
+                min_count=int(getattr(args, "cplm_lexical_min_count", 2)),
+                skip_tokens=int(getattr(args, "cplm_lexical_disjoint_skip_tokens", 0)),
+                bos_token_id=getattr(cfg, "bos_token_id", None),
+                train_shard_paths=_train_ref_shards,
+                val_shard_paths=_val_ref_shards,
+                train_slice_ranges=_train_slice_bounds,
+                receipt_path=_lex_receipt_file,
+            )
+            print(
+                f"CPLM novel lexical memory built (zero-mmap): "
+                f"tokens={cplm_lexical_receipt['total_tokens_read']:,}, "
+                f"uni_ctx={cplm_lexical_receipt['uni_contexts']:,}, "
+                f"bi_ctx={cplm_lexical_receipt['bi_contexts']:,}, "
+                f"entries={cplm_lexical_receipt['stored_entries']:,}, "
+                f"overlap={cplm_lexical_receipt['disjointness']['overlap_detected']}, "
+                f"receipt_sha256={cplm_lexical_receipt['receipt_sha256'][:16]}",
+                flush=True,
+            )
+
+    if (
+        model.cplm_head is not None
+        and model.cplm_head.use_subword_morphology
+        and int(model.cplm_head.morph_indptr.numel()) <= 1
+    ):
+        from orrery.cplm_lexical import (
+            _MAX_MANIFEST_BYTES,
+            build_subword_morphology_csr,
+            read_json_file_bounded,
+        )
+
+        tok_json_path: Path | None = getattr(args, "cplm_morphology_tokenizer_json", None)
+        if tok_json_path is None and getattr(args, "data_dir", None) is not None:
+            data_base = os.path.normcase(os.path.realpath(str(args.data_dir)))
+            data_prefix = data_base if data_base.endswith(os.sep) else data_base + os.sep
+            man_real = os.path.normcase(os.path.realpath(os.path.join(data_base, "manifest.json")))
+            if man_real.startswith(data_prefix) and os.path.isfile(man_real):
+                try:
+                    man_d = read_json_file_bounded(
+                        man_real,
+                        max_bytes=_MAX_MANIFEST_BYTES,
+                        allowed_root=data_base,
+                        label="manifest.json",
+                    )
+                    t_dir = man_d.get("tokenizer_dir") if isinstance(man_d, dict) else None
+                    if isinstance(t_dir, str) and t_dir:
+                        tok_real = os.path.normcase(os.path.realpath(os.path.join(t_dir, "tokenizer.json")))
+                        if tok_real.startswith(data_prefix) and os.path.isfile(tok_real):
+                            tok_json_path = Path(tok_real)
+                except Exception:
+                    tok_json_path = None
+        if tok_json_path is None:
+            raise ValueError(
+                "CPLM subword morphology is enabled with an empty stem CSR graph; "
+                "pass --cplm-morphology-tokenizer-json pointing to tokenizer.json "
+                "(uncontained manifest tokenizer_dir entries are refused)."
+            )
+        m_stem, m_ptr, m_mem = build_subword_morphology_csr(
+            tok_json_path,
+            vocab_size=int(cfg.vocab_size),
+            sep_token_id=getattr(cfg, "bos_token_id", None),
+        )
+        model.cplm_head.set_subword_morphology_csr(m_stem, m_ptr, m_mem)
+        print(
+            f"CPLM subword morphology CSR built: classes={int(m_ptr.numel()) - 1:,}, "
+            f"eligible={int(m_mem.numel()):,}, bytes={int((m_stem.numel() + m_ptr.numel() + m_mem.numel()) * 2):,}",
+            flush=True,
+        )
+
     # Freeze & mark inactive sibling experts BEFORE GPU transfer so they NEVER allocate VRAM!
     resolved_train_layers: list[int] | None = None
+    donor_lr_mult = float(getattr(args, "donor_lr_mult", 1.0))
+    growth_warmup_steps = int(getattr(args, "growth_warmup_steps", 0) or 0)
+    ramp = int(getattr(args, "append_ramp_steps", 0) or 0)
+    ramp_mode = getattr(cfg, "warm_append_mode", None)
+    ramp_start = float(getattr(cfg, "warm_append_progress", 0.0) or 0.0)
+    validate_warm_append_ramp(
+        ramp,
+        warm_append_mode=ramp_mode,
+        warm_append_progress=ramp_start,
+        train_expert=args.train_expert,
+    )
+    ramp_blocks = [m for m in model.modules() if getattr(m, "append_mode", None)] if ramp else []
+    ramp_origin_step, ramp_origin_progress, ramp_denom = (
+        resolve_warm_append_origin(start_step=0, ramp_steps=ramp, saved_progress=ramp_start)
+        if ramp
+        else (0, ramp_start, 1)
+    )
+
+    def set_append_progress(completed: int) -> None:
+        p = compute_warm_append_progress(
+            completed,
+            ramp_steps=ramp_denom,
+            origin_step=ramp_origin_step,
+            origin_progress=ramp_origin_progress,
+        )
+        cfg.warm_append_progress = p
+        for block in ramp_blocks:
+            if block.append_progress != p:
+                block.append_progress = p
+
+    s3_growth_indices: list[int] | None = None
+    s3_donor_param_ids: set[int] = set()
+    s3_frozen_donor_params: list[torch.nn.Parameter] = []
     if args.train_expert is not None:
         force_route = bool(getattr(args, "train_expert_force_route", False))
         model.freeze_for_expert(
@@ -5845,10 +7371,14 @@ def _main_body(
             offload_inactive_experts=True,
             force_active=force_route,
         )
+        if getattr(args, "unload_inactive_experts", False):
+            park_note = "inactive sibling experts unloaded on meta, 0 B RAM"
+        else:
+            park_note = "inactive sibling experts parked on CPU RAM"
         route_note = " | forced 1/top_k route active" if force_route else ""
         print(
             f"FlexOlmo mode active: training ONLY expert {args.train_expert} "
-            f"(inactive sibling experts parked on CPU RAM{route_note})",
+            f"({park_note}{route_note})",
             flush=True,
         )
     elif getattr(args, "train_layers", None) is not None:
@@ -5886,8 +7416,28 @@ def _main_body(
             f"(trainable={tl_counts['trainable']:,}, frozen={tl_counts['frozen']:,})",
             flush=True,
         )
-    elif getattr(args, "tune", "full") in ("sparse-expert-outputs", "routers-only"):
-        if args.tune == "routers-only":
+    elif getattr(args, "tune", "full") in ("sparse-expert-outputs", "routers-only", "cplm-head", "solo-safe-c3"):
+        if args.tune == "cplm-head":
+            from orrery.sparse_adapters import configure_cplm_head
+
+            sparse_counts = configure_cplm_head(model)
+            mode_label = "CPLM pointer-head-only calibration mode"
+            if lowprec_opts["sr_bf16_weights"]:
+                from orrery.lowprec_training import apply_sr_bf16_weights
+
+                apply_sr_bf16_weights(model, include_embeddings=lowprec_opts["sr_bf16_include_embeddings"])
+        elif args.tune == "solo-safe-c3":
+            from orrery.sparse_adapters import configure_solo_safe_c3
+
+            if not (
+                getattr(cfg, "moe_use_domain_posterior_router", False)
+                or getattr(cfg, "moe_ordinary_shared_adapter_rank", 0)
+            ):
+                raise ValueError("Run python -m orrery.retrofit_solo_safe_c3 before --resume --tune solo-safe-c3")
+            sparse_counts = configure_solo_safe_c3(model)
+            mode_label = "Solo-safe C3 ordinary-dispatch calibration mode"
+            # Note: SR-BF16 is applied once after device placement (avoids double-calling apply_sr_bf16_weights).
+        elif args.tune == "routers-only":
             from orrery.sparse_adapters import configure_routers_only
 
             sparse_counts = configure_routers_only(model)
@@ -5901,13 +7451,23 @@ def _main_body(
 
             sparse_counts = configure_sparse_expert_outputs(model)
             mode_label = "Sparse expert-output + router calibration mode"
+            if lowprec_opts["sr_bf16_weights"]:
+                from orrery.lowprec_training import apply_sr_bf16_weights
+
+                apply_sr_bf16_weights(model, include_embeddings=lowprec_opts["sr_bf16_include_embeddings"])
         if model.model.engram is not None:
             engram_mode = "cpu"
         hero_cnt = int(sparse_counts.get("hero_alpha", 0))
         hero_str = f", hero_alpha={hero_cnt:,}" if hero_cnt else ""
+        cplm_cnt = int(sparse_counts.get("cplm_head", 0))
+        cplm_str = f", cplm_head={cplm_cnt:,}" if cplm_cnt else ""
+        post_cnt = int(sparse_counts.get("posterior_router", 0))
+        post_str = f", posterior_router={post_cnt:,}" if post_cnt else ""
+        adap_cnt = int(sparse_counts.get("ordinary_adapter", 0))
+        adap_str = f", ordinary_adapter={adap_cnt:,}" if adap_cnt else ""
         print(
             f"{mode_label} active: "
-            f"trainable={sparse_counts['trainable']:,} (routers={sparse_counts['routers']:,}{hero_str}, "
+            f"trainable={sparse_counts['trainable']:,} (routers={sparse_counts['routers']:,}{hero_str}{post_str}{adap_str}{cplm_str}, "
             f"expert_outputs={sparse_counts['expert_outputs']:,}), frozen={sparse_counts['frozen']:,}, "
             f"blocks={sparse_counts['routed_blocks']}",
             flush=True,
@@ -5942,6 +7502,21 @@ def _main_body(
         if getattr(args, "grad_checkpoint_every", 1) > 1:
             kept = apply_selective_checkpoint(model, args.grad_checkpoint_every)
             print(f"Selective checkpointing: {len(kept)} blocks keep activations (every {args.grad_checkpoint_every}th)", flush=True)
+        explicit_plan = apply_explicit_selective_checkpoint(
+            model,
+            full_layers=getattr(args, "grad_checkpoint_layers", None),
+            attn_layers=getattr(args, "grad_checkpoint_attn_layers", None),
+            ffn_layers=getattr(args, "grad_checkpoint_ffn_layers", None),
+        )
+        if explicit_plan is not None:
+            n_full = sum(1 for k in explicit_plan if k == "full_block")
+            n_attn = sum(1 for k in explicit_plan if k == "attn_only")
+            n_ffn = sum(1 for k in explicit_plan if k == "ffn_only")
+            print(
+                f"Selective checkpointing (explicit): full={n_full}, attn_only={n_attn}, ffn_only={n_ffn}, "
+                f"none={len(explicit_plan) - n_full - n_attn - n_ffn}",
+                flush=True,
+            )
 
     any_lowprec = (
         lowprec_opts["sr_bf16_weights"]
@@ -5951,7 +7526,10 @@ def _main_body(
     ocp_fp8_converted = 0
     ocp_fp8_currently_enabled = False
     cache_w_scales = False
-    ocp_fp8_should_decay = ocp_fp8_should_decay_tokens = set_ocp_fp8_enabled = bump_ocp_fp8_weight_generation = refresh_ocp_fp8_weight_scales = None
+    cache_fp8_w = False
+    ocp_fp8_cache_telemetry_state: dict[str, Any] = {}
+    ocp_fp8_should_decay = ocp_fp8_should_decay_tokens = set_ocp_fp8_enabled = bump_ocp_fp8_weight_generation = refresh_ocp_fp8_weight_scales = get_ocp_fp8_weight_scale_cache_stats = maintain_ocp_fp8_weight_scale_cache = None
+    fp8_verify_weight_scales_enabled = bool(getattr(args, "fp8_verify_weight_scales", False))
     sr_bf16_report: dict[str, Any] | None = None
 
     fp8_converted = 0
@@ -5961,7 +7539,9 @@ def _main_body(
         from orrery.lowprec_training import (
             bump_ocp_fp8_weight_generation,
             convert_to_ocp_fp8_linear,
+            get_ocp_fp8_weight_scale_cache_stats,
             is_rocm_rdna4_device,
+            maintain_ocp_fp8_weight_scale_cache,
             ocp_fp8_should_decay,
             ocp_fp8_should_decay_tokens,
             refresh_ocp_fp8_weight_scales,
@@ -6060,6 +7640,13 @@ def _main_body(
             bump_ocp_fp8_weight_generation(model, trainable_only=trainable_only)
         if refresh_ocp_fp8_weight_scales is not None and (cache_w_scales_active or cache_fp8_w_active) and ocp_fp8_currently_enabled:
             refresh_ocp_fp8_weight_scales(model)
+        if fp8_verify_weight_scales_enabled and maintain_ocp_fp8_weight_scale_cache is not None and ocp_fp8_currently_enabled:
+            run_ocp_fp8_cache_maintenance(
+                model,
+                force=False,
+                verify_weight_scales=True,
+                invalidate_on_mismatch=True,
+            )
 
     _sync_ocp_fp8_weight_scales(bump=False)
     fp8_active = (fp8_converted > 0) or (ocp_fp8_converted > 0)
@@ -6141,31 +7728,118 @@ def _main_body(
         if args.optimizer == "muon"
         else None
     }
-    if args.optimizer == "muon":
-        optimizer: Any = HybridMuonAdamW.from_model(
+    s3_resumed_unfrozen: bool | None = None
+    router_rows = {}
+    rehearsal = None
+    if getattr(args, "forced_rehearsal_weight", 0.0):
+        if ddp_active:
+            raise ValueError("Forced rehearsal requires a single process")
+        rehearsal = SpecialistRehearsal(
             model,
-            adam_lr=args.adam_lr,
-            muon_lr=args.muon_lr,
-            weight_decay=args.weight_decay,
-            engram_lr=args.engram_lr,
-            batched_ns=not args.no_batched_ns,
-            ns_bucket_bytes=ns_cap["bytes"],
-            compile_ns=args.compile_ns,
-            ns_mode=str(getattr(args, "muon_ns_mode", "standard")),
-            sr_weights=lowprec_opts["sr_bf16_weights"],
-            samuon_rho=lowprec_opts["samuon_rho"],
-            int8_block_size=int(getattr(args, "muon_int8_block_size", 2048)),
-            sr_seed_salt=pp_active["sr_seed_salt"],
-            small_block_fp32_dim=int(pp_active.get("muon_small_block_fp32_dim", 0)),
-            **{k: v for k, v in optim_opts.items() if k != "z_loss_coef"},
+            args.forced_rehearsal_weight,
+            args.orig_rehearsal_every,
+            phase1_every=int(getattr(args, "orig_rehearsal_every_phase1", 0) or 0),
+            switch_step=int(getattr(args, "orig_rehearsal_switch_step", 0) or 0),
         )
-    else:
-        optimizer = build_fused_adamw_with_sparse_engram(
+    if donor_lr_mult < 1.0 or growth_warmup_steps > 0:
+        s3_growth_indices = resolve_growth_layer_indices(
+            model,
+            resume_dir=args.resume,
+            train_layers_arg=getattr(args, "train_layers", None),
+        )
+        if ramp_mode:
+            if (args.optimizer != "adamw" or resolved_train_layers is not None or args.world_size > 1
+                    or ddp_active or getattr(args, "snoo_every", 0)
+                    or getattr(args, "diloco_role", None) or getattr(args, "coordinator", None)):
+                raise ValueError("Joint S3 requires single-process --optimizer adamw, full tuning and no outer optimizer")
+            router_rows = split_growth_router_rows(model, s3_growth_indices)
+            if not router_rows:
+                raise ValueError("Joint S3 expected copied layers with warm router rows")
+        _s3_growth_ids, s3_donor_param_ids = classify_growth_donor_params(model, s3_growth_indices)
+        if growth_warmup_steps > 0 and resume_file is not None:
+            s3_resumed_unfrozen = peek_s3_resume_unfrozen(
+                resume_file,
+                growth_warmup_steps=growth_warmup_steps,
+                trust_legacy_pickle=args.trust_legacy_state_pickle,
+            )
+        if growth_warmup_steps > 0 and not s3_resumed_unfrozen:
+            if resolved_train_layers is not None:
+                # --train-layers already froze donor params before placement; collect them for unfreeze at step W.
+                s3_frozen_donor_params = [
+                    p for p in unwrap_model(model).parameters() if id(p) in s3_donor_param_ids and not p.requires_grad
+                ]
+            else:
+                s3_frozen_donor_params = freeze_donor_params_for_growth_warmup(model, s3_donor_param_ids)
+            print(
+                f"S3 growth warmup active: freezing {len(s3_frozen_donor_params)} donor params for steps < "
+                f"{growth_warmup_steps} (growth_layers={s3_growth_indices}, donor_lr_mult={donor_lr_mult:g})",
+                flush=True,
+            )
+        elif s3_resumed_unfrozen:
+            # Post-unfreeze resume: ensure donor params are trainable so optimizer matches saved param_groups.
+            for p in unwrap_model(model).parameters():
+                if id(p) in s3_donor_param_ids and not p.requires_grad:
+                    p.requires_grad_(True)
+            print(
+                f"S3 resuming post-warmup (donor already unfrozen): donor_lr_mult={donor_lr_mult:g} "
+                f"(growth_layers={s3_growth_indices}, donor_params={len(s3_donor_param_ids)})",
+                flush=True,
+            )
+        else:
+            print(
+                f"S3 differential donor-LR active from step 0: donor_lr_mult={donor_lr_mult:g} "
+                f"(growth_layers={s3_growth_indices}, growth_params={len(_s3_growth_ids)}, "
+                f"donor_params={len(s3_donor_param_ids)})",
+                flush=True,
+            )
+
+    def _build_main_optimizer(
+        *,
+        donor_param_ids: Collection[int] | None = None,
+        donor_lr_mult_override: float = 1.0,
+    ) -> Any:
+        if args.optimizer == "muon":
+            return HybridMuonAdamW.from_model(
+                model,
+                adam_lr=args.adam_lr,
+                muon_lr=args.muon_lr,
+                weight_decay=args.weight_decay,
+                engram_lr=args.engram_lr,
+                batched_ns=not args.no_batched_ns,
+                ns_bucket_bytes=ns_cap["bytes"],
+                compile_ns=args.compile_ns,
+                ns_mode=str(getattr(args, "muon_ns_mode", "standard")),
+                sr_weights=lowprec_opts["sr_bf16_weights"],
+                samuon_rho=lowprec_opts["samuon_rho"],
+                int8_block_size=int(getattr(args, "muon_int8_block_size", 2048)),
+                sr_seed_salt=pp_active["sr_seed_salt"],
+                small_block_fp32_dim=int(pp_active.get("muon_small_block_fp32_dim", 0)),
+                donor_lr_mult=donor_lr_mult_override,
+                donor_param_ids=donor_param_ids,
+                **{k: v for k, v in optim_opts.items() if k != "z_loss_coef"},
+            )
+        if router_rows:
+            # Warmup omits prefix leaves entirely, including their step counter
+            # and any decoupled decay. Suffix identities persist across rebuild.
+            for prefix, _ in router_rows.values():
+                prefix.requires_grad_(donor_param_ids is not None)
+            if donor_param_ids is not None:
+                donor_param_ids = set(donor_param_ids) | {id(p) for p, _ in router_rows.values()}
+        return build_fused_adamw_with_sparse_engram(
             model,
             lr=args.adam_lr,
             weight_decay=args.weight_decay,
             engram_lr=args.engram_lr,
+            donor_lr_mult=donor_lr_mult_override,
+            donor_param_ids=donor_param_ids,
+            router_rows=router_rows,
         )
+
+    s3_warmup_active = bool(growth_warmup_steps > 0 and s3_donor_param_ids and not s3_resumed_unfrozen)
+    optimizer: Any = _build_main_optimizer(
+        donor_param_ids=s3_donor_param_ids if (s3_donor_param_ids and not s3_warmup_active) else None,
+        donor_lr_mult_override=donor_lr_mult if (s3_donor_param_ids and not s3_warmup_active) else 1.0,
+    )
     snoo_opts = snoo_opts_from_args(args)
     snoo: SNOOOuterOptimizer | None = None
 
@@ -6180,6 +7854,18 @@ def _main_body(
     base_wds = [g["weight_decay"] for g in optimizer.param_groups]
 
     train_model: torch.nn.Module = model
+    _split_block_at = getattr(args, "split_block_at", None)
+    if _split_block_at is not None:
+        _raw_lm = unwrap_model(model)
+        _inner_lm = _raw_lm.model
+        _n_blocks = len(_inner_lm.prelude) + len(_inner_lm.trunk) + len(_inner_lm.coda)
+        if type(_split_block_at) is not int or not 0 < _split_block_at < _n_blocks:
+            raise ValueError(f"--split-block-at must be an integer between 1 and {_n_blocks - 1}")
+        _split_blockers = _raw_lm.head_split_blockers() + _inner_lm.split_blockers(
+            getattr(_raw_lm.config, "num_recursions", None)
+        )
+        if _split_blockers:
+            raise ValueError(f"--split-block-at is incompatible with: {', '.join(_split_blockers)}")
     if ddp_active:
         ddp_device_ids = [device.index] if device.type == "cuda" else None
         train_model = torch.nn.parallel.DistributedDataParallel(
@@ -6435,6 +8121,21 @@ def _main_body(
         "train_expert": args.train_expert,
         **({"train_expert_force_route": True} if getattr(args, "train_expert_force_route", False) else {}),
         "train_layers": resolved_train_layers,
+        "donor_lr_mult": donor_lr_mult,
+        "growth_warmup_steps": growth_warmup_steps,
+        **({"s3_split_router": 1, "s3_inserted": sorted(s3_growth_indices)} if router_rows else {}),
+        **({"forced_rehearsal_weight": rehearsal.weight, "orig_rehearsal_every": rehearsal.every}
+           if rehearsal is not None else {}),
+        **(
+            {
+                "append_ramp_steps": ramp,
+                "append_mode": ramp_mode,
+                "append_base": cfg.warm_append_base,
+                "append_start": ramp_start,
+            }
+            if ramp_mode
+            else {}
+        ),
         **({"tune": args.tune} if getattr(args, "tune", "full") != "full" else {}),
         "seed": args.seed,
         "architecture": {
@@ -6658,6 +8359,9 @@ def _main_body(
                 saved_cfg.setdefault("fused_projections", False)
                 # States written before --train-layers existed trained all layers (None).
                 saved_cfg.setdefault("train_layers", None)
+                # States written before S3 differential donor-LR flags existed used 1.0x / 0 warmup.
+                saved_cfg.setdefault("donor_lr_mult", 1.0)
+                saved_cfg.setdefault("growth_warmup_steps", 0)
                 # States written with --tune full omit "tune" from run_config; normalize both sides for bilateral check.
                 saved_cfg.setdefault("tune", "full")
                 current_cfg = {
@@ -6701,6 +8405,7 @@ def _main_body(
 
             resumed = load_training_state(
                 resume_file,
+                mmap=False,
                 model=model,
                 optimizer=optimizer,
                 loader=shard_loader,
@@ -6735,6 +8440,13 @@ def _main_body(
                 run_config["end_step"] = args.steps
             extra = resumed.get("extra") or {}
             resumed_extra = dict(extra)
+            if ramp:
+                ramp_origin_step, ramp_origin_progress, ramp_denom = resolve_warm_append_origin(
+                    start_step=start_step,
+                    ramp_steps=ramp,
+                    saved_progress=ramp_start,
+                    resumed_extra=resumed_extra,
+                )
             non_pad_tokens = int(extra.get("non_pad_tokens", tokens_seen))
             resumed_nonfinite_skipped = int(extra.get("nonfinite_skipped_total", 0))
             if isinstance(extra.get("resume_global_tokens"), dict):
@@ -6964,6 +8676,12 @@ def _main_body(
                         f"(global_tokens={diloco_coord.global_tokens_seen:,}, {n_toggled} modules switched)",
                         flush=True,
                     )
+                if (resume_file is not None or args.resume is not None) and not (
+                    isinstance(saved_coord_state, Mapping)
+                    and isinstance(saved_coord_state.get("round_anchor"), Mapping)
+                ):
+                    ckpt_label = str(resume_file) if resume_file is not None else str(args.resume)
+                    diloco_coord.resume_coordinator_anchor(model, checkpoint_id=os.path.basename(ckpt_label))
                 bound_host, bound_port = diloco_coord.start_transport(
                     args.diloco_host,
                     int(args.diloco_port),
@@ -7313,6 +9031,8 @@ def _main_body(
         last_eval_train_s = 0.0
         last_eval_step = start_step
         seq_warmup_steps = int(round(planned_steps * args.seq_warmup_frac))
+        if ramp:
+            set_append_progress(start_step)
         model.train()
 
         # Cold compile vs warm throughput tracking
@@ -7476,6 +9196,20 @@ def _main_body(
                                 "save_reason": reason,
                                 "ns_bucket_bytes": ns_cap["bytes"],
                                 "nonfinite_skipped_total": nonfinite_skipped_total,
+                                **(
+                                    {"s3_donor_unfrozen": bool(not s3_warmup_active)}
+                                    if (donor_lr_mult < 1.0 or growth_warmup_steps > 0)
+                                    else {}
+                                ),
+                                **(
+                                    {
+                                        "warm_append_origin_step": int(ramp_origin_step),
+                                        "warm_append_origin_progress": float(ramp_origin_progress),
+                                        "warm_append_origin_denom": int(ramp_denom),
+                                    }
+                                    if (ramp_mode and ramp > 0)
+                                    else {}
+                                ),
                                 **({"resume_global_tokens": resume_gt_record} if resume_gt_record is not None else {}),
                                 **({"resume_rewarmup": rewarm_record} if rewarm_record is not None else {}),
                                 **({"snoo_state": snoo.state_dict()} if snoo is not None else {}),
@@ -7677,6 +9411,36 @@ def _main_body(
                 if profile_n > 0 and step == profile_start and not profile_state["done"] and profile_state["prof"] is None:
                     _profile_begin()
 
+                if s3_warmup_active and step >= growth_warmup_steps:
+                    optimizer, base_lrs, base_wds, clip_params, clip_param_ids, _s3_restored = (
+                        unfreeze_donor_and_rebuild_optimizer(
+                            model,
+                            optimizer,
+                            frozen_donor_params=s3_frozen_donor_params,
+                            donor_param_ids=s3_donor_param_ids,
+                            donor_lr_mult=donor_lr_mult,
+                            build_optimizer_fn=lambda *, donor_param_ids, donor_lr_mult: _build_main_optimizer(
+                                donor_param_ids=donor_param_ids,
+                                donor_lr_mult_override=donor_lr_mult,
+                            ),
+                        )
+                    )
+                    if args.sync_optimizer_timing:
+                        optimizer.sync_timing = True
+                    s3_warmup_active = False
+                    print(
+                        f"S3 growth warmup ended at step {step + 1}: unfroze {len(s3_frozen_donor_params)} donor "
+                        f"params at donor_lr_mult={donor_lr_mult:g} (preserved {_s3_restored} growth states)",
+                        flush=True,
+                    )
+                    _log_event(
+                        "s3_donor_unfreeze",
+                        step=step + 1,
+                        unfrozen_donor_params=len(s3_frozen_donor_params),
+                        preserved_growth_states=_s3_restored,
+                        donor_lr_mult=donor_lr_mult,
+                    )
+
                 if token_keyed and diloco_coord is not None:
                     actual_pos = diloco_coord.global_tokens_seen + diloco_round_tokens
                     crossed_decay = (not diloco_pre_decay_saved) and schedule.in_decay(actual_pos)
@@ -7775,7 +9539,15 @@ def _main_body(
                             cache_enabled=not args.grad_checkpoint,
                             cpu_bf16=bool(lowprec_opts["sr_bf16_weights"] and device.type == "cpu"),
                         ):
-                            out = train_model(input_ids=x, labels=y)
+                            if rehearsal is None:
+                                if _split_block_at is not None:
+                                    out = train_model(input_ids=x, labels=y, split_block_at=_split_block_at)
+                                else:
+                                    out = train_model(input_ids=x, labels=y)
+                            else:
+                                out, sub_batch = rehearsal.mixed_forward(
+                                    train_model, x, y, step, split_block_at=_split_block_at
+                                )
                             if token_weighted:
                                 # A micro-batch's loss is a mean over its supervised targets, so weigh it by that count
                                 # (relative to a fully supervised batch, which keeps the factor <= 1); the step then
@@ -7794,6 +9566,16 @@ def _main_body(
                                     mu_term = mu_loss(_emb_w_mu, mu_opts["mu_loss_coef"])
                                     loss = loss + (mu_term * micro_weight if token_weighted else mu_term / args.grad_accum)
                         loss.backward()
+                        if rehearsal is not None:
+                            forced = rehearsal.backward(
+                                train_model, sub_batch, micro_weight,
+                                training_autocast(
+                                    device, cache_enabled=not args.grad_checkpoint,
+                                    cpu_bf16=bool(lowprec_opts["sr_bf16_weights"] and device.type == "cpu"),
+                                ),
+                                split_block_at=_split_block_at,
+                            )
+                            loss = loss.detach() + forced
                     step_loss_t = step_loss_t + loss.detach().float()
                     if micro_tracker is not None:
                         # The pure CE term when the model reports one: --micro-loss-guard is a bound on CE.
@@ -7853,6 +9635,11 @@ def _main_body(
                     step_tokens_added = local_step_tokens
                     step_non_pad_added = None  # folded into the single step transfer below (zero extra sync)
 
+                if s3_warmup_active:
+                    # Frozen rows must not consume the global clipping budget.
+                    for full, (prefix, _) in router_rows.items():
+                        if full.grad is not None:
+                            full.grad[:prefix.shape[0]].zero_()
                 # Clip first (on the device, no sync), then ONE device-to-host transfer per optimizer step
                 # (not per microbatch) that carries both the loss and the gradient norm. Neither a NaN loss
                 # nor a NaN/Inf gradient is ever applied or saved.
@@ -8055,7 +9842,10 @@ def _main_body(
                             apply_mu_centering(_emb_w)
                     _raw_step_model = unwrap_model(model)
                     if getattr(_raw_step_model.config, "use_aux_loss_free_router", False) and _raw_step_model.model.router_requires_grad():
-                        _raw_step_model.update_aux_loss_free_router_biases()
+                        _raw_step_model.update_aux_loss_free_router_biases(
+                            frozen_prefixes={id(p): pre.shape[0] for p, (pre, _) in router_rows.items()}
+                            if s3_warmup_active else None
+                        )
                     if snoo is not None:
                         snoo_rec = snoo.step(model)
                         if snoo_rec is not None and is_main_process:
@@ -8066,6 +9856,8 @@ def _main_body(
                 # published, so an interrupt in between saves nothing rather than new weights under the old label.
                 new_loader_state = shard_loader.state_dict() if shard_loader is not None else None
                 steps_completed = step + 1
+                if ramp:
+                    set_append_progress(steps_completed)
                 worker_loader_step = steps_completed
                 boundary_tokens = tokens_seen
                 boundary_non_pad = non_pad_tokens
@@ -8342,6 +10134,14 @@ def _main_body(
                         f"tok={tokens_seen:,} | {session_tps:,.0f} tok/s | wall={total_wall_now:.1f}s",
                         flush=True,
                     )
+                    fp8_cache_stats = _collect_ocp_fp8_cache_telemetry(
+                        model,
+                        active=bool(ocp_fp8_currently_enabled and (cache_w_scales or cache_fp8_w)),
+                        precision_mode=(str(lowprec_opts["ocp_fp8_recipe"]) if ocp_fp8_currently_enabled else "bf16"),
+                        state=ocp_fp8_cache_telemetry_state,
+                        get_stats_fn=get_ocp_fp8_weight_scale_cache_stats,
+                    )
+                    pkm_slot_stats = _collect_pkm_dead_slot_stats(model)
                     _log_event(
                         "train",
                         step=steps_completed,
@@ -8360,6 +10160,8 @@ def _main_body(
                         **(_nfd.micro_loss_fields(micro_losses) if (_nfd is not None and micro_losses) else {}),
                         clip_frac=round(clip_window["clipped"] / clip_window["steps"], 4) if clip_window["steps"] else None,
                         **({"nonfinite_skipped_total": nonfinite_skipped_total} if nonfinite_skipped_total else {}),
+                        **({"ocp_fp8_weight_scale_cache": fp8_cache_stats} if fp8_cache_stats is not None else {}),
+                        **({"pkm_dead_slots": pkm_slot_stats} if pkm_slot_stats is not None else {}),
                         **cuda_memory_fields(device),
                         **({"family_mix": shard_loader.family_stats()} if isinstance(shard_loader, MixedFamilyLoader) else {}),
                     )
@@ -8900,6 +10702,7 @@ def _main_body(
             "val_split_blob": bool(getattr(args, "val_split_blob", True)),
             "val_split_blob_unavailable": (val_blob_split.unavailable if val_blob_split is not None else _blob_reason),
             "optimizer_state_mb": round(optimizer.optimizer_state_bytes() / (1024 ** 2), 2),
+            "optimizer_ns_flops": int(optimizer.newton_schulz_step_flops()) if hasattr(optimizer, "newton_schulz_step_flops") else 0,
             "gpu_optimizer_state_mb": round(optimizer.optimizer_state_bytes(device.type) / (1024 ** 2), 2) if device.type != "cpu" else 0.0,
             "cpu_optimizer_state_mb": round(optimizer.optimizer_state_bytes("cpu") / (1024 ** 2), 2),
             "engram_stats": engram_telemetry,
@@ -8962,8 +10765,9 @@ def _main_body(
                 intra_doc_selfcheck=intra_doc_info["selfcheck"],
                 intra_doc_fallback_reason=intra_doc_info["fallback_reason"],
                 final_val_linear=final_val_linear,
-                **run_cost,
-                **{k: v for k, v in final_record.items() if k.startswith("val_")},
+                # Merge into ONE mapping: run_cost and the final eval record both carry `val_split_blob_unavailable`
+                # (and can carry other `val_*` keys); two `**` splats with a shared key raise TypeError at run_end.
+                **{**run_cost, **{k: v for k, v in final_record.items() if k.startswith("val_")}},
             )
             if args.export_gguf is not None and not args.no_final_save and not skip_post_loop_work:
                 from orrery.export_gguf import export_orrery_to_gguf

@@ -91,6 +91,40 @@ def select_docs(docs: list[tuple[str, int]], budget: int) -> list[str]:
     return out
 
 
+def select_source_docs_for_budget(
+    docs: list[tuple[str, int]],
+    token_budget: int,
+    *,
+    source: str = "",
+) -> dict[str, Any]:
+    """Deterministically select capped documents via ``select_docs`` with duplicate-identity hygiene.
+
+    Returns aggregate provenance suitable for manifest emission (permutation-independent and nested
+    across increasing budgets).
+    """
+    if isinstance(token_budget, bool) or not isinstance(token_budget, int) or token_budget < 0:
+        raise MixCapError(f"token_budget must be a non-negative integer, got {token_budget!r}")
+    seen: dict[str, int] = {}
+    for raw_sha, raw_tok in docs:
+        sha = str(raw_sha)
+        if isinstance(raw_tok, bool) or not isinstance(raw_tok, int) or raw_tok < 0:
+            raise MixCapError(f"document token count must be a non-negative integer for {sha!r}")
+        if sha in seen and seen[sha] != raw_tok:
+            raise MixCapError(f"conflicting token counts for duplicate document identity {sha!r}: {seen[sha]} vs {raw_tok}")
+        seen[sha] = raw_tok
+    unique_docs = [(sha, seen[sha]) for sha in sorted(seen)]
+    selected_ids = select_docs(unique_docs, token_budget)
+    selected_tokens = sum(seen[sha] for sha in selected_ids)
+    return {
+        "source": source,
+        "token_budget": int(token_budget),
+        "selected_doc_ids": selected_ids,
+        "selected_docs": len(selected_ids),
+        "selected_tokens": selected_tokens,
+        "selector_version": "mixcap_unit_key_prefix_v1",
+    }
+
+
 def plan_budgets(reports: list[dict[str, Any]], caps: dict[str, Any], v4_tokens: dict[str, int],
                  priorities: dict[str, int]) -> dict[str, Any]:
     """Largest per (source, language) budgets satisfying every cap, from measured token reports only."""
@@ -134,5 +168,23 @@ def plan_budgets(reports: list[dict[str, Any]], caps: dict[str, Any], v4_tokens:
     plan["hms_ceiling_total"] = sum(ceilings.values())
     plan["hms_requested_total"] = sum(sum(b["measured"].values()) for b in budgets.values() if b["family"] == "human_model_selected")
     plan["hms_planned_total"] = sum(sum(b["tokens"].values()) for b in budgets.values() if b["family"] == "human_model_selected")
+    selected_by_source: dict[str, dict[str, Any]] = {}
+    for rep in sorted(reports, key=lambda r: r["source"]):
+        doc_items = rep.get("doc_items")
+        if doc_items is not None:
+            src = rep["source"]
+            src_budget = sum(budgets[src]["tokens"].values())
+            norm_items: list[tuple[str, int]] = []
+            for d in doc_items:
+                if isinstance(d[1], bool):
+                    raise MixCapError(f"document token count must be an integer, got bool for {d[0]!r}")
+                norm_items.append((str(d[0]), int(d[1])))
+            selected_by_source[src] = select_source_docs_for_budget(
+                norm_items,
+                src_budget,
+                source=src,
+            )
+    if selected_by_source:
+        plan["selected_docs"] = selected_by_source
     plan["violations"] = check_plan(plan, caps)
     return plan

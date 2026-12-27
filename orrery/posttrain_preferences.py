@@ -9,6 +9,7 @@ import random
 import sys
 from array import array
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
@@ -29,6 +30,7 @@ from orrery.checkpointing import (
     restore_rng_state,
 )
 from orrery.configuration_orrery import OrreryConfig
+from orrery.dpo_batch_planner import PLANNER_MODES as DPO_PLANNER_MODES, plan_pairs_for_mode
 from orrery.modeling_orrery import OrreryForCausalLM, set_attention_backend, unwrap_compiled_model
 from orrery.posttrain_code import (
     _atomic_torch_save,
@@ -45,6 +47,7 @@ from orrery.posttrain_code import (
     write_best_blob,
 )
 from orrery.sparse_adapters import (
+    configure_cplm_head,
     configure_shared_expert,
     configure_sparse_expert_outputs,
     load_sparse_parameter_state,
@@ -110,8 +113,6 @@ def read_preferences(path, tokenizer, max_length, limit, max_pairs_per_prompt=1,
             if pair in seen_pairs or per_prompt.get(key, 0) >= max_pairs_per_prompt:
                 counts["duplicate"] += 1
                 continue
-            seen_pairs.add(pair)
-            per_prompt[key] = per_prompt.get(key, 0) + 1
             keys.add(key)
             if len(rows) >= limit:
                 counts["beyond_limit"] += 1
@@ -123,6 +124,8 @@ def read_preferences(path, tokenizer, max_length, limit, max_pairs_per_prompt=1,
             if any(answer is None for answer in answers):
                 counts["too_long"] += 1
                 continue
+            seen_pairs.add(pair)
+            per_prompt[key] = per_prompt.get(key, 0) + 1
             compact = [
                 {"input_ids": array("I", row["input_ids"]), "target_tokens": row["target_tokens"],
                      "answer_start": len(row["input_ids"]) - row["target_tokens"]}
@@ -156,12 +159,15 @@ def sequence_logprobs(
     *,
     return_aux_loss: bool = False,
     return_lengths: bool = False,
+    causal_right_padding: bool = False,
 ):
     """Sum shifted assistant-token log probabilities without prompt or padding targets."""
     raw_model = model
     while hasattr(raw_model, "_orig_mod"):
         raw_model = raw_model._orig_mod
     extra_fwd_kw = _unpacked_chat_fwd_kwargs(raw_model)
+    if causal_right_padding and "attention_mask" in batch:
+        extra_fwd_kw = {**extra_fwd_kw, "causal_right_padding": True}
     outputs = model.model(
         input_ids=batch["input_ids"],
         attention_mask=batch.get("attention_mask"),
@@ -176,22 +182,41 @@ def sequence_logprobs(
     counts_list = keep_mask.sum(dim=1).tolist()
     if any(c == 0 for c in counts_list):
         raise ValueError("Every preference answer needs at least one supervised token")
-    flat_keep = keep_mask.reshape(-1)
-    all_states = hidden.reshape(-1, hidden.shape[-1])[flat_keep]
-    all_labels = targets.reshape(-1)[flat_keep]
     step_chunk = max(1, int(chunk_size))
-    use_ckpt = torch.is_grad_enabled() and (all_states.requires_grad or raw_model.lm_head.weight.requires_grad)
-    token_chunks = []
-    for start in range(0, all_states.shape[0], step_chunk):
-        x = all_states[start : start + step_chunk]
-        y = all_labels[start : start + step_chunk]
-        if use_ckpt:
-            val = checkpoint(_head_logprob_tokens, x, raw_model.lm_head.weight, y, softcap, use_reentrant=False)
-        else:
-            val = _head_logprob_tokens(x, raw_model.lm_head.weight, y, softcap)
-        token_chunks.append(val)
-    all_token_lp = token_chunks[0] if len(token_chunks) == 1 else torch.cat(token_chunks, dim=0)
-    stacked = torch.stack([seg.sum() for seg in torch.split(all_token_lp, counts_list)])
+    if getattr(raw_model, "cplm_head", None) is not None:
+        use_ckpt = torch.is_grad_enabled() and (
+            outputs.last_hidden_state.requires_grad
+            or raw_model.lm_head.weight.requires_grad
+            or any(p.requires_grad for p in raw_model.cplm_head.parameters())
+        )
+        per_tok_nll, _, _ = raw_model.cplm_head.forward_nll(
+            outputs.last_hidden_state,
+            batch["input_ids"],
+            targets,
+            raw_model.lm_head.weight,
+            attention_mask=batch.get("attention_mask"),
+            bos_token_id=getattr(raw_model.config, "bos_token_id", None),
+            softcap=softcap,
+            chunk_size=step_chunk,
+            use_chunked=use_ckpt,
+        )
+        stacked = (-per_tok_nll * keep_mask.to(per_tok_nll.dtype)).sum(dim=1)
+    else:
+        flat_keep = keep_mask.reshape(-1)
+        all_states = hidden.reshape(-1, hidden.shape[-1])[flat_keep]
+        all_labels = targets.reshape(-1)[flat_keep]
+        use_ckpt = torch.is_grad_enabled() and (all_states.requires_grad or raw_model.lm_head.weight.requires_grad)
+        token_chunks = []
+        for start in range(0, all_states.shape[0], step_chunk):
+            x = all_states[start : start + step_chunk]
+            y = all_labels[start : start + step_chunk]
+            if use_ckpt:
+                val = checkpoint(_head_logprob_tokens, x, raw_model.lm_head.weight, y, softcap, use_reentrant=False)
+            else:
+                val = _head_logprob_tokens(x, raw_model.lm_head.weight, y, softcap)
+            token_chunks.append(val)
+        all_token_lp = token_chunks[0] if len(token_chunks) == 1 else torch.cat(token_chunks, dim=0)
+        stacked = torch.stack([seg.sum() for seg in torch.split(all_token_lp, counts_list)])
     len_tensor = (
         torch.tensor([float(c) for c in counts_list], device=stacked.device, dtype=torch.float32)
         if return_lengths
@@ -219,12 +244,14 @@ def preference_loss(
     simpo_gamma: float = 0.5,
 ):
     if loss_type == "simpo":
-        if chosen_lengths is None or rejected_lengths is None:
-            raise ValueError("SimPO requires chosen_lengths and rejected_lengths")
-        chosen_avg = chosen / chosen_lengths.to(device=chosen.device, dtype=torch.float32).clamp(min=1.0)
-        rejected_avg = rejected / rejected_lengths.to(device=rejected.device, dtype=torch.float32).clamp(min=1.0)
-        margin = beta * (chosen_avg - rejected_avg) - simpo_gamma
-        return -F.logsigmoid(margin), margin
+        return simpo_loss(
+            chosen,
+            rejected,
+            chosen_lengths,
+            rejected_lengths,
+            beta=beta,
+            gamma=simpo_gamma,
+        )
     if loss_type != "dpo":
         raise ValueError(f"Unsupported preference loss_type={loss_type!r}")
     if reference_chosen is None or reference_rejected is None:
@@ -235,15 +262,12 @@ def preference_loss(
 
 def simpo_loss(chosen, rejected, chosen_lengths, rejected_lengths, beta: float, gamma: float = 0.5):
     """Reference-free length-normalized SimPO preference loss (arXiv:2405.14734)."""
-    return preference_loss(
-        chosen,
-        rejected,
-        beta=beta,
-        loss_type="simpo",
-        chosen_lengths=chosen_lengths,
-        rejected_lengths=rejected_lengths,
-        simpo_gamma=gamma,
-    )
+    if chosen_lengths is None or rejected_lengths is None:
+        raise ValueError("SimPO requires chosen_lengths and rejected_lengths")
+    chosen_avg = chosen / chosen_lengths.to(device=chosen.device, dtype=torch.float32).clamp(min=1.0)
+    rejected_avg = rejected / rejected_lengths.to(device=rejected.device, dtype=torch.float32).clamp(min=1.0)
+    margin = beta * (chosen_avg - rejected_avg) - gamma
+    return -F.logsigmoid(margin), margin
 
 
 def score_pairs(
@@ -273,9 +297,11 @@ def score_pairs(
             batch = collate_examples(c_examples + r_examples, tokenizer.pad_token_id, device)
             with _autocast(device):
                 if return_lengths:
-                    scores, lengths = sequence_logprobs(model, batch, chunk_size, return_lengths=True)
+                    scores, lengths = sequence_logprobs(
+                        model, batch, chunk_size, return_lengths=True, causal_right_padding=True
+                    )
                     return scores[:n_rows], scores[n_rows:], lengths[:n_rows], lengths[n_rows:]
-                scores = sequence_logprobs(model, batch, chunk_size)
+                scores = sequence_logprobs(model, batch, chunk_size, causal_right_padding=True)
                 return [scores[:n_rows], scores[n_rows:]]
 
     result = []
@@ -286,23 +312,27 @@ def score_pairs(
         with _autocast(device):
             if return_aux_loss and return_lengths:
                 score, length, aux = sequence_logprobs(
-                    model, batch, chunk_size, return_aux_loss=True, return_lengths=True
+                    model, batch, chunk_size, return_aux_loss=True, return_lengths=True, causal_right_padding=True
                 )
                 result.append(score)
                 lengths.append(length)
                 if aux is not None:
                     aux_terms.append(aux)
             elif return_aux_loss:
-                score, aux = sequence_logprobs(model, batch, chunk_size, return_aux_loss=True)
+                score, aux = sequence_logprobs(
+                    model, batch, chunk_size, return_aux_loss=True, causal_right_padding=True
+                )
                 result.append(score)
                 if aux is not None:
                     aux_terms.append(aux)
             elif return_lengths:
-                score, length = sequence_logprobs(model, batch, chunk_size, return_lengths=True)
+                score, length = sequence_logprobs(
+                    model, batch, chunk_size, return_lengths=True, causal_right_padding=True
+                )
                 result.append(score)
                 lengths.append(length)
             else:
-                result.append(sequence_logprobs(model, batch, chunk_size))
+                result.append(sequence_logprobs(model, batch, chunk_size, causal_right_padding=True))
     aux_loss = sum(aux_terms) / len(aux_terms) if aux_terms else None
     if return_aux_loss and return_lengths:
         return result[0], result[1], lengths[0], lengths[1], aux_loss
@@ -311,6 +341,42 @@ def score_pairs(
     if return_lengths:
         return result[0], result[1], lengths[0], lengths[1]
     return result
+
+
+def plan_update_pair_groups(
+    groups: list[list[dict]],
+    planner_mode: str,
+    token_cap: int,
+    *,
+    max_pairs: int = 16,
+    max_length: int = 8192,
+    pad_multiple: int = 8,
+) -> list[tuple[list[dict], bool]]:
+    """Partition one logical optimizer update's pairs using ``planner_mode``.
+
+    Returns ``(sub_batch_rows, split_sides)`` tuples preserving 100% of the exact
+    pair membership inside the optimizer step. When ``planner_mode == 'legacy'``,
+    returns ``[(g, False) for g in groups]`` unchanged.
+    """
+    mode_norm = str(planner_mode).strip().lower()
+    if mode_norm == "legacy":
+        return [(g, False) for g in groups]
+    if mode_norm not in DPO_PLANNER_MODES:
+        raise ValueError(f"Unsupported --dpo-batch-planner={planner_mode!r}; expected one of {DPO_PLANNER_MODES}")
+    flat_rows = [row for g in groups for row in g]
+    if not flat_rows:
+        return []
+    pair_lens = [(len(row["chosen"]["input_ids"]), len(row["rejected"]["input_ids"])) for row in flat_rows]
+    batches = plan_pairs_for_mode(
+        pair_lens,
+        mode_norm,
+        token_cap,
+        max_pairs=max_pairs,
+        max_length=max_length,
+        pad_multiple=pad_multiple,
+        allow_split_fallback=True,
+    )
+    return [([flat_rows[i] for i in batch.indices], batch.split_sides) for batch in batches]
 
 
 @torch.no_grad()
@@ -324,12 +390,58 @@ def _score_pairs_no_grad_sorted(
     max_batch_tokens: int,
     max_batch_seqs: int = 16,
     return_lengths: bool = False,
+    planner_mode: str = "legacy",
 ):
-    """Score (chosen, rejected) pairs under no_grad by length-sorting sequences to minimize padding & weight sweeps."""
+    """Score (chosen, rejected) pairs under no_grad by length-sorting sequences or exact DP pair fusion."""
     n_pairs = len(rows)
     if n_pairs == 0:
         empty = torch.empty((0,), dtype=torch.float32, device=device)
         return (empty, empty, empty, empty) if return_lengths else (empty, empty)
+
+    eff_token_cap = max(8, int(max_batch_tokens))
+    eff_seq_cap = max(1, int(max_batch_seqs))
+    eval_chunk = max(int(chunk_size), 512)
+    mode_norm = str(planner_mode).strip().lower()
+    if mode_norm != "legacy":
+        pair_lens = [(len(r["chosen"]["input_ids"]), len(r["rejected"]["input_ids"])) for r in rows]
+        max_len = max(math.ceil(max(c, r) / 8) * 8 for c, r in pair_lens)
+        planned = plan_pairs_for_mode(
+            pair_lens,
+            mode_norm,
+            eff_token_cap,
+            max_pairs=max(1, eff_seq_cap // 2),
+            max_length=max_len,
+            pad_multiple=8,
+            allow_split_fallback=True,
+        )
+        all_scores = torch.empty((2 * n_pairs,), dtype=torch.float32, device=device)
+        all_lengths = torch.empty((2 * n_pairs,), dtype=torch.float32, device=device) if return_lengths else None
+        for batch in planned:
+            sub_rows = [rows[i] for i in batch.indices]
+            idx_c = torch.tensor([2 * i for i in batch.indices], dtype=torch.long, device=device)
+            idx_r = torch.tensor([2 * i + 1 for i in batch.indices], dtype=torch.long, device=device)
+            pack_cap = 0 if batch.split_sides else eff_token_cap
+            if return_lengths:
+                sc_c, sc_r, ln_c, ln_r = score_pairs(
+                    model, tokenizer, sub_rows, device, eval_chunk, return_lengths=True, pair_pack_max_tokens=pack_cap
+                )
+                all_scores.index_copy_(0, idx_c, sc_c)
+                all_scores.index_copy_(0, idx_r, sc_r)
+                assert all_lengths is not None
+                all_lengths.index_copy_(0, idx_c, ln_c)
+                all_lengths.index_copy_(0, idx_r, ln_r)
+            else:
+                sc_c, sc_r = score_pairs(
+                    model, tokenizer, sub_rows, device, eval_chunk, pair_pack_max_tokens=pack_cap
+                )
+                all_scores.index_copy_(0, idx_c, sc_c)
+                all_scores.index_copy_(0, idx_r, sc_r)
+        pairs_sc = all_scores.view(n_pairs, 2)
+        if return_lengths:
+            assert all_lengths is not None
+            pairs_ln = all_lengths.view(n_pairs, 2)
+            return pairs_sc[:, 0], pairs_sc[:, 1], pairs_ln[:, 0], pairs_ln[:, 1]
+        return pairs_sc[:, 0], pairs_sc[:, 1]
 
     flat_items = []
     for idx, row in enumerate(rows):
@@ -340,9 +452,6 @@ def _score_pairs_no_grad_sorted(
             flat_items.append((pad_w, seq_len, 2 * idx + side_off, ex))
     flat_items.sort(key=lambda item: (item[0], item[1], item[2]))
 
-    eff_token_cap = max(8, int(max_batch_tokens))
-    eff_seq_cap = max(1, int(max_batch_seqs))
-    eval_chunk = max(int(chunk_size), 512)
     all_scores = torch.empty((2 * n_pairs,), dtype=torch.float32, device=device)
     all_lengths = torch.empty((2 * n_pairs,), dtype=torch.float32, device=device) if return_lengths else None
 
@@ -361,12 +470,14 @@ def _score_pairs_no_grad_sorted(
         batch = collate_examples([g[3] for g in group], tokenizer.pad_token_id, device)
         with _autocast(device):
             if return_lengths:
-                sc, ln = sequence_logprobs(model, batch, eval_chunk, return_lengths=True)
+                sc, ln = sequence_logprobs(
+                    model, batch, eval_chunk, return_lengths=True, causal_right_padding=True
+                )
                 all_scores.index_copy_(0, orig_indices, sc)
                 assert all_lengths is not None
                 all_lengths.index_copy_(0, orig_indices, ln)
             else:
-                sc = sequence_logprobs(model, batch, eval_chunk)
+                sc = sequence_logprobs(model, batch, eval_chunk, causal_right_padding=True)
                 all_scores.index_copy_(0, orig_indices, sc)
 
     pairs_sc = all_scores.view(n_pairs, 2)
@@ -391,6 +502,7 @@ def evaluate_preferences(
     simpo_gamma: float = 0.5,
     sft_nll_coef: float = 0.0,
     max_batch_tokens: int | None = None,
+    planner_mode: str = "legacy",
 ):
     was_training = model.training
     try:
@@ -419,6 +531,7 @@ def evaluate_preferences(
             max_batch_tokens=token_budget,
             max_batch_seqs=seq_cap,
             return_lengths=True,
+            planner_mode=planner_mode,
         )
         if loss_type == "simpo":
             pref_losses, margin = preference_loss(
@@ -465,6 +578,42 @@ def evaluate_preferences(
     }
 
 
+def materialize_preference_schedule(
+    num_train: int,
+    *,
+    seed: int,
+    steps: int,
+    grad_accum: int,
+    batch_size: int,
+) -> tuple[list[list[list[int]]], list[int]]:
+    """Materialize the exact deterministic `(step -> microbatch -> pair_indices)` schedule and sorted unique indices."""
+    n = int(num_train)
+    n_steps = int(steps)
+    n_accum = int(grad_accum)
+    bsz = int(batch_size)
+    if n <= 0 or n_steps <= 0 or n_accum <= 0 or bsz <= 0:
+        return [], []
+    epoch = 0
+    cursor = 0
+    order = list(range(n))
+    random.Random(int(seed) + epoch).shuffle(order)
+    step_groups: list[list[list[int]]] = []
+    seen: set[int] = set()
+    for _ in range(n_steps):
+        groups: list[list[int]] = []
+        for _ in range(n_accum):
+            if cursor >= n:
+                cursor, epoch = 0, epoch + 1
+                order = list(range(n))
+                random.Random(int(seed) + epoch).shuffle(order)
+            selected_idx = order[cursor : cursor + bsz]
+            cursor += len(selected_idx)
+            groups.append(selected_idx)
+            seen.update(selected_idx)
+        step_groups.append(groups)
+    return step_groups, sorted(seen)
+
+
 def scheduled_lr(step: int, steps: int, base_lr: float, warmup: int, schedule: str = "constant", min_ratio: float = 0.1) -> float:
     """Compute optimizer LR for zero-indexed ``step`` under ``constant`` (warmup-only) or ``cosine`` decay."""
     if warmup > 0 and step < warmup:
@@ -495,8 +644,12 @@ def build_parser():
                    help="LR schedule after linear warmup (default constant; cosine decays to 10%% of --lr).")
     p.add_argument("--allow-agent-markers", action="store_true",
                    help="Allow Orrery agent/coding content markers (<tool_call>, <tool_response>, <think>, <|file_sep|>, FIM) in DPO pairs while still banning turn-forging/reserved tokens.")
-    p.add_argument("--tune", choices=("full", "shared-expert", "shared-expert-outputs", "sparse-expert-outputs"), default="full",
-                   help="Parameter scope to optimize. 'shared-expert-outputs' / 'shared-expert' (SEAL) freeze routed specialist experts and keep frozen weights in native checkpoint dtype (BF16) while optimizing trainable weights in FP32 to fit 3B+ MoE in 16 GB VRAM without BF16 RTN update erasure.")
+    p.add_argument("--tune", choices=("full", "shared-expert", "shared-expert-outputs", "sparse-expert-outputs", "cplm-head"), default="full",
+                   help="Parameter scope to optimize. 'shared-expert-outputs' / 'shared-expert' (SEAL) or 'cplm-head' freeze routed specialist experts and keep frozen weights in native checkpoint dtype (BF16) while optimizing trainable weights in FP32 to fit 3B+ MoE in 16 GB VRAM without BF16 RTN update erasure.")
+    p.add_argument("--use-cplm-uncertainty-gate", action="store_true",
+                   help="Attach or upgrade policy CPLM pointer head with Wave-7 10-feature stop-grad uncertainty + match-margin mixture gate.")
+    p.add_argument("--use-cplm-support-tilt", action="store_true",
+                   help="Attach or upgrade policy CPLM pointer head with 12-feature zero-init active-support log-odds partition tilt (+13 params).")
     p.add_argument("--loss-type", choices=("dpo", "simpo"), default="dpo",
                    help="Preference objective: 'dpo' (frozen SFT reference) or 'simpo' (reference-free length-normalized average logprob margin, arXiv:2405.14734).")
     p.add_argument("--simpo-gamma", type=float, default=0.5,
@@ -516,6 +669,10 @@ def build_parser():
     p.add_argument("--grad-checkpoint", action="store_true")
     p.add_argument("--fused-projections", action="store_true",
                    help="Pack GQA q/k/v into qkv_proj and SwiGLU gate/up into gate_up_proj during reference scoring and training, unfusing cleanly on export.")
+    p.add_argument("--dpo-batch-planner", choices=DPO_PLANNER_MODES, default="legacy",
+                   help="Update-preserving DPO pair-fusion batch planner: 'legacy' (default) or exact monotone-queue DP ('exact_passes', 'exact_padding', 'exact_attention').")
+    p.add_argument("--dpo-batch-token-cap", type=int, default=16384,
+                   help="Per-call fused token cap (2 * pairs * aligned_width) for --dpo-batch-planner (default 16384).")
     p.add_argument("--use-aux-loss-free-router", action="store_true",
                    help="Enable DeepSeek-V3 / GLM-4.5 aux-loss-free router bias balancing (`exp_probs_b`)")
     p.add_argument("--router-bias-update-speed", type=float, default=None,
@@ -540,6 +697,8 @@ def main(argv=None):
         raise ValueError("--simpo-gamma must be finite and non-negative")
     if not math.isfinite(args.sft_nll_coef) or args.sft_nll_coef < 0.0:
         raise ValueError("--sft-nll-coef must be finite and non-negative")
+    if args.dpo_batch_token_cap < 8:
+        raise ValueError("--dpo-batch-token-cap must be >= 8")
     if args.router_bias_update_speed is not None and (
         not math.isfinite(args.router_bias_update_speed) or args.router_bias_update_speed < 0.0
     ):
@@ -587,9 +746,17 @@ def main(argv=None):
             "max_pairs_per_prompt", "allow_agent_markers", "lr_schedule", "tune",
             "loss_type", "simpo_gamma", "sft_nll_coef", "compile",
             "fused_projections", "use_aux_loss_free_router", "router_bias_update_speed",
-            "router_bias_mode", "router_aux_loss_coef",
+            "router_bias_mode", "router_aux_loss_coef", "use_cplm_uncertainty_gate", "use_cplm_support_tilt",
+            "dpo_batch_planner", "dpo_batch_token_cap",
         )
     }
+    if args.dpo_batch_planner != "legacy":  # absent at the default so older checkpoints still resume
+        config["dpo_batch_planner"] = args.dpo_batch_planner
+        config["dpo_batch_token_cap"] = args.dpo_batch_token_cap
+    if args.use_cplm_uncertainty_gate:
+        config["use_cplm_uncertainty_gate"] = True
+    if getattr(args, "use_cplm_support_tilt", False):
+        config["use_cplm_support_tilt"] = True
     if args.compile:
         config["compile"] = True
     if args.max_pairs_per_prompt != 1:  # absent at the default so older checkpoints still resume
@@ -630,8 +797,14 @@ def main(argv=None):
     if (wants_alf or args.router_aux_loss_coef is not None) and policy_cfg.num_experts <= 1:
         raise ValueError("Aux-loss-free router options require a model with routed experts")
     if sparse_tuning:
-        if policy_cfg.num_experts <= 1:
+        if args.tune != "cplm-head" and policy_cfg.num_experts <= 1:
             raise ValueError(f"--tune {args.tune} requires a model with routed experts")
+        if args.tune == "cplm-head" and not (
+            getattr(policy_cfg, "use_cplm_head", False)
+            or getattr(args, "use_cplm_uncertainty_gate", False)
+            or getattr(args, "use_cplm_support_tilt", False)
+        ):
+            raise ValueError("--tune cplm-head requires a checkpoint with use_cplm_head=True (or --use-cplm-uncertainty-gate / --use-cplm-support-tilt)")
         if args.tune == "sparse-expert-outputs":
             use_alf_cfg = bool(getattr(policy_cfg, "use_aux_loss_free_router", False)) or wants_alf
             coef_cfg = (
@@ -675,12 +848,27 @@ def main(argv=None):
             for row in rows:
                 row["reference"] = (0.0, 0.0)
     else:
+        _, scheduled_train_indices = materialize_preference_schedule(
+            len(train),
+            seed=args.seed,
+            steps=args.steps,
+            grad_accum=args.grad_accum,
+            batch_size=args.batch_size,
+        )
         score_path = args.out / "reference_scores.pt"
         if args.resume:
             cached = load_state_file(score_path, mmap=use_mmap)
             if cached["config"] != config or len(cached["train"]) != len(train) or len(cached["validation"]) != len(validation):
                 raise ValueError("Reference scores do not match the source checkpoints, data or run configuration")
             train_scores, val_scores = cached["train"], cached["validation"]
+            for req_idx in scheduled_train_indices:
+                pair_val = train_scores[req_idx]
+                if (
+                    pair_val is None
+                    or len(pair_val) != 2
+                    or not all(math.isfinite(float(v)) for v in pair_val)
+                ):
+                    raise ValueError(f"Cached reference scores missing scheduled training pair index {req_idx}")
         else:
             reference = OrreryForCausalLM.from_pretrained(reference_path, local_files_only=True, **load_dtype_kwargs).to(device).eval()
             if reference.config.use_engram or reference.config.max_position_embeddings < args.max_length:
@@ -691,7 +879,11 @@ def main(argv=None):
             set_attention_backend(reference, args.attn_backend)
             if args.compile:
                 compile_posttrain_blocks(reference)
-            ref_token_budget = max(int(args.max_length), int(args.batch_size) * int(args.max_length))
+            ref_token_budget = (
+                int(args.dpo_batch_token_cap)
+                if args.dpo_batch_planner != "legacy"
+                else max(int(args.max_length), int(args.batch_size) * int(args.max_length))
+            )
             ref_seq_cap = max(int(args.batch_size) * 2, 16)
             def precompute(rows):
                 c_all, r_all = _score_pairs_no_grad_sorted(
@@ -702,23 +894,44 @@ def main(argv=None):
                     args.head_chunk_size,
                     max_batch_tokens=ref_token_budget,
                     max_batch_seqs=ref_seq_cap,
+                    planner_mode=args.dpo_batch_planner,
                 )
                 values = torch.stack([c_all, r_all], dim=1).cpu().tolist()
                 if not all(math.isfinite(value) for pair in values for value in pair):
                     raise ValueError("Frozen reference scores are nonfinite")
                 return values
-            train_scores, val_scores = precompute(train), precompute(validation)
-            _atomic_torch_save({"config": config, "train": train_scores, "validation": val_scores}, score_path)
+            scheduled_rows = [train[idx] for idx in scheduled_train_indices]
+            scheduled_scores = precompute(scheduled_rows)
+            train_scores = [None] * len(train)
+            for idx, sc_pair in zip(scheduled_train_indices, scheduled_scores, strict=True):
+                train_scores[idx] = sc_pair
+            val_scores = precompute(validation)
+            _atomic_torch_save(
+                {
+                    "config": config,
+                    "train": train_scores,
+                    "scheduled_train_indices": scheduled_train_indices,
+                    "validation": val_scores,
+                },
+                score_path,
+            )
             del reference
             if device.type == "cuda":
                 torch.cuda.empty_cache()
-        for rows, scores in ((train, train_scores), (validation, val_scores)):
-            for row, values in zip(rows, scores, strict=True):
-                row["reference"] = values
+        for idx in scheduled_train_indices:
+            train[idx]["reference"] = train_scores[idx]
+        for row, values in zip(validation, val_scores, strict=True):
+            row["reference"] = values
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     policy = OrreryForCausalLM.from_pretrained(args.model, local_files_only=True, **load_dtype_kwargs).to(device)
+    if getattr(args, "use_cplm_uncertainty_gate", False) or getattr(args, "use_cplm_support_tilt", False):
+        policy.enable_cplm_head(
+            use_induction=True,
+            use_uncertainty_gate=True,
+            use_support_tilt=True if getattr(args, "use_cplm_support_tilt", False) else None,
+        )
     if policy.config.use_engram or policy.config.max_position_embeddings < args.max_length:
         raise ValueError("Preference training requires a non-Engram policy with sufficient context")
     if policy.config.vocab_size != len(tokenizer):
@@ -736,6 +949,8 @@ def main(argv=None):
         tuning_counts = configure_shared_expert(policy, outputs_only=True)
     elif args.tune == "sparse-expert-outputs":
         tuning_counts = configure_sparse_expert_outputs(policy)
+    elif args.tune == "cplm-head":
+        tuning_counts = configure_cplm_head(policy)
     if sparse_tuning and device.type == "cuda":
         promoted_dtypes = promote_trainable_to_fp32(policy)
     set_attention_backend(policy, args.attn_backend)
@@ -778,8 +993,16 @@ def main(argv=None):
         with (args.out / "metrics.jsonl").open("a", encoding="utf8") as handle:
             handle.write(json.dumps(record) + "\n")
         print(json.dumps(record), flush=True)
-    eval_token_budget = max(int(args.max_length), int(args.batch_size) * int(args.max_length))
-    train_pair_pack_tokens = int(args.batch_size) * int(args.max_length)
+    eval_token_budget = (
+        int(args.dpo_batch_token_cap)
+        if args.dpo_batch_planner != "legacy"
+        else max(int(args.max_length), int(args.batch_size) * int(args.max_length))
+    )
+    train_pair_pack_tokens = (
+        int(args.dpo_batch_token_cap)
+        if args.dpo_batch_planner != "legacy"
+        else int(args.batch_size) * int(args.max_length)
+    )
     def validate():
         nonlocal best_loss, best_step, best_reference, best_path, best_pi_integrals
         result = evaluate_preferences(
@@ -794,6 +1017,7 @@ def main(argv=None):
             simpo_gamma=args.simpo_gamma,
             sft_nll_coef=args.sft_nll_coef,
             max_batch_tokens=eval_token_budget,
+            planner_mode=args.dpo_batch_planner,
         )
         if result["loss"] < best_loss:
             finite = sparse_parameters_finite(policy) if sparse_tuning else not find_non_finite_tensors(policy)
@@ -805,7 +1029,29 @@ def main(argv=None):
                 best_pi_integrals = extract_router_pi_integrals(policy) or None
             best_reference = write_best_blob(blob, args.out, step)
             best_path = best_blob_path(args.out, best_reference)
-        log(dict(event="validation", step=step, **result))
+        planner_stats: dict[str, Any] = {"planner_mode": str(args.dpo_batch_planner)}
+        if str(args.dpo_batch_planner).strip().lower() != "legacy":
+            from orrery.dpo_batch_planner import summarize_plan
+
+            _val_lens = [(len(r["chosen"]["input_ids"]), len(r["rejected"]["input_ids"])) for r in validation]
+            _val_max_len = max(math.ceil(max(c, r) / 8) * 8 for c, r in _val_lens)
+            _val_seq_cap = max(int(args.batch_size) * 2, 16)
+            _val_plan = plan_pairs_for_mode(
+                _val_lens,
+                args.dpo_batch_planner,
+                max(8, int(eval_token_budget)),
+                max_pairs=max(1, _val_seq_cap // 2),
+                max_length=_val_max_len,
+                pad_multiple=8,
+                allow_split_fallback=True,
+            )
+            _val_sum = summarize_plan(_val_lens, _val_plan, max(8, int(eval_token_budget)), pad_multiple=8)
+            planner_stats.update(
+                passes=_val_sum["model_forward_backward_traversals"],
+                padded_tokens=_val_sum["padded_token_slots"],
+                split_pairs=_val_sum["separate_side_fallbacks"],
+            )
+        log(dict(event="validation", step=step, **result, **planner_stats))
         return result
     def save():
         finite = sparse_parameters_finite(policy) if sparse_tuning else not find_non_finite_tensors(policy)
@@ -844,6 +1090,7 @@ def main(argv=None):
                 simpo_gamma=args.simpo_gamma,
                 sft_nll_coef=args.sft_nll_coef,
                 max_batch_tokens=eval_token_budget,
+                planner_mode=args.dpo_batch_planner,
             )
             if not math.isclose(checked["loss"], best_loss, rel_tol=1e-5, abs_tol=1e-4):
                 raise ValueError("Legacy preference weights do not reproduce the checkpoint's best loss")
@@ -891,7 +1138,16 @@ def main(argv=None):
         total_sft = torch.zeros((), device=device)
         total_aux = torch.zeros((), device=device)
         total_margin = torch.zeros((), device=device)
-        for selected in groups:
+        planned_groups = plan_update_pair_groups(
+            groups,
+            args.dpo_batch_planner,
+            train_pair_pack_tokens,
+            max_pairs=max(1, args.batch_size * args.grad_accum, 16),
+            max_length=int(math.ceil(args.max_length / 8) * 8),
+            pad_multiple=8,
+        )
+        for selected, split_sides in planned_groups:
+            eff_pack_cap = 0 if (split_sides or use_router_aux_loss) else train_pair_pack_tokens
             if use_router_aux_loss and need_lengths:
                 chosen, rejected, chosen_len, rejected_len, aux_loss = score_pairs(
                     policy,
@@ -915,7 +1171,7 @@ def main(argv=None):
                     device,
                     args.head_chunk_size,
                     return_lengths=True,
-                    pair_pack_max_tokens=train_pair_pack_tokens,
+                    pair_pack_max_tokens=eff_pack_cap,
                 )
                 aux_loss = None
             else:
@@ -925,7 +1181,7 @@ def main(argv=None):
                     selected,
                     device,
                     args.head_chunk_size,
-                    pair_pack_max_tokens=train_pair_pack_tokens,
+                    pair_pack_max_tokens=eff_pack_cap,
                 )
                 chosen_len = rejected_len = None
                 aux_loss = None
@@ -1024,7 +1280,7 @@ def main(argv=None):
         restore_param_dtypes(policy, promoted_dtypes)
     if args.fused_projections:
         policy.unfuse_projections()
-    export_model(policy, tokenizer, args.out / "last", metadata)
+    export_model(policy, tokenizer, args.out / "last", metadata, lexical_receipt_sources=(args.out, args.model))
     if args.fused_projections:
         policy.fuse_projections()
     if sparse_tuning:
@@ -1038,7 +1294,7 @@ def main(argv=None):
         load_router_pi_integrals(policy, best_pi_integrals)
     if args.fused_projections:
         policy.unfuse_projections()
-    export_model(policy, tokenizer, args.out / "best", metadata)
+    export_model(policy, tokenizer, args.out / "best", metadata, lexical_receipt_sources=(args.out, args.model))
     log({"event": "complete", "step": step, "best_step": best_step, "export": str(args.out / "best")})
     return metadata
 

@@ -60,6 +60,7 @@ import math
 import os
 import platform
 import re
+import stat
 import statistics
 import subprocess
 import sys
@@ -86,6 +87,7 @@ from orrery import formats  # noqa: E402
 from orrery.artifact_paths import REDACTED_DIAGNOSTIC, portable_path, portable_value  # noqa: E402
 from orrery.artifact_paths import redacted_tail as _redacted_tail  # noqa: E402
 from orrery.bpb import bpb as bits_per_byte  # noqa: E402
+from orrery.dataset_files import heldout_file_path, repository_id, split_generation_dir  # noqa: E402
 from orrery.document_prompts import (  # noqa: E402
     document_prompt_body,
     encode_document_prompt,
@@ -264,22 +266,38 @@ def build_anchor(shard_manifest: Path, out_dir: Path, *, languages: Optional[Seq
     if not str(manifest.get("document_format", "")).startswith(formats.FILE_SEP):
         raise BaselineError(f"{shard_manifest}: document_format {manifest.get('document_format')!r} is not the file_sep format")
 
+    split_dir = split_generation_dir(shard_manifest.parent, manifest)
+    shard_root = os.path.abspath(os.fspath(shard_manifest.parent))
+    shard_root_pfx = shard_root if shard_root.endswith((os.sep, "/")) else (shard_root + os.sep)
+    reparse_flag = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400))
     lines: list[str] = []
     doc_sources: list[dict[str, Any]] = []
     per_language: dict[str, Any] = {}
     for lang in langs:
-        fname = heldout.get(f"heldout_{lang}.jsonl")
+        logical_name = f"heldout_{lang}.jsonl"
+        fname = heldout.get(logical_name)
         if not fname:
             raise BaselineError(f"{shard_manifest}: no held-out file for {lang}")
-        src = shard_manifest.parent / fname
+        src = heldout_file_path(split_dir, manifest, logical_name)
+        src_abs = os.path.abspath(os.fspath(src))
+        if not src_abs.startswith(shard_root_pfx):
+            raise ValueError(f"held-out file escapes shard root: {Path(src_abs).name}")
+        st_src = os.lstat(src_abs)
+        if (
+            stat.S_ISLNK(st_src.st_mode)
+            or (int(getattr(st_src, "st_file_attributes", 0) or 0) & reparse_flag)
+            or not stat.S_ISREG(st_src.st_mode)
+        ):
+            raise ValueError(f"unsafe held-out file entry: {Path(src_abs).name}")
+        src_path = Path(src_abs)
         want = heldout_sha.get(fname)
-        got = sha256_file(src)
+        got = sha256_file(src_path)
         if not want or got != want:
             raise BaselineError(f"{fname}: sha256 {got} does not match the shard manifest ({want})")
         candidates: list[tuple[str, int, dict[str, Any]]] = []
         too_long = 0
         empty = 0
-        with src.open("r", encoding="utf-8") as handle:
+        with src_path.open("r", encoding="utf-8") as handle:
             for index, line in enumerate(handle):
                 if not line.strip():
                     continue
@@ -297,12 +315,16 @@ def build_anchor(shard_manifest: Path, out_dir: Path, *, languages: Optional[Seq
         chars = 0
         n_bytes = 0
         taken = 0
+        unique_repos: set[str] = set()
         for _key, index, row in candidates:
             if chars >= chars_per_language:
                 break
             path = row.get("path") or ""
             if not isinstance(path, str):
                 raise BaselineError(f"{fname} line {index}: path is not a string")
+            repo_key = repository_id(row.get("repo"))
+            if repo_key is not None:
+                unique_repos.add(repo_key)
             # the hashed row holds document content only, so the anchor id depends on content and order, never on
             # where a document sat in the held-out file; its location is kept in the manifest (doc_sources)
             doc = {"lang": lang, "path": path, "text": row["text"], "sha1": row.get("sha1"), "repo": row.get("repo"),
@@ -316,7 +338,7 @@ def build_anchor(shard_manifest: Path, out_dir: Path, *, languages: Optional[Seq
             raise BaselineError(f"{lang}: no held-out document of 1..{max_doc_chars} characters")
         per_language[lang] = {"docs": taken, "chars": chars, "text_utf8_bytes": n_bytes, "candidates": len(candidates),
                               "skipped_too_long": too_long, "skipped_empty": empty, "source_file": fname,
-                              "source_sha256": got}
+                              "source_sha256": got, "unique_repos": len(unique_repos)}
     docs_text = "\n".join(lines) + "\n"
     docs_sha = sha256_bytes(docs_text.encode("utf-8"))
     anchor_manifest = {

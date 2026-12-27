@@ -53,14 +53,34 @@ def _stream_checkpoint_tensors(ckpt_dir: Path, keep: Callable[[str], bool]) -> I
         for raw_key, shard_name in weight_map.items():
             if keep(_clean_key(raw_key)):
                 by_shard.setdefault(shard_name, []).append(raw_key)
+        import stat as _stat
+
+        root_base = os.path.realpath(str(ckpt_dir))
+        root_prefix = root_base if root_base.endswith(os.sep) else (root_base + os.sep)
+        reparse_flag = getattr(_stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
         for shard_name, keys in by_shard.items():
-            with safe_open(str(ckpt_dir / shard_name), framework="pt", device="cpu") as f:
+            if not isinstance(shard_name, str) or shard_name in ("", ".", "..") or any(
+                ch in shard_name for ch in ("/", "\\", ":", "\x00")
+            ):
+                raise ValueError(f"Unsafe shard name: {shard_name!r}")
+            raw_shard = os.path.join(root_base, shard_name)
+            st = os.lstat(raw_shard)
+            if _stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & reparse_flag):
+                raise ValueError(f"Refusing symlink/reparse shard: {shard_name!r}")
+            shard_str = os.path.realpath(raw_shard)
+            if (
+                not shard_str.startswith(root_prefix)
+                or not os.path.normcase(shard_str).startswith(os.path.normcase(root_prefix))
+                or os.path.normcase(os.path.dirname(shard_str)) != os.path.normcase(root_base)
+            ):
+                raise ValueError(f"Shard resolves outside {root_base}: {shard_name!r}")
+            with safe_open(shard_str, framework="pt", device="cpu", backend="pread") as f:
                 for raw_key in keys:
                     yield _clean_key(raw_key), f.get_tensor(raw_key).contiguous()
         return
 
     if single_st.is_file():
-        with safe_open(str(single_st), framework="pt", device="cpu") as f:
+        with safe_open(str(single_st), framework="pt", device="cpu", backend="pread") as f:
             for raw_key in f.keys():
                 clean = _clean_key(raw_key)
                 if keep(clean):
@@ -155,9 +175,29 @@ def _open_safetensors_views(ckpt_dir: Path, stack: ExitStack) -> dict[str, tuple
         weight_map, files = None, ["model.safetensors"]
     else:
         return {}
+    import stat as _stat
+
+    root_base = os.path.realpath(str(ckpt_dir))
+    root_prefix = root_base if root_base.endswith(os.sep) else (root_base + os.sep)
+    reparse_flag = getattr(_stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
     views: dict[str, tuple[Any, tuple[int, ...], str]] = {}
     for shard_name in files:
-        reader = stack.enter_context(safe_open(str(ckpt_dir / shard_name), framework="pt", device="cpu"))
+        if not isinstance(shard_name, str) or shard_name in ("", ".", "..") or any(
+            ch in shard_name for ch in ("/", "\\", ":", "\x00")
+        ):
+            raise ValueError(f"Unsafe shard name: {shard_name!r}")
+        raw_shard = os.path.join(root_base, shard_name)
+        st = os.lstat(raw_shard)
+        if _stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & reparse_flag):
+            raise ValueError(f"Refusing symlink/reparse shard: {shard_name!r}")
+        shard_str = os.path.realpath(raw_shard)
+        if (
+            not shard_str.startswith(root_prefix)
+            or not os.path.normcase(shard_str).startswith(os.path.normcase(root_prefix))
+            or os.path.normcase(os.path.dirname(shard_str)) != os.path.normcase(root_base)
+        ):
+            raise ValueError(f"Shard resolves outside {root_base}: {shard_name!r}")
+        reader = stack.enter_context(safe_open(shard_str, framework="pt", device="cpu", backend="pread"))
         for raw_key in reader.keys():
             clean = _clean_key(raw_key)
             if clean in views:

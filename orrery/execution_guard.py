@@ -9,7 +9,7 @@ import logging
 import os
 import sys
 from collections.abc import Mapping
-from typing import Callable
+from typing import Any, Callable
 
 
 class ExecutionRefused(RuntimeError):
@@ -115,6 +115,23 @@ def bounded_backend_text(value: object, max_bytes: int) -> str:
     if len(value) > max_bytes or len(value.encode("utf-8", errors="replace")) > max_bytes:
         raise ExecutionRefused("isolation backend exceeded an output byte limit")
     return value
+
+
+def inspect_selected_backend_capabilities(adapter: Callable | None = None) -> dict[str, Any]:
+    """Return validated capability discovery for the explicit or selected isolation backend.
+
+    When ``adapter`` is ``None``, resolves ``selected_execution_backend()`` without invoking
+    any GPU or host toolchain fallback.
+    """
+    resolved = selected_execution_backend() if adapter is None else adapter
+    if resolved is None:
+        return {"configured": False, "capabilities": {"languages": {}, "shells": {}}}
+    if not callable(resolved):
+        raise ExecutionRefused("isolation backend adapter is not callable")
+    return {
+        "configured": True,
+        "capabilities": backend_capabilities(resolved),
+    }
 
 
 def require_execution_permission(allow_unsandboxed_exec: bool = False) -> Callable | None:
