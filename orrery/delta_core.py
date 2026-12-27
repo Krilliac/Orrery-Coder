@@ -1084,6 +1084,39 @@ def collect_pkm_dead_slot_stats(module: nn.Module) -> dict[str, Any]:
     }
 
 
+def drain_pkm_touched_slots(module: nn.Module) -> dict[str, Any]:
+    """Drain ``pop_touched_slots()`` across all materialized ``ProductKeyMicroMemory`` submodules."""
+    if not isinstance(module, nn.Module):
+        raise TypeError(f"Expected nn.Module, got {type(module).__name__}")
+    module_count = 0
+    skipped_meta = 0
+    touched_module_count = 0
+    total_unique_touched_slots = 0
+    per_module_touched: dict[str, list[int]] = {}
+    for name, sub in module.named_modules():
+        if not isinstance(sub, ProductKeyMicroMemory):
+            continue
+        if sub.slot_hit_counts.device.type == "meta":
+            skipped_meta += 1
+            continue
+        module_count += 1
+        idx = sub.pop_touched_slots()
+        if idx is not None and int(idx.numel()) > 0:
+            touched_list = [int(v) for v in idx.detach().cpu().tolist()]
+            touched_module_count += 1
+            total_unique_touched_slots += len(touched_list)
+        else:
+            touched_list = []
+        per_module_touched[name or "<root>"] = touched_list
+    return {
+        "module_count": module_count,
+        "skipped_meta_modules": skipped_meta,
+        "touched_module_count": touched_module_count,
+        "total_unique_touched_slots": total_unique_touched_slots,
+        "per_module_touched": per_module_touched,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Pillar 4: Built-In "Mental Compiler" WASI Execution Value Head
 # ---------------------------------------------------------------------------

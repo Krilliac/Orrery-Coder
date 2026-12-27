@@ -33,6 +33,7 @@ ANNEAL_STATUSES = (
     "hold_constant_lr",
     "approaching_anneal_window",
     "ready_for_cosine_anneal",
+    "actively_annealing",
 )
 
 _REPARSE_FLAG = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400))
@@ -70,8 +71,13 @@ def _parse_eval_prefix_linear(line: str) -> tuple[str, str, str] | None:
     return step_tok, wall_num, payload
 
 
-def _parse_progress_line_linear(line: str) -> tuple[int, int, int, int, float | None, float | None] | None:
-    """Parse an Orrery training progress line in strictly O(n) linear time (zero regex backtracking)."""
+_MAX_INT_DIGITS = 18
+
+
+def _parse_progress_line_with_lr_mult(
+    line: str,
+) -> tuple[int, int, int, int, float | None, float | None, float | None] | None:
+    """Parse an Orrery training progress line including optional ``lr_mult=`` in O(n) linear time (zero regex)."""
     idx = line.find("step ")
     if idx < 0:
         return None
@@ -82,21 +88,42 @@ def _parse_progress_line_linear(line: str) -> tuple[int, int, int, int, float | 
     if len(head_fields) != 2 or head_fields[0] != "step" or "/" not in head_fields[1]:
         return None
     s_cur, s_tot = head_fields[1].split("/", 1)
-    if not (s_cur.isdigit() and s_tot.isdigit()):
+    if not (
+        s_cur.isascii()
+        and s_tot.isascii()
+        and s_cur.isdigit()
+        and s_tot.isdigit()
+        and len(s_cur) <= _MAX_INT_DIGITS
+        and len(s_tot) <= _MAX_INT_DIGITS
+    ):
         return None
     seq_val: int | None = None
     tok_val: int | None = None
     tps_val: float | None = None
     wall_val: float | None = None
+    lr_mult_val: float | None = None
     for part in parts[1:]:
         if part.startswith("seq="):
             sv = part[4:].strip()
-            if sv.isdigit():
+            if sv.isascii() and sv.isdigit() and len(sv) <= _MAX_INT_DIGITS:
                 seq_val = int(sv)
         elif part.startswith("tok="):
             tv = part[4:].strip().replace(",", "")
-            if tv.isdigit():
+            if tv.isascii() and tv.isdigit() and len(tv) <= _MAX_INT_DIGITS:
                 tok_val = int(tv)
+        elif part.startswith("lr_mult="):
+            lv = part[8:].strip()
+            if lv and "_" not in lv:
+                try:
+                    parsed_lr = _finite_float_or_none(float(lv))
+                except (ValueError, OverflowError):
+                    parsed_lr = None
+                if parsed_lr is not None and parsed_lr >= 0.0:
+                    lr_mult_val = 0.0 if parsed_lr == 0.0 else parsed_lr
+                else:
+                    lr_mult_val = None
+            else:
+                lr_mult_val = None
         elif part.endswith(" tok/s"):
             rv = part[:-6].strip().replace(",", "")
             try:
@@ -111,7 +138,37 @@ def _parse_progress_line_linear(line: str) -> tuple[int, int, int, int, float | 
                 return None
     if seq_val is None or tok_val is None or tps_val is None or wall_val is None:
         return None
-    return int(s_cur), int(s_tot), seq_val, tok_val, tps_val, wall_val
+    return int(s_cur), int(s_tot), seq_val, tok_val, tps_val, wall_val, lr_mult_val
+
+
+def _parse_progress_line_linear(line: str) -> tuple[int, int, int, int, float | None, float | None] | None:
+    """Parse an Orrery training progress line in strictly O(n) linear time (zero regex backtracking)."""
+    parsed = _parse_progress_line_with_lr_mult(line)
+    if parsed is None:
+        return None
+    s_cur, s_tot, seq_val, tok_val, tps_val, wall_val, _lr_mult = parsed
+    return s_cur, s_tot, seq_val, tok_val, tps_val, wall_val
+
+
+_FP8_TO_BF16_DECAY_MARKER = "OCP FP8 -> BF16 decay at step "
+
+
+def _parse_fp8_to_bf16_decay_step_linear(line: str) -> int | None:
+    """Extract ``<STEP>`` from ``OCP FP8 -> BF16 decay at step <STEP>/<TOTAL>`` in O(n) linear time (zero regex)."""
+    idx = line.find(_FP8_TO_BF16_DECAY_MARKER)
+    if idx < 0:
+        return None
+    rest = line[idx + len(_FP8_TO_BF16_DECAY_MARKER) :].lstrip()
+    if not rest:
+        return None
+    tok = rest.split(None, 1)[0]
+    step_tok = tok.split("/", 1)[0]
+    if not step_tok or not step_tok.isascii() or not step_tok.isdigit() or len(step_tok) > _MAX_INT_DIGITS:
+        return None
+    try:
+        return int(step_tok)
+    except ValueError:
+        return None
 
 
 def _finite_float_or_none(value: Any) -> float | None:
@@ -250,6 +307,8 @@ def analyze_eval_trajectory_lines(
     latest_tokens: int | None = None
     latest_tok_per_s: float | None = None
     latest_wall_s: float | None = None
+    latest_lr_mult: float | None = None
+    fp8_to_bf16_decay_step: int | None = None
 
     raw_evals: list[dict[str, Any]] = []
     rejected_eval_lines = 0
@@ -293,9 +352,9 @@ def analyze_eval_trajectory_lines(
             raw_evals.append({"step": step, "wall_s": wall_s, "data": parsed})
             continue
 
-        prog = _parse_progress_line_linear(line)
+        prog = _parse_progress_line_with_lr_mult(line)
         if prog is not None:
-            step, tot, seq, tok, tps, wall = prog
+            step, tot, seq, tok, tps, wall, lr_mult = prog
             progress_tokens_by_step[step] = tok
             if first_progress is None:
                 first_progress = (step, tok)
@@ -306,6 +365,13 @@ def analyze_eval_trajectory_lines(
             latest_tokens = tok
             latest_tok_per_s = tps
             latest_wall_s = wall
+            if lr_mult is not None:
+                latest_lr_mult = lr_mult
+            continue
+
+        decay_step = _parse_fp8_to_bf16_decay_step_linear(line)
+        if decay_step is not None:
+            fp8_to_bf16_decay_step = decay_step
 
     inferred_tps: int | None = tokens_per_step
     if inferred_tps is None and first_progress is not None and last_progress is not None:
@@ -493,6 +559,8 @@ def analyze_eval_trajectory_lines(
         "latest_tokens": latest_tokens,
         "latest_tok_per_s": _round_or_none(latest_tok_per_s, 1),
         "latest_wall_s": _round_or_none(latest_wall_s, 1),
+        "latest_lr_mult": _round_or_none(latest_lr_mult, 6),
+        "fp8_to_bf16_decay_step": fp8_to_bf16_decay_step,
         "overall_delta_bpb_prev": eval_points[-1]["delta_bpb_prev"] if eval_points else None,
         "overall_delta_bpb_initial": eval_points[-1]["delta_bpb_initial"] if eval_points else None,
         "overall_bpb_per_1k_steps": eval_points[-1]["bpb_per_1k_steps"] if eval_points else None,
@@ -783,6 +851,15 @@ def compare_eval_trajectories(
             and families_at_atl >= 1
         )
 
+        raw_lr_mult = _finite_float_or_none(report.get("latest_lr_mult"))
+        if raw_lr_mult is not None and raw_lr_mult >= 0.0:
+            rep_lr_mult: float | None = 0.0 if raw_lr_mult == 0.0 else raw_lr_mult
+        else:
+            rep_lr_mult = None
+        raw_fp8_decay_step = _strict_int_or_none(report.get("fp8_to_bf16_decay_step"))
+        fp8_decay_step = raw_fp8_decay_step if (raw_fp8_decay_step is not None and raw_fp8_decay_step >= 0) else None
+        is_actively_annealing = (rep_lr_mult is not None and rep_lr_mult < 0.9999) or (fp8_decay_step is not None)
+
         shallow_overall = recent_bpb_per_100m is not None and abs(recent_bpb_per_100m) <= plat_100m
         if eval_count < min_evals_for_anneal:
             anneal_status = "insufficient_evals"
@@ -791,6 +868,24 @@ def compare_eval_trajectories(
                 f"Collect at least {min_evals_for_anneal} eval points before deciding cosine anneal "
                 f"(currently {eval_count})."
             )
+        elif is_actively_annealing:
+            anneal_status = "actively_annealing"
+            recommended_checkpoint_action = "monitor_active_cooldown_to_completion"
+            cooldown_details: list[str] = []
+            if rep_lr_mult is not None and rep_lr_mult < 0.9999:
+                cooldown_details.append(f"lr_mult={rep_lr_mult:.4f}")
+            if fp8_decay_step is not None:
+                cooldown_details.append(f"fp8_to_bf16_decay_step={fp8_decay_step}")
+            if cooldown_details:
+                recommendation = (
+                    f"Run is actively annealing in cooldown ({', '.join(cooldown_details)}); "
+                    "monitor evals to completion."
+                )
+            else:
+                recommendation = (
+                    "Run is actively annealing in cooldown (LR decay / BF16 precision active); "
+                    "monitor evals to completion."
+                )
         elif (pct_target is not None and pct_target >= asf * 100.0) or (
             shallow_overall and (total_fams == 0 or atl_frac < 0.25)
         ):
@@ -854,6 +949,8 @@ def compare_eval_trajectories(
             "max_family_atl_streak": max_fam_streak,
             "active_atl_families": active_atl_fams,
             "recommended_checkpoint_action": recommended_checkpoint_action,
+            "latest_lr_mult": _round_or_none(rep_lr_mult, 6),
+            "fp8_to_bf16_decay_step": fp8_decay_step,
         }
 
         run_summaries[label] = {
@@ -865,6 +962,8 @@ def compare_eval_trajectories(
             "pct_target_tokens": pct_target,
             "eval_pct_target": eval_pct_target,
             "live_pct_target": live_pct_target,
+            "latest_lr_mult": _round_or_none(rep_lr_mult, 6),
+            "fp8_to_bf16_decay_step": fp8_decay_step,
             "latest_val_bpb": _round_or_none(latest_val_bpb),
             "best_val_bpb": _round_or_none(best_val_bpb),
             "best_eval_step": best_eval_step,
@@ -1017,6 +1116,21 @@ def format_eval_trajectory_markdown(report: Mapping[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _resolve_live_progress_display(run_summary: Mapping[str, Any]) -> tuple[Any, Any, Any, Any, bool]:
+    """Compute ``(eval_step, live_step, live_pct, eval_pct, live_ahead)`` for comparison formatters."""
+    eval_step = run_summary.get("latest_eval_step")
+    live_step = run_summary.get("live_step")
+    live_pct = run_summary.get("live_pct_target")
+    if live_pct is None:
+        live_pct = run_summary.get("pct_target_tokens")
+    eval_pct = run_summary.get("eval_pct_target")
+    live_ahead = (
+        (live_step is not None and (eval_step is None or live_step > eval_step))
+        or (live_pct is not None and eval_pct is not None and live_pct > eval_pct + 1e-6)
+    )
+    return eval_step, live_step, live_pct, eval_pct, live_ahead
+
+
 def format_eval_comparison_markdown(report: Mapping[str, Any]) -> str:
     """Render a GitHub-Flavored Markdown comparison table + plain-English takeaway (zero regex)."""
     lines = [
@@ -1032,16 +1146,7 @@ def format_eval_comparison_markdown(report: Mapping[str, Any]) -> str:
         r = runs[label]
         ar = r.get("anneal_readiness") or {}
         proj = ar.get("checkpoint_anneal_projection") or {}
-        eval_step = r.get("latest_eval_step")
-        live_step = r.get("live_step")
-        live_pct = r.get("live_pct_target")
-        if live_pct is None:
-            live_pct = r.get("pct_target_tokens")
-        eval_pct = r.get("eval_pct_target")
-        live_ahead = (
-            (live_step is not None and (eval_step is None or live_step > eval_step))
-            or (live_pct is not None and eval_pct is not None and live_pct > eval_pct + 1e-6)
-        )
+        eval_step, live_step, live_pct, eval_pct, live_ahead = _resolve_live_progress_display(r)
         eval_step_s = "n/a" if eval_step is None else f"{eval_step}"
         if live_ahead and live_step is not None:
             step_s = f"{eval_step_s} (live {live_step})"
@@ -1091,16 +1196,7 @@ def format_eval_comparison_text(report: Mapping[str, Any]) -> str:
     for label, r in sorted((report.get("runs") or {}).items()):
         ar = r.get("anneal_readiness") or {}
         proj = ar.get("checkpoint_anneal_projection") or {}
-        eval_step = r.get("latest_eval_step")
-        live_step = r.get("live_step")
-        live_pct = r.get("live_pct_target")
-        if live_pct is None:
-            live_pct = r.get("pct_target_tokens")
-        eval_pct = r.get("eval_pct_target")
-        live_ahead = (
-            (live_step is not None and (eval_step is None or live_step > eval_step))
-            or (live_pct is not None and eval_pct is not None and live_pct > eval_pct + 1e-6)
-        )
+        eval_step, live_step, live_pct, _eval_pct, live_ahead = _resolve_live_progress_display(r)
         eval_step_s = "n/a" if eval_step is None else f"{eval_step}"
         live_suffix = f" live_step={live_step} live_pct={live_pct}" if live_ahead else ""
         lines.append(

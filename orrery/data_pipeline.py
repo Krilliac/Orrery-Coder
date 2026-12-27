@@ -2487,6 +2487,34 @@ def compute_worker_shard_bounds(
     return bounds[worker_rank], bounds[worker_rank + 1]
 
 
+def _load_readonly_array_no_mmap(
+    path: Path,
+    *,
+    dtype: np.dtype[Any],
+    expected_count: int,
+    label: str,
+) -> np.ndarray:
+    """Load a shard or sidecar into a read-only ``np.ndarray`` using regular file I/O (zero ``mmap``)."""
+    dt = np.dtype(dtype)
+    if expected_count < 0:
+        raise ValueError(f"{label} {path} has invalid expected_count={expected_count}")
+    expected_bytes = int(expected_count) * int(dt.itemsize)
+    arr = np.empty(expected_count, dtype=dt)
+    view = memoryview(arr).cast("B")
+    got_bytes = 0
+    with open(path, "rb") as fh:
+        while got_bytes < expected_bytes:
+            n = fh.readinto(view[got_bytes:])
+            if not n:
+                break
+            got_bytes += n
+        trailing = fh.read(1)
+    if got_bytes != expected_bytes or trailing != b"":
+        raise ValueError(f"{label} {path} changed size while the loader was opening it.")
+    arr.flags.writeable = False
+    return arr
+
+
 class PinnedShardLoader:
     """Memory-mapped uint16 shard loader with disjoint worker partitioning, pinned ring H2D, and exact resume.
 
@@ -2565,6 +2593,7 @@ class PinnedShardLoader:
         pack_buffer_docs: int = 8192,
         pad_id: int = 0,
         worker_weights: Sequence[float] | None = None,
+        use_mmap: bool | None = None,
     ) -> None:
         if seq_len < 1:
             raise ValueError(f"seq_len must be >= 1, got {seq_len}")
@@ -2641,8 +2670,18 @@ class PinnedShardLoader:
                 f"known_sha256 has {len(known_sha256)} entries for {len(self.bin_paths)} shard files."
             )
 
+        if use_mmap is not None:
+            self.use_mmap: bool = bool(use_mmap)
+        else:
+            self.use_mmap = os.environ.get("ORRERY_DISABLE_MMAP", "").strip().lower() not in (
+                "1",
+                "true",
+                "yes",
+                "on",
+            )
+
         # ``None`` entries are shards that do not overlap this worker's slice (no map, no descriptor held).
-        self._mmaps: list[np.memmap | None] | None = []
+        self._mmaps: list[np.ndarray | None] | None = []
         self._sizes: list[int] = []
         self._ring: list[torch.Tensor] | None = None
         self._ring_np: list[np.ndarray] | None = None
@@ -2650,7 +2689,7 @@ class PinnedShardLoader:
         self._ring_events: list[Any] = [None] * int(ring_size)
         self._ring_device: torch.device | None = None
         self._sidecar_specs: dict[str, SidecarSpec] = {}
-        self._sidecar_mmaps: dict[str, list[np.memmap | None]] = {}
+        self._sidecar_mmaps: dict[str, list[np.ndarray | None]] = {}
         self.sidecar_sha256: dict[str, str] = {}
         self._side_bufs: dict[str, np.ndarray] = {}
         try:
@@ -2697,9 +2736,17 @@ class PinnedShardLoader:
             # one file descriptor) per shard in the corpus, which hits RLIMIT_NOFILE with thousands of shards.
             for i, path in enumerate(self.bin_paths):
                 if self._bounds[i] < self.shard_end and self._bounds[i + 1] > self.shard_start:
-                    mm = np.memmap(path, dtype=np.dtype("<u2"), mode="r")
-                    if int(mm.shape[0]) != self._sizes[i]:
-                        raise ValueError(f"Shard {path} changed size while the loader was opening it.")
+                    if self.use_mmap:
+                        mm: np.ndarray = np.memmap(path, dtype=np.dtype("<u2"), mode="r")
+                        if int(mm.shape[0]) != self._sizes[i]:
+                            raise ValueError(f"Shard {path} changed size while the loader was opening it.")
+                    else:
+                        mm = _load_readonly_array_no_mmap(
+                            path,
+                            dtype=np.dtype("<u2"),
+                            expected_count=self._sizes[i],
+                            label="Shard",
+                        )
                     self._mmaps.append(mm)
                 else:
                     self._mmaps.append(None)
@@ -2801,12 +2848,20 @@ class PinnedShardLoader:
                         got = compute_file_sha256(path)
                         if got != want:
                             raise ValueError(f"Sidecar {name!r} file {path} has sha256 {got} but {want} was pinned.")
-            maps: list[np.memmap | None] = []
+            maps: list[np.ndarray | None] = []
             for i, path in enumerate(spec.paths):
                 if self._bounds[i] < self.shard_end and self._bounds[i + 1] > self.shard_start:
-                    mm = np.memmap(path, dtype=np.uint8, mode="r")
-                    if int(mm.shape[0]) != self._sizes[i]:
-                        raise ValueError(f"Sidecar {path} changed size while the loader was opening it.")
+                    if self.use_mmap:
+                        mm: np.ndarray = np.memmap(path, dtype=np.uint8, mode="r")
+                        if int(mm.shape[0]) != self._sizes[i]:
+                            raise ValueError(f"Sidecar {path} changed size while the loader was opening it.")
+                    else:
+                        mm = _load_readonly_array_no_mmap(
+                            path,
+                            dtype=np.dtype(np.uint8),
+                            expected_count=self._sizes[i],
+                            label="Sidecar",
+                        )
                     maps.append(mm)
                 else:
                     maps.append(None)

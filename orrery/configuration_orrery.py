@@ -915,5 +915,12 @@ class OrreryConfig(PretrainedConfig):
     def has_v3_pillars(self) -> bool:
         return has_any_v3_pillar(self)
 
+    def pillar_summary(self) -> dict[str, Any]:
+        return {
+            "has_delta_pillars": bool(self.has_delta_pillars),
+            "has_v3_pillars": bool(self.has_v3_pillars),
+            "effective_depth": int(self.effective_depth()),
+        }
+
 
 OrreryConfig.register_for_auto_class()

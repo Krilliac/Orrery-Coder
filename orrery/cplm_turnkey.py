@@ -32,6 +32,8 @@ from orrery.cplm_lexical import (
     CONTEXTUAL_RICHGATE_12F_DECL_SCHEMA,
     CPLM_TREE2_LAZY_PREGATE_SCHEMA,
     MAX_ACTIVATION_ENVELOPE_BYTES,
+    OCSR14_DEFAULT_SEP_ID,
+    OCSR14_DEFAULT_VOCAB_SIZE,
     TREE2_BUDGET_PARAM_BYTES,
     TREE2_BUDGET_SCHEMA,
     TREE2_DRAFT_GATE_SCHEMA,
@@ -54,6 +56,7 @@ from orrery.cplm_lexical import (
     fit_tree2_lazy_pregate,
     load_contextual_richgate_6f_from_receipt,
     ocsr14_validate_arrays,
+    score_richgate_10f_noc3_context,
     score_tree2_routed_draft,
     validate_richgate_10f_noc3_receipt,
     validate_richgate_12f_decl_receipt,
@@ -1543,6 +1546,176 @@ def fit_lazy_tree2_from_json_file(
         "counts": [int(c) for c in counts.tolist()],
         "table": [[float(row[0]), float(row[1])] for row in table.tolist()],
     }
+
+
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
+
+
+def _require_json_finite_float(val: Any, *, label: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{label} must be a finite number")
+    try:
+        fv = float(val)
+    except OverflowError as exc:
+        raise ValueError(f"non-finite {label}") from exc
+    if not math.isfinite(fv):
+        raise ValueError(f"non-finite {label}")
+    return fv
+
+
+def _require_json_int64_list(raw: Any, *, label: str) -> list[int]:
+    if not isinstance(raw, list):
+        raise ValueError(f"{label} must be a JSON list of integers")
+    out: list[int] = []
+    for v in raw:
+        if type(v) is not int or not (_INT64_MIN <= v <= _INT64_MAX):
+            raise ValueError(f"{label} must contain int64 integers")
+        out.append(v)
+    return out
+
+
+def _require_json_float_list(raw: Any, *, label: str) -> list[float]:
+    if not isinstance(raw, list):
+        raise ValueError(f"{label} must be a JSON list of numbers")
+    return [_require_json_finite_float(v, label=label) for v in raw]
+
+
+def score_richgate_10f_noc3_from_json_file(
+    json_path: Path | str,
+    *,
+    allowed_root: Path | str | None = None,
+) -> dict[str, Any]:
+    """Confined zero-mmap JSON context scorer invoking ``score_richgate_10f_noc3_context``."""
+    if allowed_root is None:
+        raise ValueError("allowed_root is required")
+    p = Path(json_path)
+    raw_str = str(p)
+    if "\x00" in raw_str:
+        raise ValueError("NUL byte in richgate-10f context JSON")
+    if ".." in p.parts:
+        raise ValueError("Parent traversal '..' not allowed in richgate-10f context JSON")
+    root_real, root_pfx, root_nc, root_pfx_nc = resolve_root_dir(allowed_root, label="allowed_root")
+    reanchored_abs = reanchor_under_root(
+        p,
+        root_real,
+        root_pfx,
+        root_nc,
+        root_pfx_nc,
+        label="richgate-10f context JSON",
+        allow_root=False,
+    )
+    if not reanchored_abs.startswith(root_pfx):
+        raise ValueError("richgate-10f context JSON escapes allowed_root")
+    assert_no_symlink_or_reparse_chain(
+        Path(reanchored_abs), label="richgate-10f context JSON", allowed_root=root_real
+    )
+    resolved = os.path.realpath(reanchored_abs)
+    if not resolved.startswith(root_pfx):
+        raise ValueError("richgate-10f context JSON resolves outside allowed_root")
+    if not os.path.normcase(resolved).startswith(root_pfx_nc):
+        raise ValueError("richgate-10f context JSON resolves outside allowed_root")
+
+    raw_bytes = _read_verified_bytes(
+        resolved,
+        allowed_root=root_real,
+        cap_bytes=MAX_FILE_BYTES,
+        label="richgate-10f context JSON",
+    )
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Invalid UTF-8 in richgate-10f context JSON: {exc}") from exc
+    doc = _strict_json_loads(text)
+    if not isinstance(doc, Mapping):
+        raise ValueError("richgate-10f context JSON root must be an object")
+    for req_key in ("gate", "groups", "context", "target", "base_novel_entropy", "pointer_seen_mass", "base_top1_prob"):
+        if req_key not in doc:
+            raise ValueError(f"richgate-10f context JSON missing required key {req_key!r}")
+
+    gate_raw = doc["gate"]
+    if not isinstance(gate_raw, Mapping):
+        raise ValueError("gate must be a JSON object")
+
+    vocab_raw = doc.get("vocab_size", OCSR14_DEFAULT_VOCAB_SIZE)
+    if type(vocab_raw) is not int or not (2 <= vocab_raw <= _INT64_MAX):
+        raise ValueError("vocab_size must be an integer >= 2")
+    vocab_size = int(vocab_raw)
+
+    sep_raw = doc.get("sep_token_id", OCSR14_DEFAULT_SEP_ID)
+    if type(sep_raw) is not int or not (0 <= sep_raw < vocab_size):
+        raise ValueError("sep_token_id must be an integer in [0, vocab_size)")
+    sep_token_id = int(sep_raw)
+
+    scales_raw = doc.get("scales")
+    if scales_raw is None:
+        scales: tuple[float, float, float] = (1.0, 1.0, 0.5)
+    else:
+        if not isinstance(scales_raw, list) or len(scales_raw) != 3:
+            raise ValueError("scales must be a JSON list of 3 finite numbers")
+        s_vals = [_require_json_finite_float(v, label="scales") for v in scales_raw]
+        scales = (s_vals[0], s_vals[1], s_vals[2])
+
+    target_raw = doc["target"]
+    if type(target_raw) is not int or not (0 <= target_raw < vocab_size):
+        raise ValueError("target must be an integer in [0, vocab_size)")
+    target = int(target_raw)
+
+    context_list = _require_json_int64_list(doc["context"], label="context")
+    if any(t < 0 or t >= vocab_size for t in context_list):
+        raise ValueError("context tokens must be in [0, vocab_size)")
+
+    base_novel_entropy = _require_json_finite_float(doc["base_novel_entropy"], label="base_novel_entropy")
+    pointer_seen_mass = _require_json_finite_float(doc["pointer_seen_mass"], label="pointer_seen_mass")
+    base_top1_prob = _require_json_finite_float(doc["base_top1_prob"], label="base_top1_prob")
+
+    groups_raw = doc["groups"]
+    if not isinstance(groups_raw, Mapping):
+        raise ValueError("groups must be a JSON object")
+    parsed_groups: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+    for gname, gval in groups_raw.items():
+        if gname not in ("uni", "bi", "skip"):
+            raise ValueError(f"unsupported lexical group {gname!r}")
+        if not isinstance(gval, list) or len(gval) != 4:
+            raise ValueError(f"groups[{gname!r}] must be a 4-element list [keys, ptr, ids, weights]")
+        keys_l = _require_json_int64_list(gval[0], label=f"groups[{gname!r}].keys")
+        ptr_l = _require_json_int64_list(gval[1], label=f"groups[{gname!r}].ptr")
+        ids_l = _require_json_int64_list(gval[2], label=f"groups[{gname!r}].ids")
+        w_l = _require_json_float_list(gval[3], label=f"groups[{gname!r}].weights")
+        if len(ptr_l) != len(keys_l) + 1:
+            raise ValueError(f"groups[{gname!r}].ptr must have length len(keys)+1")
+        if len(ids_l) != len(w_l):
+            raise ValueError(f"groups[{gname!r}].ids and weights must have equal length")
+        keys_arr = np.asarray(keys_l, dtype=np.int64)
+        ptr_arr = np.asarray(ptr_l, dtype=np.int64)
+        ids_arr = np.asarray(ids_l, dtype=np.int64)
+        w_arr = np.asarray(w_l, dtype=np.float64)
+        if len(keys_arr) > 0 and int(keys_arr[0]) < 0:
+            raise ValueError(f"groups[{gname!r}].keys must be non-negative")
+        if len(keys_arr) >= 2 and bool(np.any(keys_arr[1:] <= keys_arr[:-1])):
+            raise ValueError(f"groups[{gname!r}].keys must be strictly increasing")
+        if len(ptr_arr) >= 2 and bool(np.any(ptr_arr[1:] < ptr_arr[:-1])):
+            raise ValueError(f"groups[{gname!r}].ptr must be non-decreasing")
+        if int(ptr_arr[0]) != 0 or int(ptr_arr[-1]) != len(ids_arr):
+            raise ValueError(f"groups[{gname!r}].ptr bounds must match ids length")
+        if len(ids_arr) > 0 and (int(ids_arr.min()) < 0 or int(ids_arr.max()) >= vocab_size):
+            raise ValueError(f"groups[{gname!r}].ids must be in [0, vocab_size)")
+        if len(w_arr) > 0 and (not bool(np.isfinite(w_arr).all()) or bool(np.any(w_arr < 0.0))):
+            raise ValueError(f"groups[{gname!r}].weights must be finite and non-negative")
+        parsed_groups[gname] = (keys_arr, ptr_arr, ids_arr, w_arr)
+
+    return score_richgate_10f_noc3_context(
+        gate_raw,
+        parsed_groups,
+        context_list,
+        target,
+        base_novel_entropy=base_novel_entropy,
+        pointer_seen_mass=pointer_seen_mass,
+        base_top1_prob=base_top1_prob,
+        vocab_size=vocab_size,
+        sep_token_id=sep_token_id,
+        scales=scales,
+    )
 
 
 def lazy_tree2_actions(table, counts, prices_us, root_us, preview_us):
@@ -3063,6 +3236,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=Path,
         help="Fit Lazy TREE2 survival tables from a confined JSON calibration file (zero mmap)",
     )
+    grp.add_argument(
+        "--score-richgate-10f-json",
+        type=Path,
+        help="Score a single context with richgate 10f_noc3 from a confined JSON file (zero mmap)",
+    )
     parser.add_argument("--result", type=Path, default=None, help="Optional JSON result output path")
     parser.add_argument("--allowed-root", type=Path, default=None, help="Root confinement directory")
     parser.add_argument("--seed", type=int, default=17)
@@ -3088,6 +3266,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         or args.verify_companion
         or args.evaluate_lazy_tree2_policy
         or args.fit_lazy_tree2_json
+        or args.score_richgate_10f_json
         or args.config
         or "cplm_turnkey"
     )
@@ -3164,6 +3343,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 allowed_root=args.allowed_root,
             )
             printed_result = result
+        elif args.score_richgate_10f_json is not None:
+            if args.allowed_root is None:
+                parser.error("--allowed-root is required with --score-richgate-10f-json")
+            result = score_richgate_10f_noc3_from_json_file(
+                args.score_richgate_10f_json,
+                allowed_root=args.allowed_root,
+            )
+            printed_result = result
         else:
             result = build_turnkey_from_config(
                 args.config,
@@ -3183,7 +3370,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         msg = _sanitize_cli_error(exc.strerror or type(exc).__name__)
         print(f"error ({target_label}): {msg}", file=_sys.stderr)
         return 2
-    except ValueError as exc:
+    except (ValueError, OverflowError, RecursionError) as exc:
         print(f"error ({target_label}): {_sanitize_cli_error(str(exc))}", file=_sys.stderr)
         return 2
     print(encoded.decode("utf-8"), end="")

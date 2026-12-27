@@ -11764,10 +11764,19 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
             summary["pkm_table_params"] = pkm_table
         return summary
 
+    def pillar_summary(self) -> dict[str, Any]:
+        """Summarize whether delta/v3 pillars are enabled alongside effective unrolled depth."""
+        return self.config.pillar_summary()
+
     def pkm_dead_slot_summary(self) -> dict[str, Any]:
         """Aggregate PKM dead-slot statistics across all ``ProductKeyMicroMemory`` submodules."""
         dc = _load_delta_core(self.config)
         return dc.collect_pkm_dead_slot_stats(self)
+
+    def drain_pkm_touched_slots(self) -> dict[str, Any]:
+        """Drain touched PKM slot indices across all materialized ``ProductKeyMicroMemory`` submodules."""
+        dc = _load_delta_core(self.config)
+        return dc.drain_pkm_touched_slots(self)
 
     # --- LM-head seam ----------------------------------------------------------------------------------------------
 
