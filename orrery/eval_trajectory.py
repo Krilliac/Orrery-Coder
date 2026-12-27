@@ -679,6 +679,7 @@ def compare_eval_trajectories(
         fams_raw = report.get("families")
         fam_map = fams_raw if isinstance(fams_raw, Mapping) else {}
         fam_statuses: dict[str, str] = {}
+        active_atl_fams: list[str] = []
         improving_atl_count = 0
         plateaued_count = 0
         bouncing_count = 0
@@ -692,14 +693,30 @@ def compare_eval_trajectories(
             f_best = _finite_float_or_none(finfo.get("best_bpb"))
             f_vel = _finite_float_or_none(finfo.get("velocity_bpb_per_1k_steps"))
             f_gain2 = _finite_float_or_none(finfo.get("last_two_intervals_bpb_gain"))
-            f_at_atl = bool(finfo.get("at_all_time_low")) if f_latest is None or f_best is None else bool(f_latest <= f_best + 1e-12)
+            raw_at_atl = finfo.get("at_all_time_low")
+            if isinstance(raw_at_atl, bool):
+                f_at_atl = raw_at_atl
+            else:
+                f_at_atl = bool(f_latest is not None and f_best is not None and f_latest <= f_best + 1e-12)
             f_ecount = _strict_int_or_none(finfo.get("eval_count")) or 0
             if f_at_atl:
                 families_at_atl += 1
+                active_atl_fams.append(fname)
 
             if f_latest is not None and f_best is not None and f_latest > f_best + 1e-6:
                 f_status = "bouncing"
                 bouncing_count += 1
+            elif not f_at_atl:
+                if (
+                    (f_vel is not None and abs(f_vel) <= plateau_abs_bpb_per_1k)
+                    or (f_ecount >= 3 and f_gain2 is not None and f_gain2 < 0.0005)
+                    or (f_latest is not None and f_best is not None and abs(f_latest - f_best) <= 1e-6)
+                ):
+                    f_status = "plateaued"
+                    plateaued_count += 1
+                else:
+                    f_status = "bouncing"
+                    bouncing_count += 1
             elif (f_vel is not None and abs(f_vel) <= plateau_abs_bpb_per_1k) or (
                 f_ecount >= 3 and f_gain2 is not None and f_gain2 < 0.0005
             ):
@@ -728,6 +745,18 @@ def compare_eval_trajectories(
             rep_atl = _strict_int_or_none(report.get("families_at_all_time_low_count"))
             if rep_atl is not None:
                 families_at_atl = rep_atl
+
+        raw_latest_atl = latest_pt.get("at_all_time_low") if latest_pt is not None else None
+        if not isinstance(raw_latest_atl, bool) and latest_pt is not None:
+            raw_latest_atl = latest_pt.get("is_all_time_low")
+        if isinstance(raw_latest_atl, bool):
+            latest_at_atl = raw_latest_atl
+        else:
+            latest_at_atl = bool(
+                latest_val_bpb is not None
+                and best_val_bpb is not None
+                and latest_val_bpb <= best_val_bpb + 1e-12
+            )
 
         macro_bounce = bool(
             latest_val_bpb is not None
@@ -794,20 +823,7 @@ def compare_eval_trajectories(
             max_fam_streak = max(s for s in fam_streaks if s is not None)
         else:
             max_fam_streak = _strict_int_or_none(report.get("max_family_atl_streak")) or 0
-        if fam_map:
-            active_atl_fams = sorted(
-                fname
-                for fname, finfo in fam_map.items()
-                if isinstance(fname, str)
-                and isinstance(finfo, Mapping)
-                and bool(
-                    finfo.get("at_all_time_low")
-                    if _finite_float_or_none(finfo.get("latest_bpb")) is None
-                    or _finite_float_or_none(finfo.get("best_bpb")) is None
-                    else float(finfo["latest_bpb"]) <= float(finfo["best_bpb"]) + 1e-12
-                )
-            )
-        else:
+        if not fam_map:
             raw_active = report.get("active_atl_families")
             active_atl_fams = sorted(x for x in raw_active if isinstance(x, str)) if isinstance(raw_active, list) else []
 
@@ -830,6 +846,7 @@ def compare_eval_trajectories(
             "latest_val_bpb": _round_or_none(latest_val_bpb),
             "best_val_bpb": _round_or_none(best_val_bpb),
             "best_eval_step": best_eval_step,
+            "latest_at_all_time_low": latest_at_atl,
             "latest_val_ppl": _round_or_none(latest_val_ppl, 4),
             "recent_bpb_per_100m_tokens": _round_or_none(recent_bpb_per_100m),
             "recent_bpb_per_1k_steps": _round_or_none(recent_bpb_per_1k),

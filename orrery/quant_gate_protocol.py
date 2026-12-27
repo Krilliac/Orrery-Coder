@@ -24,12 +24,24 @@ Pure Python, no I/O except ``checkpoint_fingerprint`` (reads files). Thread-safe
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
+import json
 import math
+import os
 import re
+import stat
+import sys
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
+
+from orrery.path_confinement import (
+    REPARSE_FLAG,
+    assert_no_symlink_or_reparse_chain,
+    reanchor_under_root,
+    resolve_root_dir,
+)
 
 SCHEMA = "orrery-quant-gate-v2"
 FILENAME = "quant_gate.json"
@@ -445,14 +457,59 @@ def receipt_evidence_gaps(receipt: dict[str, Any], quant_name: str, entry: dict[
     return gaps
 
 
-def _normalize_mappings(value: Any) -> Any:
-    """Recursively convert ``Mapping`` objects to plain ``dict`` while preserving container types."""
-    if isinstance(value, Mapping):
-        return {k: _normalize_mappings(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_normalize_mappings(item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_normalize_mappings(item) for item in value)
+_MAX_MAPPING_DEPTH = 64
+_MAX_RECEIPT_FILE_BYTES = 4 * 1024 * 1024
+_READ_FLAGS = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+_HOST_PATH_RE = re.compile(
+    r"[A-Za-z]:[\\/][^\s'\"`,;)]*|/(?:home|users|tmp|var|etc|mnt|opt)/[^\s'\"`,;)]*",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_cli_error(msg: str) -> str:
+    """Scrub raw host paths from CLI stderr ValueError messages."""
+    flat = " ".join(str(msg).splitlines())
+    return _HOST_PATH_RE.sub("<path>", flat)
+
+
+def _unique_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"Duplicate JSON key: {k!r}")
+        out[k] = v
+    return out
+
+
+def _strict_json_loads(raw: bytes | str) -> Any:
+    try:
+        return json.loads(
+            raw,
+            object_pairs_hook=_unique_json_pairs,
+            parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"Non-finite JSON constant: {c}")),
+        )
+    except (json.JSONDecodeError, RecursionError, UnicodeDecodeError) as exc:
+        raise ValueError(f"Invalid quant-gate receipt JSON: {exc}") from exc
+
+
+def _normalize_mappings(value: Any, _seen: set[int] | None = None, _depth: int = 0) -> Any:
+    """Recursively convert ``Mapping`` objects to plain ``dict`` while guarding nesting depth and cycles."""
+    if _depth > _MAX_MAPPING_DEPTH:
+        raise ValueError("quant-gate receipt container nesting exceeds maximum depth")
+    if isinstance(value, (Mapping, list, tuple)):
+        seen = set() if _seen is None else _seen
+        obj_id = id(value)
+        if obj_id in seen:
+            raise ValueError("Cyclic container detected in quant-gate receipt")
+        seen.add(obj_id)
+        try:
+            if isinstance(value, Mapping):
+                return {k: _normalize_mappings(v, seen, _depth + 1) for k, v in value.items()}
+            if isinstance(value, list):
+                return [_normalize_mappings(item, seen, _depth + 1) for item in value]
+            return tuple(_normalize_mappings(item, seen, _depth + 1) for item in value)
+        finally:
+            seen.discard(obj_id)
     return value
 
 
@@ -509,3 +566,91 @@ def validate_quant_gate_receipt(
         "calibration": calibration,
         "warnings": list(calibration["warnings"]),
     }
+
+
+def validate_quant_gate_receipt_file(
+    receipt_path: Path | str,
+    *,
+    allowed_root: Path | str,
+    quant_name: str | None = None,
+) -> dict[str, Any]:
+    """Confined zero-mmap loader and validator for a ``quant_gate.json`` receipt file."""
+    root_real, root_pfx, root_nc, root_pfx_nc = resolve_root_dir(allowed_root, label="allowed_root")
+    cand_cased = reanchor_under_root(
+        receipt_path,
+        root_real,
+        root_pfx,
+        root_nc,
+        root_pfx_nc,
+        label="quant-gate receipt",
+        allow_root=False,
+    )
+    assert_no_symlink_or_reparse_chain(cand_cased, label="quant-gate receipt", allowed_root=root_real)
+    resolved = os.path.realpath(cand_cased)
+    if not resolved.startswith(root_pfx):
+        raise ValueError("quant-gate receipt resolves outside allowed_root")
+    if not os.path.normcase(resolved).startswith(root_pfx_nc):
+        raise ValueError("quant-gate receipt resolves outside allowed_root")
+    if not os.path.lexists(resolved):
+        raise FileNotFoundError("Missing quant-gate receipt")
+    st_before = os.lstat(resolved)
+    if stat.S_ISLNK(st_before.st_mode) or (int(getattr(st_before, "st_file_attributes", 0) or 0) & REPARSE_FLAG):
+        raise ValueError("Refusing symlink/reparse quant-gate receipt")
+    if not stat.S_ISREG(st_before.st_mode):
+        raise ValueError("quant-gate receipt must be a regular file")
+    fd = os.open(resolved, _READ_FLAGS)
+    try:
+        st_open = os.fstat(fd)
+        if not stat.S_ISREG(st_open.st_mode) or (st_open.st_dev, st_open.st_ino, st_open.st_size) != (
+            st_before.st_dev,
+            st_before.st_ino,
+            st_before.st_size,
+        ):
+            raise ValueError("quant-gate receipt changed during open")
+        size = int(st_open.st_size)
+        if size <= 0 or size > _MAX_RECEIPT_FILE_BYTES:
+            raise ValueError(f"quant-gate receipt size {size} out of bounds (1..{_MAX_RECEIPT_FILE_BYTES})")
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            raw = fh.read(size + 1)
+        if len(raw) != size:
+            raise ValueError("quant-gate receipt size changed during read")
+    finally:
+        os.close(fd)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Invalid UTF-8 in quant-gate receipt: {exc}") from exc
+    doc = _strict_json_loads(text)
+    if not isinstance(doc, Mapping):
+        raise ValueError("quant-gate receipt JSON root must be an object")
+    return validate_quant_gate_receipt(doc, quant_name=quant_name)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Confined CLI for validating a ``quant_gate.json`` receipt file (zero mmap)."""
+    parser = argparse.ArgumentParser(description="Validate a confined quant_gate.json receipt file.")
+    parser.add_argument("--validate-receipt", type=Path, required=True, help="Path to quant_gate.json receipt file")
+    parser.add_argument("--allowed-root", type=Path, required=True, help="Allowed root confinement directory")
+    parser.add_argument("--quant", type=str, default=None, help="Optional quant name to validate evidence for")
+    args = parser.parse_args(argv)
+    raw_target = str(args.validate_receipt).replace("\\", "/").rsplit("/", 1)[-1]
+    target_label = _sanitize_cli_error(raw_target) or "quant_gate.json"
+    try:
+        result = validate_quant_gate_receipt_file(
+            args.validate_receipt,
+            allowed_root=args.allowed_root,
+            quant_name=args.quant,
+        )
+    except OSError as exc:
+        msg = _sanitize_cli_error(exc.strerror or type(exc).__name__)
+        print(f"error ({target_label}): {msg}", file=sys.stderr)
+        return 2
+    except ValueError as exc:
+        print(f"error ({target_label}): {_sanitize_cli_error(str(exc))}", file=sys.stderr)
+        return 2
+    print(json.dumps(result, sort_keys=True, separators=(",", ":"), allow_nan=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

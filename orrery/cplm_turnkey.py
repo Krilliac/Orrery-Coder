@@ -37,7 +37,6 @@ from orrery.cplm_lexical import (
     TREE2_DRAFT_GATE_SCHEMA,
     TREE2_DRAFT_PARAM_BYTES,
     TREE2_LAZY_PREGATE_PARAM_BYTES,
-    _assert_no_symlink_or_reparse_chain,
     _validate_strict_zip_bytes,
     build_cplm_lex_activation_envelope,
     canonical_subword_stem,
@@ -60,6 +59,12 @@ from orrery.cplm_lexical import (
     validate_tree2_budget_controller_receipt,
     validate_tree2_draft_gate_receipt,
     validate_tree2_lazy_pregate_receipt,
+)
+from orrery.path_confinement import (
+    REPARSE_FLAG,
+    assert_no_symlink_or_reparse_chain,
+    reanchor_under_root,
+    resolve_root_dir,
 )
 
 MIB = 1 << 20
@@ -94,7 +99,7 @@ _NPY_STRUCT_CODE: dict[str, str] = {
     "<f4": "f", "<f8": "d", "<i4": "i", "<i8": "q",
     "<u2": "H", "<u4": "I", "<u8": "Q",
 }
-_REPARSE_FLAG = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400))
+_REPARSE_FLAG = REPARSE_FLAG
 _READ_FLAGS = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
 
 
@@ -142,54 +147,9 @@ def _sanitize_cli_error(msg: str) -> str:
     )
 
 
-def _resolve_root_dir(allowed_root: Path | str, *, label: str = "allowed_root") -> tuple[str, str, str, str]:
-    raw_root = str(allowed_root)
-    if "\x00" in raw_root:
-        raise ValueError(f"NUL byte in {label}")
-    cand = Path(os.path.abspath(raw_root))
-    for comp in (*reversed(cand.parents), cand):
-        comp_s = str(comp)
-        if os.path.lexists(comp_s):
-            st_c = os.lstat(comp_s)
-            if stat.S_ISLNK(st_c.st_mode) or (int(getattr(st_c, "st_file_attributes", 0) or 0) & _REPARSE_FLAG):
-                raise ValueError(f"Refusing symlink/reparse in {label}")
-    root_real = os.path.realpath(str(cand))
-    if not os.path.isdir(root_real):
-        raise ValueError(f"{label} must be an existing directory")
-    root_pfx = root_real if root_real.endswith(os.sep) else (root_real + os.sep)
-    return root_real, root_pfx, os.path.normcase(root_real), os.path.normcase(root_pfx)
-
-
-def _reanchor_under_root(
-    raw_path: Path | str,
-    root_real: str,
-    root_pfx: str,
-    root_nc: str,
-    root_pfx_nc: str,
-    *,
-    label: str,
-    allow_root: bool = False,
-) -> str:
-    """Validate path containment case-insensitively on Windows and re-anchor onto canonical ``root_real``."""
-    raw_str = str(raw_path)
-    if "\x00" in raw_str:
-        raise ValueError(f"NUL byte in {label}")
-    if ".." in Path(raw_str).parts:
-        raise ValueError(f"Parent traversal '..' not allowed in {label}")
-    cand_abs = os.path.abspath(raw_str)
-    cand_nc = os.path.normcase(cand_abs)
-    if cand_nc == root_nc:
-        if not allow_root:
-            raise ValueError(f"{label} escapes allowed_root")
-        return root_real
-    if not cand_nc.startswith(root_pfx_nc):
-        raise ValueError(f"{label} escapes allowed_root")
-    rel_suffix = cand_abs[len(root_pfx_nc) :].lstrip("\\/")
-    if not rel_suffix:
-        if not allow_root:
-            raise ValueError(f"{label} escapes allowed_root")
-        return root_real
-    return os.path.join(root_real, rel_suffix)
+_resolve_root_dir = resolve_root_dir
+_reanchor_under_root = reanchor_under_root
+_assert_no_symlink_or_reparse_chain = assert_no_symlink_or_reparse_chain
 
 
 def _confine_path(path: Path | str, *, allowed_root: Path | str | None, label: str, allow_missing: bool = False) -> str:
@@ -2982,6 +2942,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     grp.add_argument("--verify-companion", type=Path, help="Verify a deployable .cplm.safetensors companion (zero mmap)")
     grp.add_argument("--verify-w2-bundle", type=Path, help="Strictly verify a cross-linked W2+CPLM bundle (zero mmap)")
     grp.add_argument("--emit-golden-w2-bundle", type=Path, help="Emit and verify a deterministic golden W2+CPLM bundle")
+    grp.add_argument(
+        "--evaluate-lazy-tree2-policy",
+        type=Path,
+        help="Evaluate embedded Lazy TREE2 policy from a deployable companion (zero mmap)",
+    )
     parser.add_argument("--result", type=Path, default=None, help="Optional JSON result output path")
     parser.add_argument("--allowed-root", type=Path, default=None, help="Root confinement directory")
     parser.add_argument("--seed", type=int, default=17)
@@ -2996,17 +2961,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--w2-blocks", type=int, default=16, help="Block count for --emit-golden-w2-bundle (default: 16)")
     parser.add_argument("--w2-input-npy", type=Path, default=None, help="Optional confined float32/float64 .npy calibration weights for W2 repack")
     parser.add_argument("--w2-sidecar", type=Path, default=None, help="Optional W2 sidecar path to verify against companion receipt")
+    parser.add_argument("--lazy-temperature-mode", type=str, default="T0.8", help="Temperature mode for --evaluate-lazy-tree2-policy (default: T0.8)")
+    parser.add_argument("--lazy-root-us", type=float, default=0.35, help="Root cost (us) for --evaluate-lazy-tree2-policy (default: 0.35)")
+    parser.add_argument("--lazy-preview-us", type=float, default=0.85, help="Preview cost (us) for --evaluate-lazy-tree2-policy (default: 0.85)")
     args = parser.parse_args(argv)
-    target_label = os.path.basename(
-        str(
-            args.emit_golden_deployable
-            or args.emit_golden_w2_bundle
-            or args.verify_w2_bundle
-            or args.verify_companion
-            or args.config
-            or "cplm_turnkey"
-        )
+    raw_target = str(
+        args.emit_golden_deployable
+        or args.emit_golden_w2_bundle
+        or args.verify_w2_bundle
+        or args.verify_companion
+        or args.evaluate_lazy_tree2_policy
+        or args.config
+        or "cplm_turnkey"
     )
+    target_label = _sanitize_cli_error(raw_target.replace("\\", "/").rsplit("/", 1)[-1]) or "cplm_turnkey"
     try:
         if args.emit_golden_deployable is not None:
             if args.allowed_root is None:
@@ -3060,6 +3028,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 w2_sidecar_path=args.w2_sidecar,
             )
             printed_result = result
+        elif args.evaluate_lazy_tree2_policy is not None:
+            if args.allowed_root is None:
+                parser.error("--allowed-root is required with --evaluate-lazy-tree2-policy")
+            result = evaluate_turnkey_lazy_tree2_policy(
+                args.evaluate_lazy_tree2_policy,
+                allowed_root=args.allowed_root,
+                temperature_mode=args.lazy_temperature_mode,
+                root_us=args.lazy_root_us,
+                preview_us=args.lazy_preview_us,
+            )
+            printed_result = result
         else:
             result = build_turnkey_from_config(
                 args.config,
@@ -3076,7 +3055,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             res_root = args.allowed_root if args.allowed_root is not None else os.path.dirname(os.path.realpath(str(args.result)))
             _atomic_write_confined(args.result, [encoded], allowed_root=res_root, label="turnkey result JSON")
     except OSError as exc:
-        msg = exc.strerror or type(exc).__name__
+        msg = _sanitize_cli_error(exc.strerror or type(exc).__name__)
         print(f"error ({target_label}): {msg}", file=_sys.stderr)
         return 2
     except ValueError as exc:
