@@ -1203,6 +1203,261 @@ def evaluate_packing(
     }
 
 
+REPO_TOPOPACK_MANIFEST_SCHEMA = "orrery_repo_topopack_manifest_v1"
+
+
+def _encode_tokens_digest(tokens: Sequence[int], encoding: str) -> str:
+    from array import array
+    import sys
+
+    if not tokens:
+        return hashlib.sha256(b"").hexdigest()
+    arr = array("H" if encoding == "u16le" else "I", (int(t) for t in tokens))
+    if sys.byteorder != "little":
+        arr.byteswap()
+    return hashlib.sha256(arr.tobytes()).hexdigest()
+
+
+def build_repo_topopack_manifest(
+    files: Sequence[tuple[str, str]],
+    *,
+    repo_name: str = "repo",
+    tokenize_fn: Callable[[str], Sequence[int]] | None = None,
+    tokenizer: Any | None = None,
+    file_sep_id: int = 15,
+    capacity: int = 8192,
+    chunk_target: int = 3900,
+    reserve: int | None = None,
+    passes: int = 2,
+    radius: int = 8,
+) -> tuple[list[int], dict[str, Any]]:
+    """Build a causally ordered multi-file token stream plus versioned ``orrery_repo_topopack_manifest_v1``.
+
+    Zero graph metadata is injected into the returned token stream; only file token IDs separated by
+    ``file_sep_id`` are emitted.
+    """
+    import json
+
+    sep_id = _integer(file_sep_id, "file_sep_id", minimum=0)
+    if not files:
+        empty_manifest: dict[str, Any] = {
+            "schema": REPO_TOPOPACK_MANIFEST_SCHEMA,
+            "repo_name": repo_name,
+            "file_sep_id": sep_id,
+            "token_encoding": "u16le",
+            "ordered_paths": [],
+            "spans": [],
+            "split_count": 0,
+            "boundary_count": 0,
+            "arc_summary": {
+                "forward_arc_count": 0,
+                "backward_arc_count": 0,
+                "forward_import_weight": 0.0,
+                "backward_import_weight": 0.0,
+                "forward_name_weight": 0.0,
+                "backward_name_weight": 0.0,
+            },
+            "packed_token_count": 0,
+            "packed_stream_sha256": hashlib.sha256(b"").hexdigest(),
+        }
+        canonical = json.dumps(empty_manifest, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        empty_manifest["manifest_sha256"] = hashlib.sha256(canonical).hexdigest()
+        return [], empty_manifest
+
+    scanned = _scan_files_in_memory(
+        files,
+        repo_name=repo_name,
+        tokenizer=tokenizer,
+        capacity=capacity,
+        chunk_target=chunk_target,
+        reserve=reserve,
+    )
+    windows = pack_repo(
+        scanned["sizes"],
+        scanned["arcs"],
+        capacity=capacity,
+        reserve=scanned["info"]["reserved_per_window"],
+        passes=passes,
+        radius=radius,
+    )
+    units = scanned["units"]
+    unit_texts = scanned["unit_texts"]
+    flat_order = [u for row in windows for u in row]
+
+    def _default_tok(text: str) -> list[int]:
+        if tokenizer is not None and hasattr(tokenizer, "encode"):
+            enc = tokenizer.encode(text, add_special_tokens=False)
+            return [int(x) for x in (enc.ids if hasattr(enc, "ids") else enc)]
+        # Deterministic byte-level fallback when no tokenizer is supplied.
+        return [int(b) for b in text.encode("utf-8")]
+
+    tok_fn = tokenize_fn or _default_tok
+    per_unit_tokens: list[list[int]] = [[int(t) for t in tok_fn(unit_texts[u])] for u in flat_order]
+    max_tok = max((max(ts) for ts in per_unit_tokens if ts), default=0)
+    token_encoding = "u16le" if max(sep_id, max_tok) < 65536 else "u32le"
+
+    packed_tokens: list[int] = []
+    spans: list[dict[str, Any]] = []
+    seen_paths_count: Counter[str] = Counter()
+    for idx, (u, u_toks) in enumerate(zip(flat_order, per_unit_tokens)):
+        if idx > 0:
+            packed_tokens.append(sep_id)
+        rel_path, part_line = units[u]
+        seen_paths_count[rel_path] += 1
+        start = len(packed_tokens)
+        packed_tokens.extend(u_toks)
+        end = len(packed_tokens)
+        file_sha = hashlib.sha256(unit_texts[u].encode("utf-8")).hexdigest()
+        spans.append(
+            {
+                "path": rel_path,
+                "unit_id": int(u),
+                "part_line": int(part_line),
+                "token_start": start,
+                "token_end": end,
+                "token_count": end - start,
+                "file_sha256": file_sha,
+                "ids_sha256": _encode_tokens_digest(u_toks, token_encoding),
+            }
+        )
+
+    loc = {u: pos for pos, u in enumerate(flat_order)}
+    fwd_cnt = 0
+    bwd_cnt = 0
+    fwd_imp_w = 0.0
+    bwd_imp_w = 0.0
+    fwd_name_w = 0.0
+    bwd_name_w = 0.0
+    for arc in scanned["arcs"]:
+        if arc.source not in loc or arc.target not in loc or arc.source == arc.target:
+            continue
+        is_fwd = loc[arc.source] < loc[arc.target]
+        kind = arc.feature[0] if isinstance(arc.feature, tuple) and arc.feature else "name"
+        w = float(arc.weight)
+        if is_fwd:
+            fwd_cnt += 1
+            if kind == "import":
+                fwd_imp_w += w
+            else:
+                fwd_name_w += w
+        else:
+            bwd_cnt += 1
+            if kind == "import":
+                bwd_imp_w += w
+            else:
+                bwd_name_w += w
+
+    manifest: dict[str, Any] = {
+        "schema": REPO_TOPOPACK_MANIFEST_SCHEMA,
+        "repo_name": repo_name,
+        "file_sep_id": sep_id,
+        "token_encoding": token_encoding,
+        "ordered_paths": [sp["path"] for sp in spans],
+        "spans": spans,
+        "split_count": sum(max(0, c - 1) for c in seen_paths_count.values()),
+        "boundary_count": max(0, len(spans) - 1),
+        "arc_summary": {
+            "forward_arc_count": fwd_cnt,
+            "backward_arc_count": bwd_cnt,
+            "forward_import_weight": round(fwd_imp_w, 9),
+            "backward_import_weight": round(bwd_imp_w, 9),
+            "forward_name_weight": round(fwd_name_w, 9),
+            "backward_name_weight": round(bwd_name_w, 9),
+        },
+        "packed_token_count": len(packed_tokens),
+        "packed_stream_sha256": _encode_tokens_digest(packed_tokens, token_encoding),
+    }
+    canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    manifest["manifest_sha256"] = hashlib.sha256(canonical).hexdigest()
+    return packed_tokens, manifest
+
+
+def verify_repo_topopack_manifest(manifest: dict[str, Any], packed_tokens: Sequence[int]) -> dict[str, Any]:
+    """Verify integrity of an ``orrery_repo_topopack_manifest_v1`` manifest against its packed token stream."""
+    import json
+
+    if not isinstance(manifest, dict) or manifest.get("schema") != REPO_TOPOPACK_MANIFEST_SCHEMA:
+        raise ValueError(
+            f"Unsupported topopack manifest schema: {manifest.get('schema') if isinstance(manifest, dict) else type(manifest).__name__}"
+        )
+    digest = manifest.get("manifest_sha256")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("topopack manifest missing or invalid manifest_sha256")
+    body = {k: v for k, v in manifest.items() if k != "manifest_sha256"}
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    if hashlib.sha256(canonical).hexdigest() != digest:
+        raise ValueError("topopack manifest_sha256 mismatch")
+
+    sep_id = _integer(manifest["file_sep_id"], "file_sep_id", minimum=0)
+    enc = manifest.get("token_encoding", "u16le")
+    if enc not in ("u16le", "u32le"):
+        raise ValueError(f"Unsupported token_encoding: {enc!r}")
+    toks = [_integer(t, "token_id", minimum=0) for t in packed_tokens]
+    expected_tok_count = _integer(manifest["packed_token_count"], "packed_token_count", minimum=0)
+    if len(toks) != expected_tok_count:
+        raise ValueError(
+            f"packed_token_count mismatch: stream has {len(toks)}, manifest expects {expected_tok_count}"
+        )
+    actual_stream_sha = _encode_tokens_digest(toks, enc)
+    if actual_stream_sha != manifest["packed_stream_sha256"]:
+        raise ValueError("packed_stream_sha256 mismatch")
+
+    spans = manifest.get("spans")
+    if not isinstance(spans, list):
+        raise ValueError("manifest spans must be a list")
+    ordered_paths = manifest.get("ordered_paths")
+    if not isinstance(ordered_paths, list) or ordered_paths != [sp.get("path") for sp in spans]:
+        raise ValueError("manifest ordered_paths disagrees with spans")
+    expected_splits = sum(max(0, c - 1) for c in Counter(ordered_paths).values())
+    if _integer(manifest["split_count"], "split_count", minimum=0) != expected_splits:
+        raise ValueError(f"split_count mismatch: {manifest['split_count']} != {expected_splits}")
+    expected_boundaries = max(0, len(spans) - 1)
+    if _integer(manifest["boundary_count"], "boundary_count", minimum=0) != expected_boundaries:
+        raise ValueError(f"boundary_count mismatch: {manifest['boundary_count']} != {expected_boundaries}")
+
+    cursor = 0
+    for idx, sp in enumerate(spans):
+        if idx > 0:
+            if cursor >= len(toks) or toks[cursor] != sep_id:
+                raise ValueError(f"missing expected file_sep_id={sep_id} at offset {cursor}")
+            cursor += 1
+        start = _integer(sp["token_start"], f"span[{idx}].token_start", minimum=0)
+        end = _integer(sp["token_end"], f"span[{idx}].token_end", minimum=0)
+        count = _integer(sp["token_count"], f"span[{idx}].token_count", minimum=0)
+        if start != cursor or end < start or end - start != count or end > len(toks):
+            raise ValueError(f"invalid span[{idx}] offsets ({start}, {end}, count={count}) at cursor {cursor}")
+        sl = toks[start:end]
+        if _encode_tokens_digest(sl, enc) != sp["ids_sha256"]:
+            raise ValueError(f"span[{idx}] ids_sha256 mismatch for {sp.get('path')!r}")
+        cursor = end
+    if cursor != len(toks):
+        raise ValueError(f"unreferenced trailing tokens in packed stream: cursor={cursor}, len={len(toks)}")
+
+    arc_summary = manifest.get("arc_summary")
+    if not isinstance(arc_summary, dict):
+        raise ValueError("manifest arc_summary must be a dict")
+    _integer(arc_summary["forward_arc_count"], "arc_summary.forward_arc_count", minimum=0)
+    _integer(arc_summary["backward_arc_count"], "arc_summary.backward_arc_count", minimum=0)
+    for wkey in (
+        "forward_import_weight",
+        "backward_import_weight",
+        "forward_name_weight",
+        "backward_name_weight",
+    ):
+        wv = float(arc_summary[wkey])
+        if not math.isfinite(wv) or wv < 0.0:
+            raise ValueError(f"invalid arc_summary[{wkey!r}]={wv!r}")
+
+    return {
+        "valid": True,
+        "schema": REPO_TOPOPACK_MANIFEST_SCHEMA,
+        "spans": len(spans),
+        "boundary_count": expected_boundaries,
+        "packed_token_count": len(toks),
+        "packed_stream_sha256": actual_stream_sha,
+    }
+
+
 def order_repo_files(
     files: Sequence[tuple[str, str]],
     *,

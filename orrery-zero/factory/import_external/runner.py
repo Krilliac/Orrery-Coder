@@ -17,7 +17,7 @@ from . import (EXIT_ANOMALY, EXIT_CANARY_SURVIVED, EXIT_EVAL_FREEZE, EXIT_LOCK, 
 from .canary import CanarySurvived, CanaryUnavailable, canary_rows, decon_canaries, run_canaries, runtime_canaries
 from .caps import apply_problem_cap, repo_cap_drops
 from .dates import DateResolver, build_default_date_resolver
-from .dedup import SortedDigestIndex, V4Index, canon_repo, row_signature
+from .dedup import SortedDigestIndex, V4Index, calibrate_near_dup_pairs, canon_repo, row_signature
 from .decon import DeconSuite
 from .framework import GateChain, GateCounters, Row, RunContext, Verdict, find_anomalies
 from .intake import SchemaError
@@ -81,6 +81,9 @@ class RunOptions:
     # required gate disabled, and refuses to publish a row that skipped a required gate. Only tests that exercise a
     # single gate in isolation switch it off; the CLI cannot.
     enforce_required_gates: bool = True
+    # Optional bounded calibration pass comparing MinHash estimates against exact_jaccard.
+    near_dup_calibration_pairs: Optional[list[tuple[str, str]]] = None
+    near_dup_calibration_max_pairs: int = 256
 
 
 @dataclass
@@ -509,6 +512,15 @@ def finish_run(entries: list[dict[str, Any]], cfg: GateConfig, opts: RunOptions,
     report_extra = report_extra or {}
     lsh_stats: dict[str, int] = {}
     drops = phase_b(entries, cfg, opts, lsh_stats)
+    lsh_calibration: Optional[dict[str, Any]] = None
+    if opts.near_dup_calibration_pairs:
+        cal_hasher = opts.v4_index.hasher if opts.v4_index else MinHasher(DEFAULT_SEED)
+        lsh_calibration = calibrate_near_dup_pairs(
+            opts.near_dup_calibration_pairs,
+            cal_hasher,
+            threshold=cfg.near_dup_threshold,
+            max_pairs=opts.near_dup_calibration_max_pairs,
+        )
     # book Phase B drops, then judge anomalies per job
     any_anomaly = False
     for ji, e in enumerate(entries):
@@ -548,7 +560,11 @@ def finish_run(entries: list[dict[str, Any]], cfg: GateConfig, opts: RunOptions,
                   "per_gate": counters.per_gate_totals(spec.name), "phase_b": e["phase_b"],
                   "anomalies": e["anomalies"], "acks": {a["gate"]: opts.ack[a["gate"]] for a in e["anomalies"]},
                   "canaries": canary_reports[spec.name], "unverified_fields": list(spec.unverified_fields),
-                  "lsh": {"phase_b": lsh_stats, "v4": opts.v4_index.lsh_report() if opts.v4_index else None},
+                  "lsh": {
+                      "phase_b": lsh_stats,
+                      "v4": opts.v4_index.lsh_report() if opts.v4_index else None,
+                      **({"calibration": lsh_calibration} if lsh_calibration is not None else {}),
+                  },
                   "sample": {"rows": opts.sample_rows, "rate": effective_sample_rate(job, opts),
                              "mode": ("seeded" if effective_sample_rate(job, opts) < 1.0 else "prefix")
                              if opts.sample_rows else None}}

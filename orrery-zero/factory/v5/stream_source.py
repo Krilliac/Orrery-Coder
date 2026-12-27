@@ -74,7 +74,7 @@ if str(_FACTORY) not in sys.path:
 
 import fetch_multilang_corpus as _fm  # noqa: E402
 from corpus_paths import checked_path  # noqa: E402
-from v5.sft_reserve import ShioDisjointError, check_shio_spec  # noqa: E402
+from v5.sft_reserve import ShioDisjointError, admit_shio_source_plan, check_shio_spec  # noqa: E402
 
 GatedError = _fm.GatedError
 DiskLowError = _fm.DiskLowError
@@ -314,11 +314,15 @@ def select_files(spec: SourceSpec, all_files: list[str] | tuple[str, ...]) -> li
     return chosen
 
 
-def _check_shio(spec: SourceSpec, planned_files: list[str] | tuple[str, ...] = ()) -> None:
+def _check_shio(spec: SourceSpec, planned_files: list[str] | tuple[str, ...] = ()) -> dict[str, Any]:
     try:
         check_shio_spec(spec, planned_files=planned_files)
     except ShioDisjointError as exc:
         raise SpecError(str(exc)) from exc
+    admission = admit_shio_source_plan(spec, planned_files=planned_files)
+    if not admission["admitted"]:
+        raise SpecError(admission.get("reason") or "ShIO source plan rejected")
+    return admission
 
 
 def plan_files(spec: SourceSpec, lister: Callable[[SourceSpec], Listing] = hub_lister) -> list[str]:

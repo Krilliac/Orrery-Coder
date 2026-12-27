@@ -21,7 +21,7 @@ import numpy as np
 
 from . import GATE_VERSION, reuse
 from .framework import Gate, GateResult, Row, RunContext
-from .minhash import (DEFAULT_SEED, LSHBandIndex, MinHasher, NUM_PERM, best_match, estimate_jaccard)
+from .minhash import (DEFAULT_SEED, LSHBandIndex, MinHasher, NUM_PERM, best_match, estimate_jaccard, exact_jaccard)
 
 _WS = re.compile(r"\s+")
 _PII_TOKENS = re.compile(r"<(?:EMAIL|IP_ADDRESS|NAME|KEY|PASSWORD)>")
@@ -516,6 +516,52 @@ class HeldoutOverlapGate(Gate):
             if j >= self.jaccard:
                 return self.drop("heldout_near_dup", jaccard=round(j, 4))
         return self.keep(fraction=round(frac, 4))
+
+
+def calibrate_near_dup_pairs(
+    pairs: Iterable[tuple[str, str]],
+    hasher: MinHasher,
+    *,
+    threshold: float = 0.75,
+    max_pairs: int = 256,
+    max_text_chars: int = 60_000,
+) -> dict[str, Any]:
+    """Opt-in sampled near-duplicate calibration comparing MinHash estimates against ``exact_jaccard``.
+
+    Reuses ``hasher`` on a deterministic bounded sample of text pairs (never retaining raw text)
+    and returns strictly aggregate disagreement counts.
+    """
+    if isinstance(max_pairs, bool) or not isinstance(max_pairs, int) or max_pairs < 1:
+        raise ValueError(f"max_pairs must be a positive integer, got {max_pairs!r}")
+    if isinstance(max_text_chars, bool) or not isinstance(max_text_chars, int) or max_text_chars < 1:
+        raise ValueError(f"max_text_chars must be a positive integer, got {max_text_chars!r}")
+    thr = float(threshold)
+    if not (0.0 <= thr <= 1.0):
+        raise ValueError(f"threshold must lie in [0.0, 1.0], got {threshold!r}")
+    checked = 0
+    false_positives = 0
+    false_negatives = 0
+    for text_a, text_b in pairs:
+        if checked >= max_pairs:
+            break
+        a = str(text_a)[:max_text_chars]
+        b = str(text_b)[:max_text_chars]
+        est = estimate_jaccard(hasher.signature(a), hasher.signature(b))
+        exact = exact_jaccard(a, b, hasher)
+        est_hit = est >= thr
+        exact_hit = exact >= thr
+        if est_hit and not exact_hit:
+            false_positives += 1
+        elif not est_hit and exact_hit:
+            false_negatives += 1
+        checked += 1
+    return {
+        "checked_pairs": checked,
+        "false_positives": false_positives,
+        "false_negatives": false_negatives,
+        "threshold": thr,
+        "normalization_version": "minhash_shingle5_v1",
+    }
 
 
 class NearDupV4Gate(Gate):

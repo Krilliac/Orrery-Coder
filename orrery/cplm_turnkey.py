@@ -30,14 +30,17 @@ import numpy as np
 from orrery.cplm_lexical import (
     CONTEXTUAL_RICHGATE_10F_NOC3_SCHEMA,
     CONTEXTUAL_RICHGATE_12F_DECL_SCHEMA,
+    CPLM_TREE2_LAZY_PREGATE_SCHEMA,
     MAX_ACTIVATION_ENVELOPE_BYTES,
     TREE2_BUDGET_PARAM_BYTES,
     TREE2_BUDGET_SCHEMA,
     TREE2_DRAFT_GATE_SCHEMA,
     TREE2_DRAFT_PARAM_BYTES,
+    TREE2_LAZY_PREGATE_PARAM_BYTES,
     _assert_no_symlink_or_reparse_chain,
     _validate_strict_zip_bytes,
     build_cplm_lex_activation_envelope,
+    compile_tree2_lazy_pregate_lookup,
     decode_mkn_u16,
     decode_ocsr14_rans,
     encode_mkn_u16,
@@ -46,6 +49,7 @@ from orrery.cplm_lexical import (
     fit_contextual_richgate_10f_noc3,
     fit_tree2_budget_controller,
     fit_tree2_draft_gate,
+    fit_tree2_lazy_pregate,
     ocsr14_validate_arrays,
     score_tree2_routed_draft,
     canonical_subword_stem,
@@ -53,6 +57,7 @@ from orrery.cplm_lexical import (
     validate_richgate_12f_decl_receipt,
     validate_tree2_budget_controller_receipt,
     validate_tree2_draft_gate_receipt,
+    validate_tree2_lazy_pregate_receipt,
 )
 
 MIB = 1 << 20
@@ -66,6 +71,7 @@ ARCHIVE_TENSOR_NAME = "cplm_head.lex_rans_v1_blob"
 ACTIVATION_META_KEY = "orrery_cplm_lex_receipt_json"
 DRAFT_META_KEY = "orrery_cplm_tree2_draft_receipt_json"
 BUDGET_META_KEY = "orrery_cplm_tree2_budget_receipt_json"
+LAZY_PREGATE_META_KEY = "orrery_cplm_tree2_lazy_pregate_receipt_json"
 DECL_META_KEY = "orrery_cplm_contextual_richgate_12f_decl_json"
 SUMMARY_NPZ_FIELDS: tuple[str, ...] = (
     "row_token_index",
@@ -924,6 +930,7 @@ def build_turnkey_cplm_companion(
     head_metadata: Mapping[str, str] | None = None,
     richgate_12f_decl_doc: Mapping[str, Any] | None = None,
     tree2_budget_doc: Mapping[str, Any] | None = None,
+    tree2_lazy_pregate_doc: Mapping[str, Any] | None = None,
     write_ocz1_path: Path | str | None = None,
     allowed_root: Path | str | None = None,
     vocab_size: int = 32768,
@@ -983,6 +990,11 @@ def build_turnkey_cplm_companion(
         if tree2_budget_doc is not None
         else None
     )
+    validated_lazy_pregate = (
+        validate_tree2_lazy_pregate_receipt(tree2_lazy_pregate_doc)
+        if tree2_lazy_pregate_doc is not None
+        else None
+    )
     validated_decl = (
         validate_richgate_12f_decl_receipt(richgate_12f_decl_doc)
         if richgate_12f_decl_doc is not None
@@ -1008,6 +1020,7 @@ def build_turnkey_cplm_companion(
         richgate_10f_noc3_doc=rg_10f_doc,
         tree2_draft_doc=t2_draft_doc,
         tree2_budget_doc=validated_budget,
+        tree2_lazy_pregate_doc=validated_lazy_pregate,
     )
     if len(env_json.encode("utf-8")) > MAX_ACTIVATION_ENVELOPE_BYTES:
         raise ValueError("Activation envelope exceeds 8192 B limit")
@@ -1043,6 +1056,10 @@ def build_turnkey_cplm_companion(
         metadata[BUDGET_META_KEY] = _canonical_bytes(validated_budget).decode("utf-8")
         metadata["orrery_cplm_tree2_budget_sha256"] = env_obj_emitted["tree2_budget_sha256"]
         metadata["orrery_cplm_tree2_budget_payload_sha256"] = validated_budget["payload_sha256"]
+    if validated_lazy_pregate is not None:
+        metadata[LAZY_PREGATE_META_KEY] = _canonical_bytes(validated_lazy_pregate).decode("utf-8")
+        metadata["orrery_cplm_tree2_lazy_pregate_sha256"] = env_obj_emitted["tree2_lazy_pregate_sha256"]
+        metadata["orrery_cplm_tree2_lazy_pregate_payload_sha256"] = validated_lazy_pregate["payload_sha256"]
     if validated_decl is not None:
         metadata[DECL_META_KEY] = _canonical_bytes(validated_decl).decode("utf-8")
         metadata["orrery_cplm_richgate_12f_decl_f32_sha256"] = validated_decl["payload_sha256"]
@@ -1073,6 +1090,11 @@ def build_turnkey_cplm_companion(
                 raise ValueError("Staged TREE2 budget controller digest mismatch")
             if rd_meta.get("orrery_cplm_tree2_budget_sha256") != env_obj["tree2_budget_sha256"]:
                 raise ValueError("Outer orrery_cplm_tree2_budget_sha256 disagrees with activation envelope")
+        if validated_lazy_pregate is not None:
+            if _sha256_hex(_canonical_bytes(env_obj["tree2_lazy_pregate"])) != env_obj["tree2_lazy_pregate_sha256"]:
+                raise ValueError("Staged TREE2 lazy pregate digest mismatch")
+            if rd_meta.get("orrery_cplm_tree2_lazy_pregate_sha256") != env_obj["tree2_lazy_pregate_sha256"]:
+                raise ValueError("Outer orrery_cplm_tree2_lazy_pregate_sha256 disagrees with activation envelope")
         return rd_sha, rd_size
 
     (companion_sha, companion_bytes), dest_real = _atomic_write_confined(
@@ -1101,6 +1123,9 @@ def build_turnkey_cplm_companion(
         "tree2_budget_f32_bytes": TREE2_BUDGET_PARAM_BYTES if validated_budget is not None else None,
         "tree2_budget_sha256": env_obj_emitted["tree2_budget_sha256"] if validated_budget is not None else None,
         "tree2_budget_payload_sha256": validated_budget["payload_sha256"] if validated_budget is not None else None,
+        "tree2_lazy_pregate_f32_bytes": TREE2_LAZY_PREGATE_PARAM_BYTES if validated_lazy_pregate is not None else None,
+        "tree2_lazy_pregate_sha256": env_obj_emitted["tree2_lazy_pregate_sha256"] if validated_lazy_pregate is not None else None,
+        "tree2_lazy_pregate_payload_sha256": validated_lazy_pregate["payload_sha256"] if validated_lazy_pregate is not None else None,
         "activation_envelope_bytes": len(env_json.encode("utf-8")),
         "archive_info": {k: v for k, v in arch_info.items() if not isinstance(v, (bytes, bytearray))},
     }
@@ -1271,6 +1296,16 @@ def build_turnkey_from_config(config_path: Path | str, *, allowed_root: Path | s
             label="tree2_budget_receipt",
         )
         tree2_budget_doc = validate_tree2_budget_controller_receipt(_strict_json_loads(tb_raw))
+    tree2_lazy_pregate_doc = None
+    if cfg.get("tree2_lazy_pregate_receipt"):
+        tlp_raw = _read_verified_bytes(
+            cfg["tree2_lazy_pregate_receipt"],
+            cfg.get("tree2_lazy_pregate_receipt_sha256"),
+            allowed_root=root,
+            cap_bytes=MAX_HEADER_BYTES,
+            label="tree2_lazy_pregate_receipt",
+        )
+        tree2_lazy_pregate_doc = validate_tree2_lazy_pregate_receipt(_strict_json_loads(tlp_raw))
     richgate_12f_decl_doc = None
     if cfg.get("richgate_12f_decl"):
         rg12_raw = _read_verified_bytes(
@@ -1299,6 +1334,7 @@ def build_turnkey_from_config(config_path: Path | str, *, allowed_root: Path | s
         head_metadata=head_meta or None,
         richgate_12f_decl_doc=richgate_12f_decl_doc,
         tree2_budget_doc=tree2_budget_doc,
+        tree2_lazy_pregate_doc=tree2_lazy_pregate_doc,
         write_ocz1_path=cfg.get("delta_output"),
         allowed_root=root,
         vocab_size=vocab_size,

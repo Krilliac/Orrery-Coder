@@ -1175,6 +1175,7 @@ def export_orrery_to_gguf(
     richgate_receipt: Path | None = None,
     tree2_draft_receipt: Path | None = None,
     tree2_budget_receipt: Path | None = None,
+    tree2_lazy_pregate_receipt: Path | None = None,
     allowed_root: Path | None = None,
 ) -> dict[str, Any]:
     """Export an Orrery HF checkpoint directory to a GGUF v3 file.
@@ -1543,9 +1544,9 @@ def export_orrery_to_gguf(
         if not bool(cfg.get("use_cplm_head", False)) and richgate_receipt is not None:
             raise ValueError("Cannot apply --richgate-receipt: checkpoint has use_cplm_head=False")
         if not bool(cfg.get("use_cplm_head", False)) and (
-            tree2_draft_receipt is not None or tree2_budget_receipt is not None
+            tree2_draft_receipt is not None or tree2_budget_receipt is not None or tree2_lazy_pregate_receipt is not None
         ):
-            raise ValueError("Cannot apply TREE2 draft/budget receipt: checkpoint has use_cplm_head=False")
+            raise ValueError("Cannot apply TREE2 draft/budget/lazy-pregate receipt: checkpoint has use_cplm_head=False")
         if bool(cfg.get("use_cplm_head", False)):
             import hashlib as _hashlib
 
@@ -1988,11 +1989,17 @@ def export_orrery_to_gguf(
                 if isinstance(_min_cnt, int) and not isinstance(_min_cnt, bool) and _min_cnt >= 1:
                     cplm_meta["orrery_cplm_lex_min_count"] = str(_min_cnt)
 
-            if richgate_receipt is not None or tree2_draft_receipt is not None or tree2_budget_receipt is not None:
+            if (
+                richgate_receipt is not None
+                or tree2_draft_receipt is not None
+                or tree2_budget_receipt is not None
+                or tree2_lazy_pregate_receipt is not None
+            ):
                 import stat as _rg_stat
                 from orrery.cplm_lexical import (
                     CONTEXTUAL_RICHGATE_10F_NOC3_SCHEMA,
                     CONTEXTUAL_RICHGATE_12F_DECL_SCHEMA,
+                    CPLM_TREE2_LAZY_PREGATE_SCHEMA,
                     TREE2_BUDGET_SCHEMA,
                     TREE2_DRAFT_GATE_SCHEMA,
                     _assert_no_symlink_or_reparse_chain as _rg_check_chain,
@@ -2048,11 +2055,19 @@ def export_orrery_to_gguf(
                     if tree2_budget_receipt is not None
                     else None
                 )
+                tlp_doc = (
+                    _read_confined_receipt_json(
+                        Path(tree2_lazy_pregate_receipt), label="CPLM TREE2 lazy pregate receipt"
+                    )
+                    if tree2_lazy_pregate_receipt is not None
+                    else None
+                )
                 env_json = build_cplm_lex_activation_envelope(
                     cplm_meta.get("orrery_cplm_lex_receipt_sha256"),
                     richgate_fit_doc=rg_doc,
                     tree2_draft_doc=t2_doc,
                     tree2_budget_doc=tb_doc,
+                    tree2_lazy_pregate_doc=tlp_doc,
                 )
                 env_obj = json.loads(env_json)
                 cplm_meta["orrery_cplm_lex_receipt_json"] = env_json
@@ -2080,6 +2095,11 @@ def export_orrery_to_gguf(
                     cplm_meta["orrery_cplm_tree2_budget_sha256"] = tb_sha
                     cplm_lex_meta_summary["tree2_budget_sha256"] = tb_sha
                     cplm_lex_meta_summary["tree2_budget_schema"] = TREE2_BUDGET_SCHEMA
+                tlp_sha = env_obj.get("tree2_lazy_pregate_sha256")
+                if isinstance(tlp_sha, str) and tlp_sha:
+                    cplm_meta["orrery_cplm_tree2_lazy_pregate_sha256"] = tlp_sha
+                    cplm_lex_meta_summary["tree2_lazy_pregate_sha256"] = tlp_sha
+                    cplm_lex_meta_summary["tree2_lazy_pregate_schema"] = CPLM_TREE2_LAZY_PREGATE_SCHEMA
 
             from safetensors.torch import save as _save_safetensors_bytes
 
@@ -2499,6 +2519,13 @@ def main():
         "to bundle in .cplm.safetensors orrery_cplm_lex_receipt_json.",
     )
     parser.add_argument(
+        "--tree2-lazy-pregate-receipt",
+        type=Path,
+        default=None,
+        help="Optional cplm_tree2_lazy_pregate_v1 (1,056-byte Two-Stage Lazy TREE2 pre-gate) receipt JSON "
+        "to bundle in .cplm.safetensors orrery_cplm_lex_receipt_json.",
+    )
+    parser.add_argument(
         "--build-turnkey-cplm-companion",
         type=Path,
         default=None,
@@ -2541,6 +2568,7 @@ def main():
         richgate_receipt=args.richgate_receipt,
         tree2_draft_receipt=args.tree2_draft_receipt,
         tree2_budget_receipt=args.tree2_budget_receipt,
+        tree2_lazy_pregate_receipt=args.tree2_lazy_pregate_receipt,
         allowed_root=args.allowed_root,
     )
     print(json.dumps(info, indent=2))

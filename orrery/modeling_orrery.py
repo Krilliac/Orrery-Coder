@@ -3583,10 +3583,18 @@ class FlexOlmoMoEFFN(nn.Module):
         self,
         load_sum: torch.Tensor | None = None,
         load_tokens: torch.Tensor | None = None,
-    ) -> bool:
-        """Apply one aux-loss-free DeepSeek-V3/GLM-4.5 sign or non-stationary PI bias update from accumulated load."""
+        *,
+        sync_host: bool = True,
+    ) -> bool | torch.Tensor:
+        """Apply one aux-loss-free DeepSeek-V3/GLM-4.5 sign or non-stationary PI bias update from accumulated load.
+
+        When ``sync_host=False``, performs purely on-device tensor updates with zero ``.item()`` host
+        synchronization and returns a 3-element float32 tensor ``[updated_flag, min_bias, max_bias]``.
+        """
         if self.exp_probs_b is None:
             self.reset_expert_load_stats_(reset_integral=False)
+            if not sync_host:
+                return torch.zeros(3, device=self._expert_load_sum.device, dtype=torch.float32)
             return False
         if self.exp_probs_b.dtype != torch.float32:
             self.exp_probs_b.data = self.exp_probs_b.data.to(dtype=torch.float32)
@@ -3595,6 +3603,36 @@ class FlexOlmoMoEFFN(nn.Module):
             self._expert_load_integral = self._expert_load_integral.to(device=dev, dtype=torch.float32)
         l_sum = self._expert_load_sum if load_sum is None else load_sum
         l_tok = self._expert_load_tokens if load_tokens is None else load_tokens
+        if not sync_host:
+            l_tok_f = l_tok.detach().to(device=dev, dtype=torch.float32).reshape(())
+            tok_ok = torch.isfinite(l_tok_f) & (l_tok_f > 0.0)
+            safe_tok = torch.where(tok_ok, l_tok_f, torch.ones_like(l_tok_f))
+            f_i = l_sum.detach().to(device=dev, dtype=torch.float32) / safe_tok
+            valid = tok_ok & torch.isfinite(f_i).all()
+            target = 1.0 / float(self.num_experts)
+            f_i_safe = torch.where(valid, f_i, torch.full_like(f_i, target))
+            speed = float(self.router_bias_update_speed)
+            if self.router_bias_mode == "sign":
+                delta = speed * torch.sign(target - f_i_safe)
+            elif self.router_bias_mode == "pi":
+                err = (target - f_i_safe) / max(target, 1e-6)
+                integ_cand = (self._expert_load_integral * 0.9 + err).clamp(-5.0, 5.0)
+                self._expert_load_integral.copy_(torch.where(valid, integ_cand, self._expert_load_integral))
+                delta = (speed * (err + 0.25 * self._expert_load_integral)).clamp(-2.0 * speed, 2.0 * speed)
+                delta = delta - delta.mean()
+            else:
+                raise ValueError(f"router_bias_mode must be one of {ROUTER_BIAS_MODES}, got {self.router_bias_mode!r}")
+            bias_cand = self.exp_probs_b + delta
+            bias_cand = bias_cand - bias_cand.mean()
+            self.exp_probs_b.copy_(torch.where(valid, bias_cand, self.exp_probs_b))
+            self.reset_expert_load_stats_(reset_integral=False)
+            return torch.stack(
+                [
+                    valid.to(dtype=torch.float32),
+                    self.exp_probs_b.detach().min(),
+                    self.exp_probs_b.detach().max(),
+                ]
+            )
         tok_val = float(l_tok.detach().item())
         if not math.isfinite(tok_val) or tok_val <= 0.0:
             self.reset_expert_load_stats_(reset_integral=False)
@@ -11561,10 +11599,16 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                 m.reset_expert_load_stats_(reset_integral=reset_integral)
 
     @torch.no_grad()
-    def update_aux_loss_free_router_biases(
-        self, *, return_count: bool = True, frozen_prefixes: dict[int, int] | None = None
-    ) -> int:
-        """Vectorized aux-loss-free `exp_probs_b` update across all MoE blocks (DDP-safe, zero per-layer syncs)."""
+    def apply_post_optimizer_moe_router_maintenance(
+        self, *, frozen_prefixes: dict[int, int] | None = None
+    ) -> dict[str, Any]:
+        """Post-optimizer aux-loss-free router bias update delegating to ``FlexOlmoMoEFFN.update_router_bias_``.
+
+        Updates each owned ``FlexOlmoMoEFFN`` module whose aux-loss-free bias controller is enabled
+        once per accepted optimizer step (DDP-safe single ``all_reduce`` when distributed), resets
+        accumulated expert load at the same boundary, and returns aggregate finite diagnostics
+        ``{"updated_layers": int, "min_bias": float | None, "max_bias": float | None}``.
+        """
         mods = [
             m
             for m in self.modules()
@@ -11575,24 +11619,19 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         ]
         if not mods:
             self.reset_aux_loss_free_router_accumulators()
-            return 0
+            return {"updated_layers": 0, "min_bias": None, "max_bias": None}
         ddp_sync = (
             torch.distributed.is_available()
             and torch.distributed.is_initialized()
             and torch.distributed.get_world_size() > 1
         )
-        groups: dict[tuple[torch.device, int, str], list[FlexOlmoMoEFFN]] = {}
         for m in mods:
             assert m.exp_probs_b is not None
             if m.exp_probs_b.dtype != torch.float32:
                 m.exp_probs_b.data = m.exp_probs_b.data.to(dtype=torch.float32)
-            dev = m.exp_probs_b.device
-            if m._expert_load_integral.dtype != torch.float32 or m._expert_load_integral.device != dev:
-                m._expert_load_integral = m._expert_load_integral.to(device=dev, dtype=torch.float32)
             mode = str(m.router_bias_mode)
             if mode not in ROUTER_BIAS_MODES:
                 raise ValueError(f"router_bias_mode must be one of {ROUTER_BIAS_MODES}, got {mode!r}")
-            groups.setdefault((dev, int(m.num_experts), mode), []).append(m)
 
         packed_all: torch.Tensor | None = None
         if ddp_sync:
@@ -11609,62 +11648,79 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                 rows_ddp.append(torch.cat([ls, lt], dim=0))
             packed_all = torch.stack(rows_ddp, dim=0)
             torch.distributed.all_reduce(packed_all, op=torch.distributed.ReduceOp.SUM)
-        mod_to_idx = {id(m): i for i, m in enumerate(mods)}
 
-        valid_totals: list[torch.Tensor] = []
-        for (dev, num_exp, mode), g_mods in groups.items():
+        summary_rows: list[torch.Tensor] = []
+        for idx, m in enumerate(mods):
+            assert m.exp_probs_b is not None
+            dev = m.exp_probs_b.device
+            start = (frozen_prefixes or {}).get(id(m.router.weight), 0)
+            saved_bias = m.exp_probs_b[:start].clone() if start > 0 else None
+            saved_integ = (
+                m._expert_load_integral[:start].clone()
+                if start > 0 and m._expert_load_integral.shape[0] >= start
+                else None
+            )
             if packed_all is not None:
-                idxs = [mod_to_idx[id(m)] for m in g_mods]
-                grp_rows = packed_all[idxs].to(device=dev, dtype=torch.float32)
-                l_sum = grp_rows[:, :num_exp]
-                l_tok = grp_rows[:, -1]
+                e_m = int(m.num_experts)
+                row = packed_all[idx].to(device=dev, dtype=torch.float32)
+                layer_summary = m.update_router_bias_(load_sum=row[:e_m], load_tokens=row[-1], sync_host=False)
             else:
-                l_sum = torch.stack([m._expert_load_sum.detach().to(device=dev, dtype=torch.float32) for m in g_mods], dim=0)
-                l_tok = torch.stack(
-                    [m._expert_load_tokens.detach().to(device=dev, dtype=torch.float32).reshape(()) for m in g_mods], dim=0
+                layer_summary = m.update_router_bias_(sync_host=False)
+            if saved_bias is not None:
+                m.exp_probs_b[:start].copy_(saved_bias)
+                if saved_integ is not None:
+                    m._expert_load_integral[:start].copy_(saved_integ)
+            if isinstance(layer_summary, torch.Tensor):
+                # Recompute min/max on-device if a frozen prefix was restored (still zero .item() syncs).
+                if saved_bias is not None:
+                    layer_summary = torch.stack(
+                        [
+                            layer_summary[0],
+                            m.exp_probs_b.detach().min(),
+                            m.exp_probs_b.detach().max(),
+                        ]
+                    )
+                summary_rows.append(layer_summary.to(device=mods[0].exp_probs_b.device, dtype=torch.float32))
+            else:
+                summary_rows.append(
+                    torch.tensor(
+                        [1.0 if layer_summary else 0.0, float("nan"), float("nan")],
+                        device=mods[0].exp_probs_b.device,
+                        dtype=torch.float32,
+                    )
                 )
-            tok_ok = torch.isfinite(l_tok) & (l_tok > 0.0)
-            safe_tok = torch.where(tok_ok, l_tok, torch.ones_like(l_tok))
-            f_i = l_sum / safe_tok.unsqueeze(-1)
-            valid = tok_ok & torch.isfinite(f_i).all(dim=-1)
-            valid_col = valid.unsqueeze(-1)
-            target = 1.0 / float(num_exp)
-            f_i_safe = torch.where(valid_col, f_i, torch.full_like(f_i, target))
-            speeds = torch.tensor(
-                [float(m.router_bias_update_speed) for m in g_mods], device=dev, dtype=torch.float32
-            ).unsqueeze(-1)
-            bias_old = torch.stack([m.exp_probs_b.detach() for m in g_mods], dim=0)
 
-            if mode == "sign":
-                delta = speeds * torch.sign(target - f_i_safe)
-            else:  # "pi"
-                integ_old = torch.stack([m._expert_load_integral.detach() for m in g_mods], dim=0)
-                err = (target - f_i_safe) / max(target, 1e-6)
-                integ_cand = (integ_old * 0.9 + err).clamp(-5.0, 5.0)
-                integ_new = torch.where(valid_col, integ_cand, integ_old)
-                delta = (speeds * (err + 0.25 * integ_new)).clamp(-2.0 * speeds, 2.0 * speeds)
-                delta = delta - delta.mean(dim=-1, keepdim=True)
-                for row_i, m in enumerate(g_mods):
-                    start = (frozen_prefixes or {}).get(id(m.router.weight), 0)
-                    m._expert_load_integral[start:].copy_(integ_new[row_i, start:])
-
-            bias_cand = bias_old + delta
-            bias_cand = bias_cand - bias_cand.mean(dim=-1, keepdim=True)
-            bias_new = torch.where(valid_col, bias_cand, bias_old)
-            for row_i, m in enumerate(g_mods):
-                assert m.exp_probs_b is not None
-                start = (frozen_prefixes or {}).get(id(m.router.weight), 0)
-                m.exp_probs_b[start:].copy_(bias_new[row_i, start:])
+        # Single batched device-to-host transfer across all owned FlexOlmoMoEFFN layers.
+        updated_layers = 0
+        min_bias: float | None = None
+        max_bias: float | None = None
+        if summary_rows:
+            batch_vals = torch.stack(summary_rows, dim=0).detach().cpu().tolist()
+            for upd_f, b_min, b_max in batch_vals:
+                if upd_f > 0.5:
+                    updated_layers += 1
+                    if math.isfinite(b_min):
+                        min_bias = b_min if min_bias is None else min(min_bias, b_min)
+                    if math.isfinite(b_max):
+                        max_bias = b_max if max_bias is None else max(max_bias, b_max)
+        # Clear accumulated stats on disabled/frozen MoE blocks at the same accepted-step boundary.
+        active_ids = {id(m) for m in mods}
+        for m in self.modules():
+            if isinstance(m, FlexOlmoMoEFFN) and m.num_experts > 1 and id(m) not in active_ids:
                 m.reset_expert_load_stats_(reset_integral=False)
-            if return_count:
-                valid_totals.append(valid.to(dtype=torch.int64).sum())
+        return {
+            "updated_layers": updated_layers,
+            "min_bias": min_bias,
+            "max_bias": max_bias,
+        }
 
-        if not return_count:
-            return 0
-        total_updated = 0
-        for t_cnt in valid_totals:
-            total_updated += int(t_cnt.item())
-        return total_updated
+    @torch.no_grad()
+    def update_aux_loss_free_router_biases(
+        self, *, return_count: bool = True, frozen_prefixes: dict[int, int] | None = None
+    ) -> int:
+        """Vectorized aux-loss-free `exp_probs_b` update across all MoE blocks (DDP-safe)."""
+        diag = self.apply_post_optimizer_moe_router_maintenance(frozen_prefixes=frozen_prefixes)
+        return int(diag["updated_layers"]) if return_count else 0
 
     def parameter_summary(self) -> dict[str, int]:
         total = sum(p.numel() for p in self.parameters())

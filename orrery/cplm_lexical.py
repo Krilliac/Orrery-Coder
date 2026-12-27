@@ -183,6 +183,15 @@ DEFAULT_TREE2_BUDGET_PRICE_Q4_Q8_STOCHASTIC: tuple[float, ...] = (2272.650, 2712
 # Wave-24 lane04 empirical policy recommendation: fixed B=2 for greedy (1.6097x Mixed Q4+Q8);
 # dynamic B in {1,2,3,4} for stochastic T>0 (1.1488x Mixed / 1.2278x E2).
 DEFAULT_TREE2_GREEDY_FIXED_BUDGET = 2
+CPLM_TREE2_LAZY_PREGATE_SCHEMA = "cplm_tree2_lazy_pregate_v1"
+TREE2_LAZY_PREGATE_SCHEMA = CPLM_TREE2_LAZY_PREGATE_SCHEMA
+TREE2_LAZY_PREGATE_SLOTS = 66
+TREE2_LAZY_PREGATE_PARAM_BYTES = TREE2_LAZY_PREGATE_SLOTS * 2 * 2 * 4  # 1,056 B (<264f: 2 temps x 66 x [primary, joint])
+TREE2_LAZY_PREGATE_MODES: tuple[str, ...] = ("greedy", "T0.8")
+TREE2_LAZY_ACTION_ABSTAIN_B1 = 0
+TREE2_LAZY_ACTION_ROOT_ONLY_B2 = 1
+TREE2_LAZY_ACTION_FULL_PREVIEW_B4 = 2
+DEFAULT_TREE2_LAZY_PSEUDO_COUNT = 4.0
 MAX_ACTIVATION_ENVELOPE_BYTES = 8192
 _F32_MAX = 3.4028234e38
 _F32_STD_MIN = 1e-12
@@ -4978,7 +4987,28 @@ def validate_richgate_12f_decl_receipt(payload: Mapping[str, Any]) -> dict[str, 
     """Validate a ``contextual_richgate_12f_decl_v1`` receipt (direct or wrapped) including 160 B float32 payload."""
     if not isinstance(payload, Mapping):
         raise ValueError(f"richgate 12f_decl receipt must be a mapping, got {type(payload).__name__}")
+    if payload.get("schema_version") == CPLM_LEX_ACTIVATION_SCHEMA and "contextual_richgate_12f_decl" in payload:
+        if payload.get("contextual_richgate_6f") is not None or payload.get("contextual_richgate_10f_noc3") is not None:
+            raise ValueError("Conflicting active richgate schemas in activation envelope")
+        raw = payload["contextual_richgate_12f_decl"]
+        if not isinstance(raw, Mapping):
+            raise ValueError(f"contextual_richgate_12f_decl entry must be a mapping, got {type(raw).__name__}")
+        gate = ContextualRichgate12FDecl.from_receipt_dict(raw)
+        emitted = gate.to_receipt_dict()
+        recorded_sha = payload.get("richgate_12f_decl_sha256")
+        canonical = json.dumps(emitted, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        actual_sha = hashlib.sha256(canonical).hexdigest()
+        if not isinstance(recorded_sha, str) or recorded_sha != actual_sha:
+            raise ValueError(
+                f"richgate_12f_decl_sha256 missing or mismatch: recorded={recorded_sha!r}, computed={actual_sha!r}"
+            )
+        return emitted
     if "schema_version" in payload:
+        if (
+            payload.get("schema_version") == CONTEXTUAL_RICHGATE_12F_DECL_SCHEMA
+            and "contextual_richgate_12f_decl" in payload
+        ):
+            raise ValueError("Direct contextual_richgate_12f_decl receipt must not contain nested wrapper key")
         gate = ContextualRichgate12FDecl.from_receipt_dict(payload)
     elif "contextual_richgate_12f_decl" in payload:
         raw = payload["contextual_richgate_12f_decl"]
@@ -5972,6 +6002,392 @@ def select_tree2_budget(
     }
 
 
+def tree2_lazy_pregate_bucket(
+    history: Sequence[int],
+    unigram_bins: Sequence[int],
+    bigram_bins: Mapping[int, int],
+) -> int:
+    """Compute the 0..65 Wave-25 lane04 lexical-concentration bucket without candidate or branch queries."""
+    if not history:
+        return 0
+    last = int(history[-1])
+    uni_code = int(unigram_bins[last]) if 0 <= last < len(unigram_bins) else 0
+    if not (0 <= uni_code <= 10):
+        uni_code = 0
+    if len(history) == 1:
+        return uni_code
+    prev = int(history[-2])
+    raw_bi = bigram_bins.get((prev << 15) | last, 0) if (0 <= last < 32768 and 0 <= prev < 32768) else 0
+    bi_code = int(raw_bi) if raw_bi else 0
+    if not (0 <= bi_code <= 10):
+        bi_code = 0
+    base = (bi_code + 11) if bi_code else uni_code
+    repeated = any(int(history[i]) == last for i in range(len(history) - 1))
+    return base + (44 if repeated else 22)
+
+
+def _compute_lazy_pregate_actions_row(
+    est_66x2: np.ndarray,
+    root_cut: float,
+    child_cut: float,
+) -> list[int]:
+    out: list[int] = []
+    for slot in range(TREE2_LAZY_PREGATE_SLOTS):
+        p = float(est_66x2[slot, 0])
+        j = float(est_66x2[slot, 1])
+        if p > root_cut:
+            out.append(TREE2_LAZY_ACTION_FULL_PREVIEW_B4 if j > child_cut else TREE2_LAZY_ACTION_ROOT_ONLY_B2)
+        else:
+            out.append(TREE2_LAZY_ACTION_ABSTAIN_B1)
+    return out
+
+
+def validate_tree2_lazy_pregate_receipt(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate a ``cplm_tree2_lazy_pregate_v1`` 1,056-byte (2 x 66 x 2 float32) Two-Stage Lazy TREE2 pre-gate receipt."""
+    if not isinstance(payload, Mapping):
+        raise ValueError(f"tree2 lazy pregate receipt must be a mapping, got {type(payload).__name__}")
+    if "schema_version" in payload:
+        doc = payload
+    elif "tree2_lazy_pregate" in payload:
+        raw = payload["tree2_lazy_pregate"]
+        if not isinstance(raw, Mapping):
+            raise ValueError(f"tree2_lazy_pregate entry must be a mapping, got {type(raw).__name__}")
+        doc = raw
+    else:
+        raise ValueError("tree2 lazy pregate receipt missing schema_version / tree2_lazy_pregate")
+
+    schema = doc.get("schema_version")
+    if schema != CPLM_TREE2_LAZY_PREGATE_SCHEMA:
+        raise ValueError(
+            f"Invalid tree2 lazy pregate schema_version {schema!r}; expected {CPLM_TREE2_LAZY_PREGATE_SCHEMA!r}"
+        )
+    slots = _require_strict_nonneg_int(doc.get("slots", TREE2_LAZY_PREGATE_SLOTS), label="slots")
+    if slots != TREE2_LAZY_PREGATE_SLOTS:
+        raise ValueError(f"Invalid tree2 lazy pregate slots {slots}; expected {TREE2_LAZY_PREGATE_SLOTS}")
+    pb = _require_strict_nonneg_int(doc.get("param_bytes"), label="param_bytes")
+    if pb != TREE2_LAZY_PREGATE_PARAM_BYTES:
+        raise ValueError(
+            f"Invalid tree2 lazy pregate param_bytes {pb}; expected {TREE2_LAZY_PREGATE_PARAM_BYTES}"
+        )
+    if "modes" in doc:
+        modes = doc["modes"]
+        if not isinstance(modes, list) or tuple(modes) != TREE2_LAZY_PREGATE_MODES:
+            raise ValueError(
+                f"Invalid tree2 lazy pregate modes {modes!r}; expected {list(TREE2_LAZY_PREGATE_MODES)!r}"
+            )
+    payload_b64 = doc.get("payload_b64")
+    if not isinstance(payload_b64, str) or not payload_b64:
+        raise ValueError("tree2 lazy pregate missing payload_b64")
+    try:
+        blob = base64.b64decode(payload_b64.encode("ascii"), validate=True)
+    except Exception as exc:
+        raise ValueError(f"tree2 lazy pregate payload_b64 is invalid base64: {exc}") from exc
+    if len(blob) != TREE2_LAZY_PREGATE_PARAM_BYTES:
+        raise ValueError(
+            f"tree2 lazy pregate decoded payload length {len(blob)} != {TREE2_LAZY_PREGATE_PARAM_BYTES}"
+        )
+    if base64.b64encode(blob).decode("ascii") != payload_b64:
+        raise ValueError("tree2 lazy pregate payload_b64 is not canonical base64")
+    actual_sha = hashlib.sha256(blob).hexdigest()
+    recorded_sha = doc.get("payload_sha256")
+    if not isinstance(recorded_sha, str) or not _LOWER_SHA256_RE.fullmatch(recorded_sha):
+        raise ValueError(f"tree2 lazy pregate payload_sha256 must be lowercase 64-hex, got {recorded_sha!r}")
+    if recorded_sha != actual_sha:
+        raise ValueError(
+            f"tree2 lazy pregate payload_sha256 mismatch: recorded={recorded_sha}, computed={actual_sha}"
+        )
+    est = np.frombuffer(blob, dtype="<f4").reshape(2, TREE2_LAZY_PREGATE_SLOTS, 2)
+    if not bool(np.all(np.isfinite(est))):
+        raise ValueError("tree2 lazy pregate survival table contains non-finite float32 values")
+    primary = est[:, :, 0].astype(np.float64)
+    joint = est[:, :, 1].astype(np.float64)
+    if bool(np.any(joint < 0.0)) or bool(np.any(primary > 1.0)) or bool(np.any(joint > primary)):
+        raise ValueError("tree2 lazy pregate violates monotone survival bounds 0 <= joint <= primary <= 1")
+
+    price_profile = _validate_price_profile(
+        doc.get("price_profile", DEFAULT_TREE2_BUDGET_PRICE_Q4_Q8_STOCHASTIC),
+        label="price_profile",
+    )
+    root_us = _require_strict_finite_float(doc.get("root_us", 0.0), label="root_us")
+    preview_us = _require_strict_finite_float(doc.get("preview_us", 0.0), label="preview_us")
+    if root_us < 0.0 or preview_us < 0.0:
+        raise ValueError("tree2 lazy pregate root_us and preview_us must be >= 0.0")
+    pseudo_count = _require_strict_finite_float(
+        doc.get("pseudo_count", DEFAULT_TREE2_LAZY_PSEUDO_COUNT), label="pseudo_count"
+    )
+    if pseudo_count < 0.0:
+        raise ValueError(f"tree2 lazy pregate pseudo_count must be >= 0.0, got {pseudo_count!r}")
+    gain_us = list(_require_finite_float_tuple(doc.get("gain_us"), expected_len=2, label="gain_us", strictly_positive=True))
+    root_cut = list(_require_finite_float_tuple(doc.get("root_cut"), expected_len=2, label="root_cut"))
+    child_cut = list(_require_finite_float_tuple(doc.get("child_cut"), expected_len=2, label="child_cut"))
+    for idx in range(2):
+        if root_cut[idx] < 0.0 or child_cut[idx] < 0.0:
+            raise ValueError("tree2 lazy pregate thresholds must be >= 0.0")
+        exp_root = (price_profile[1] - price_profile[0] + root_us) / gain_us[idx]
+        exp_child = (price_profile[3] - price_profile[1] + preview_us) / gain_us[idx]
+        if abs(root_cut[idx] - exp_root) > 1e-6 * max(1.0, abs(exp_root)):
+            raise ValueError(
+                f"tree2 lazy pregate root_cut[{idx}]={root_cut[idx]} disagrees with (C2-C1+root_us)/G={exp_root}"
+            )
+        if abs(child_cut[idx] - exp_child) > 1e-6 * max(1.0, abs(exp_child)):
+            raise ValueError(
+                f"tree2 lazy pregate child_cut[{idx}]={child_cut[idx]} disagrees with (C4-C2+preview_us)/G={exp_child}"
+            )
+
+    expected_actions = [
+        _compute_lazy_pregate_actions_row(est[idx], root_cut[idx], child_cut[idx])
+        for idx in range(2)
+    ]
+    if "actions" in doc and doc["actions"] is not None:
+        raw_actions = doc["actions"]
+        if not isinstance(raw_actions, list) or len(raw_actions) != 2:
+            raise ValueError("tree2 lazy pregate actions must be a 2x66 list of ints in {0, 1, 2}")
+        for idx, row in enumerate(raw_actions):
+            if (
+                not isinstance(row, list)
+                or len(row) != TREE2_LAZY_PREGATE_SLOTS
+                or any(type(v) is not int or v not in (0, 1, 2) for v in row)
+            ):
+                raise ValueError(f"tree2 lazy pregate actions[{idx}] must contain 66 ints in {{0, 1, 2}}")
+            if row != expected_actions[idx]:
+                raise ValueError(f"tree2 lazy pregate actions[{idx}] disagrees with survival table and thresholds")
+
+    greedy_fixed = doc.get("greedy_fixed_budget", DEFAULT_TREE2_GREEDY_FIXED_BUDGET)
+    if isinstance(greedy_fixed, bool) or not isinstance(greedy_fixed, int) or not (1 <= greedy_fixed <= 4):
+        raise ValueError(f"greedy_fixed_budget must be int in [1, 4], got {greedy_fixed!r}")
+    greedy_dyn_opt_in = doc.get("greedy_dynamic_opt_in", False)
+    if not isinstance(greedy_dyn_opt_in, bool):
+        raise ValueError(f"greedy_dynamic_opt_in must be bool, got {type(greedy_dyn_opt_in).__name__}")
+
+    out: dict[str, Any] = {
+        "schema_version": CPLM_TREE2_LAZY_PREGATE_SCHEMA,
+        "slots": TREE2_LAZY_PREGATE_SLOTS,
+        "modes": list(TREE2_LAZY_PREGATE_MODES),
+        "param_bytes": TREE2_LAZY_PREGATE_PARAM_BYTES,
+        "payload_b64": payload_b64,
+        "payload_sha256": actual_sha,
+        "actions": expected_actions,
+        "price_profile": price_profile,
+        "root_us": root_us,
+        "preview_us": preview_us,
+        "pseudo_count": pseudo_count,
+        "gain_us": gain_us,
+        "root_cut": root_cut,
+        "child_cut": child_cut,
+        "greedy_fixed_budget": greedy_fixed,
+        "greedy_dynamic_opt_in": greedy_dyn_opt_in,
+    }
+    if "target_schema" in doc and doc["target_schema"] is not None:
+        ts = doc["target_schema"]
+        if not isinstance(ts, str) or not ts.strip():
+            raise ValueError(f"tree2 lazy pregate target_schema must be non-empty str, got {ts!r}")
+        out["target_schema"] = ts
+    return out
+
+
+def fit_tree2_lazy_pregate(
+    bucket_labels: Sequence[int] | np.ndarray,
+    greedy_hits: np.ndarray,
+    stochastic_hits: np.ndarray,
+    *,
+    price_profile: Sequence[float] = DEFAULT_TREE2_BUDGET_PRICE_Q4_Q8_STOCHASTIC,
+    root_us: float = 0.0,
+    preview_us: float = 0.0,
+    pseudo_count: float = DEFAULT_TREE2_LAZY_PSEUDO_COUNT,
+    greedy_fixed_budget: int = DEFAULT_TREE2_GREEDY_FIXED_BUDGET,
+    greedy_dynamic_opt_in: bool = False,
+    target_schema: str | None = CONTEXTUAL_RICHGATE_10F_NOC3_SCHEMA,
+) -> dict[str, Any]:
+    """Fit Wave-25 lane04 Two-Stage Lazy TREE2 pre-gate (66 x 2 float32 per temperature = 1,056 B)."""
+    labels = np.asarray(bucket_labels, dtype=np.int64)
+    if labels.ndim != 1 or labels.size < 1:
+        raise ValueError(f"bucket_labels must be non-empty 1-D, got shape {labels.shape}")
+    if int(labels.min()) < 0 or int(labels.max()) >= TREE2_LAZY_PREGATE_SLOTS:
+        raise ValueError(f"bucket_labels must lie in [0, {TREE2_LAZY_PREGATE_SLOTS - 1}]")
+    n = int(labels.size)
+    prices = _validate_price_profile(price_profile, label="price_profile")
+    root_v = _require_strict_finite_float(root_us, label="root_us")
+    prev_v = _require_strict_finite_float(preview_us, label="preview_us")
+    pseudo_v = _require_strict_finite_float(pseudo_count, label="pseudo_count")
+    if root_v < 0.0 or prev_v < 0.0 or pseudo_v < 0.0:
+        raise ValueError("root_us, preview_us, and pseudo_count must be >= 0.0")
+    counts = np.bincount(labels, minlength=TREE2_LAZY_PREGATE_SLOTS).astype(np.float64)
+
+    est_all = np.empty((2, TREE2_LAZY_PREGATE_SLOTS, 2), dtype="<f4")
+    gain_us: list[float] = []
+    root_cut: list[float] = []
+    child_cut: list[float] = []
+    actions: list[list[int]] = []
+
+    for mode_idx, raw_hits in enumerate((greedy_hits, stochastic_hits)):
+        arr = np.asarray(raw_hits, dtype=np.float64)
+        if arr.shape != (n, 2) or not bool(np.all(np.isfinite(arr))):
+            raise ValueError(f"hits[{mode_idx}] must be finite shape ({n}, 2), got {arr.shape}")
+        if bool(np.any(arr < 0.0)) or bool(np.any(arr > 1.0)) or bool(np.any(arr[:, 1] > arr[:, 0] + 1e-12)):
+            raise ValueError(f"hits[{mode_idx}] must satisfy 0 <= joint <= primary <= 1")
+        prior = arr.mean(axis=0)
+        est = np.empty((TREE2_LAZY_PREGATE_SLOTS, 2), dtype=np.float64)
+        for b in range(TREE2_LAZY_PREGATE_SLOTS):
+            mask = labels == b
+            num = arr[mask].sum(axis=0) + pseudo_v * prior
+            den = counts[b] + pseudo_v
+            est[b] = num / den if den > 0.0 else prior
+        est = np.clip(est, 0.0, 1.0)
+        est[:, 1] = np.minimum(est[:, 1], est[:, 0])
+        est_f32 = est.astype("<f4")
+        est_f32[:, 1] = np.minimum(est_f32[:, 1], est_f32[:, 0])
+        est_all[mode_idx] = est_f32
+
+        est_d = est_f32.astype(np.float64)
+        gain = prices[0]
+        for _ in range(16):
+            cut = (prices[1] - prices[0] + root_v) / gain
+            p_obs = est_d[labels, 0]
+            use = p_obs > cut
+            gain = (prices[0] + (prices[1] - prices[0] + root_v) * float(use.mean())) / (
+                1.0 + float((use * p_obs).mean())
+            )
+        r_cut = (prices[1] - prices[0] + root_v) / gain
+        c_cut = (prices[3] - prices[1] + prev_v) / gain
+        gain_us.append(float(gain))
+        root_cut.append(float(r_cut))
+        child_cut.append(float(c_cut))
+        actions.append(_compute_lazy_pregate_actions_row(est_f32, r_cut, c_cut))
+
+    blob = est_all.tobytes()
+    if len(blob) != TREE2_LAZY_PREGATE_PARAM_BYTES:
+        raise ValueError(f"Expected {TREE2_LAZY_PREGATE_PARAM_BYTES} B payload, got {len(blob)} B")
+    doc: dict[str, Any] = {
+        "schema_version": CPLM_TREE2_LAZY_PREGATE_SCHEMA,
+        "slots": TREE2_LAZY_PREGATE_SLOTS,
+        "modes": list(TREE2_LAZY_PREGATE_MODES),
+        "param_bytes": TREE2_LAZY_PREGATE_PARAM_BYTES,
+        "payload_b64": base64.b64encode(blob).decode("ascii"),
+        "payload_sha256": hashlib.sha256(blob).hexdigest(),
+        "actions": actions,
+        "price_profile": prices,
+        "root_us": root_v,
+        "preview_us": prev_v,
+        "pseudo_count": pseudo_v,
+        "gain_us": gain_us,
+        "root_cut": root_cut,
+        "child_cut": child_cut,
+        "greedy_fixed_budget": int(greedy_fixed_budget),
+        "greedy_dynamic_opt_in": bool(greedy_dynamic_opt_in),
+    }
+    if target_schema is not None:
+        doc["target_schema"] = target_schema
+    return validate_tree2_lazy_pregate_receipt(doc)
+
+
+class Tree2LazyPregateLookup:
+    """Specialized O(1) cached byte-action lookup for Wave-25 lane04 Two-Stage Lazy TREE2 drafting."""
+
+    __slots__ = (
+        "actions",
+        "_primary",
+        "_joint",
+        "_unigram_bins",
+        "_bigram_bins",
+        "root_cut",
+        "child_cut",
+        "gain_us",
+        "mode",
+        "fixed_fast_path",
+        "_fixed_action",
+    )
+
+    def __init__(
+        self,
+        *,
+        actions: bytes,
+        primary: tuple[float, ...],
+        joint: tuple[float, ...],
+        unigram_bins: Sequence[int],
+        bigram_bins: Mapping[int, int],
+        root_cut: float,
+        child_cut: float,
+        gain_us: float,
+        mode: str,
+        fixed_fast_path: bool,
+        fixed_action: int,
+    ) -> None:
+        self.actions = actions
+        self._primary = primary
+        self._joint = joint
+        self._unigram_bins = unigram_bins
+        self._bigram_bins = bigram_bins
+        self.root_cut = float(root_cut)
+        self.child_cut = float(child_cut)
+        self.gain_us = float(gain_us)
+        self.mode = mode
+        self.fixed_fast_path = bool(fixed_fast_path)
+        self._fixed_action = int(fixed_action)
+
+    def __call__(self, history: Sequence[int], signal: Any = None) -> int:
+        if self.fixed_fast_path:
+            return self._fixed_action
+        idx = tree2_lazy_pregate_bucket(history, self._unigram_bins, self._bigram_bins)
+        if signal is None or not getattr(signal, "hit", False):
+            return self.actions[idx]
+        p = self._primary[idx]
+        j = self._joint[idx]
+        top_raw = float(getattr(signal, "top", 0.0))
+        top_val = max(0.0, top_raw) if math.isfinite(top_raw) else 0.0
+        boost = (0.25 if getattr(signal, "matched", False) else 0.05) * top_val
+        if p + boost * (1.0 - p) > self.root_cut:
+            return (
+                TREE2_LAZY_ACTION_FULL_PREVIEW_B4
+                if j > self.child_cut
+                else TREE2_LAZY_ACTION_ROOT_ONLY_B2
+            )
+        return TREE2_LAZY_ACTION_ABSTAIN_B1
+
+
+def compile_tree2_lazy_pregate_lookup(
+    pregate_doc: Mapping[str, Any],
+    unigram_bins: Sequence[int],
+    bigram_bins: Mapping[int, int],
+    *,
+    temperature: float = 0.0,
+    allow_dynamic_greedy: bool | None = None,
+) -> Tree2LazyPregateLookup:
+    """Compile a validated ``cplm_tree2_lazy_pregate_v1`` receipt into an O(1) cached byte-action lookup.
+
+    Keeps the fixed ``B=2`` greedy fast-path option when ``temperature == 0.0`` unless
+    ``allow_dynamic_greedy=True`` (or the receipt sets ``greedy_dynamic_opt_in=True``).
+    """
+    validated = validate_tree2_lazy_pregate_receipt(pregate_doc)
+    temp = float(temperature)
+    if isinstance(temperature, bool) or not math.isfinite(temp) or temp < 0.0:
+        raise ValueError(f"temperature must be finite and >= 0, got {temperature!r}")
+    mode_idx = 1 if temp > 0.0 else 0
+    blob = base64.b64decode(validated["payload_b64"].encode("ascii"), validate=True)
+    est = np.frombuffer(blob, dtype="<f4").reshape(2, TREE2_LAZY_PREGATE_SLOTS, 2)[mode_idx]
+    use_dynamic = (temp > 0.0) or (
+        validated["greedy_dynamic_opt_in"] if allow_dynamic_greedy is None else bool(allow_dynamic_greedy)
+    )
+    fixed_budget = int(validated["greedy_fixed_budget"])
+    fixed_action = (
+        TREE2_LAZY_ACTION_ABSTAIN_B1
+        if fixed_budget <= 1
+        else (TREE2_LAZY_ACTION_ROOT_ONLY_B2 if fixed_budget == 2 else TREE2_LAZY_ACTION_FULL_PREVIEW_B4)
+    )
+    return Tree2LazyPregateLookup(
+        actions=bytes(validated["actions"][mode_idx]),
+        primary=tuple(float(v) for v in est[:, 0]),
+        joint=tuple(float(v) for v in est[:, 1]),
+        unigram_bins=unigram_bins,
+        bigram_bins=bigram_bins,
+        root_cut=validated["root_cut"][mode_idx],
+        child_cut=validated["child_cut"][mode_idx],
+        gain_us=validated["gain_us"][mode_idx],
+        mode="dynamic_stochastic" if temp > 0.0 else ("dynamic_greedy_opt_in" if use_dynamic else f"fixed_greedy_b{fixed_budget}"),
+        fixed_fast_path=not use_dynamic,
+        fixed_action=fixed_action,
+    )
+
+
 def is_multifile_repo_pack(
     token_ids: Sequence[int] | np.ndarray,
     *,
@@ -6094,6 +6510,7 @@ def build_cplm_lex_activation_envelope(
     richgate_12f_decl_doc: Mapping[str, Any] | None = None,
     tree2_draft_doc: Mapping[str, Any] | None = None,
     tree2_budget_doc: Mapping[str, Any] | None = None,
+    tree2_lazy_pregate_doc: Mapping[str, Any] | None = None,
 ) -> str:
     """Build bounded compact JSON for ``orrery_cplm_lex_receipt_json`` metadata.
 
@@ -6186,11 +6603,16 @@ def build_cplm_lex_activation_envelope(
         canonical_tb = json.dumps(validated_tb, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
         envelope["cplm_tree2_budget_controller"] = validated_tb
         envelope["tree2_budget_sha256"] = hashlib.sha256(canonical_tb).hexdigest()
+    if tree2_lazy_pregate_doc is not None:
+        validated_lp = validate_tree2_lazy_pregate_receipt(tree2_lazy_pregate_doc)
+        canonical_lp = json.dumps(validated_lp, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        envelope["tree2_lazy_pregate"] = validated_lp
+        envelope["tree2_lazy_pregate_sha256"] = hashlib.sha256(canonical_lp).hexdigest()
 
     encoded = json.dumps(envelope, sort_keys=True, separators=(",", ":"), allow_nan=False)
     cap_bytes = (
         MAX_ACTIVATION_ENVELOPE_BYTES
-        if (tree2_draft_doc is not None or tree2_budget_doc is not None)
+        if (tree2_draft_doc is not None or tree2_budget_doc is not None or tree2_lazy_pregate_doc is not None)
         else MAX_RICHGATE_ENVELOPE_BYTES
     )
     if len(encoded.encode("utf-8")) > cap_bytes:
