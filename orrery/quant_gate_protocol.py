@@ -443,3 +443,69 @@ def receipt_evidence_gaps(receipt: dict[str, Any], quant_name: str, entry: dict[
     if ref_rates and max(ref_rates) < REFERENCE_FLOOR:
         gaps.append(f"vacuous reference: below {REFERENCE_FLOOR} on every probe")
     return gaps
+
+
+def _normalize_mappings(value: Any) -> Any:
+    """Recursively convert ``Mapping`` objects to plain ``dict`` while preserving container types."""
+    if isinstance(value, Mapping):
+        return {k: _normalize_mappings(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_normalize_mappings(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_normalize_mappings(item) for item in value)
+    return value
+
+
+def summarize_quant_gate_calibration(receipt: Mapping[str, Any]) -> dict[str, Any]:
+    """Summarize numeric-band calibration alignment and structured warnings for a quant-gate receipt."""
+    if not isinstance(receipt, Mapping):
+        raise ValueError("receipt must be a mapping")
+    norm = _normalize_mappings(receipt)
+    runtime = norm.get("runtime")
+    numeric = norm.get("numeric_check")
+    protocol = norm.get("protocol")
+    ctx_size: Any = None
+    if isinstance(numeric, dict) and "ctx_size" in numeric:
+        ctx_size = numeric.get("ctx_size")
+    elif isinstance(protocol, dict):
+        ctx_size = protocol.get("ctx_size")
+    n_gpu_layers: Any = numeric.get("n_gpu_layers") if isinstance(numeric, dict) else None
+    warnings = calibration_warnings(runtime, ctx_size=ctx_size, n_gpu_layers=n_gpu_layers)
+    return {
+        "schema": "orrery-quant-gate-calibration-summary-v1",
+        "ctx_size": ctx_size,
+        "n_gpu_layers": n_gpu_layers,
+        "calibration_target": dict(NUMERIC_CALIBRATION),
+        "matches_calibration": len(warnings) == 0,
+        "warnings": warnings,
+    }
+
+
+def validate_quant_gate_receipt(
+    receipt: Mapping[str, Any],
+    *,
+    quant_name: str | None = None,
+) -> dict[str, Any]:
+    """Validate protocol, numeric check, optional quant evidence, and calibration warnings for a receipt."""
+    if not isinstance(receipt, Mapping):
+        raise ValueError("receipt must be a mapping")
+    receipt_dict = _normalize_mappings(receipt)
+    protocol_shortfalls = release_shortfalls(receipt_dict.get("protocol"))
+    numeric_gaps = numeric_check_gaps(receipt_dict.get("numeric_check"))
+    calibration = summarize_quant_gate_calibration(receipt_dict)
+    evidence_gaps: list[str] = []
+    if quant_name is not None:
+        quants = receipt_dict.get("quants")
+        entry = quants.get(quant_name) if isinstance(quants, dict) else None
+        if isinstance(entry, dict):
+            evidence_gaps = receipt_evidence_gaps(receipt_dict, quant_name, entry)
+        else:
+            evidence_gaps = [f"quant {quant_name!r} missing from receipt"]
+    return {
+        "valid": not protocol_shortfalls and not numeric_gaps and not evidence_gaps,
+        "protocol_shortfalls": protocol_shortfalls,
+        "numeric_gaps": numeric_gaps,
+        "evidence_gaps": evidence_gaps,
+        "calibration": calibration,
+        "warnings": list(calibration["warnings"]),
+    }

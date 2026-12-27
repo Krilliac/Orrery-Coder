@@ -37,6 +37,18 @@ W2_MAX_ABS = 4096.0
 W2_SCALE_STEP = 0.0625  # 1.0 / 16.0 (exact in FP16, FP32, and FP64)
 W2_INV_ROOT32 = np.float32(0.1767766952966369)
 W2_FIXTURE_SCHEMA = "orrery_w2_repack_fixture_v1"
+_W2_FIXTURE_KEYS = frozenset({
+    "schema",
+    "mode",
+    "blocks",
+    "elements",
+    "bytes_per_block",
+    "packed_bytes",
+    "input_f32_sha256",
+    "packed_sha256",
+    "output_bin_name",
+    "receipt_sha256",
+})
 
 _MAX_FIXTURE_BYTES = 64 * 1024 * 1024
 _MAX_RECEIPT_BYTES = 1 * 1024 * 1024
@@ -310,6 +322,38 @@ def w2_dequant_q4(packed: bytes | bytearray | memoryview) -> np.ndarray:
     return ((codes - 8).astype(np.float32) * scales[:, None])
 
 
+def _reanchor_under_root(
+    raw_path: Path | str,
+    root_real: str,
+    root_pfx: str,
+    root_nc: str,
+    root_pfx_nc: str,
+    *,
+    label: str,
+    allow_root: bool = False,
+) -> str:
+    """Validate path containment case-insensitively on Windows and re-anchor onto canonical ``root_real``."""
+    raw_str = str(raw_path)
+    if "\x00" in raw_str:
+        raise ValueError(f"NUL byte in {label}")
+    if ".." in Path(raw_str).parts:
+        raise ValueError(f"Parent traversal '..' not allowed in {label}")
+    cand_abs = os.path.abspath(raw_str)
+    cand_nc = os.path.normcase(cand_abs)
+    if cand_nc == root_nc:
+        if not allow_root:
+            raise ValueError(f"{label} escapes allowed_root")
+        return root_real
+    if not cand_nc.startswith(root_pfx_nc):
+        raise ValueError(f"{label} escapes allowed_root")
+    rel_suffix = cand_abs[len(root_pfx_nc) :].lstrip("\\/")
+    if not rel_suffix:
+        if not allow_root:
+            raise ValueError(f"{label} escapes allowed_root")
+        return root_real
+    return os.path.join(root_real, rel_suffix)
+
+
 def _assert_no_symlink_or_reparse(path_str: str, *, root_real: str | None, label: str) -> None:
     if "\x00" in path_str:
         raise ValueError(f"NUL byte in {label}")
@@ -319,17 +363,14 @@ def _assert_no_symlink_or_reparse(path_str: str, *, root_real: str | None, label
         root_pfx = root_real if root_real.endswith(os.sep) else root_real + os.sep
         root_nc = os.path.normcase(root_real)
         root_pfx_nc = os.path.normcase(root_pfx)
-        cand_abs = os.path.abspath(path_str)
-        cand_nc = os.path.normcase(cand_abs)
-        if (cand_abs != root_real and not cand_abs.startswith(root_pfx)) or (
-            cand_nc != root_nc and not cand_nc.startswith(root_pfx_nc)
-        ):
-            raise ValueError(f"{label} escapes allowed_root")
+        cand_cased = _reanchor_under_root(
+            path_str, root_real, root_pfx, root_nc, root_pfx_nc, label=label, allow_root=True
+        )
         if os.path.lexists(root_real):
             st_r = os.lstat(root_real)
             if stat.S_ISLNK(st_r.st_mode) or (int(getattr(st_r, "st_file_attributes", 0) or 0) & _REPARSE_FLAG):
                 raise ValueError(f"Refusing symlink/reparse in {label}")
-        rel = os.path.relpath(cand_abs, root_real)
+        rel = os.path.relpath(cand_cased, root_real)
         if rel not in ("", "."):
             cur = root_real
             for part in Path(rel).parts:
@@ -339,9 +380,7 @@ def _assert_no_symlink_or_reparse(path_str: str, *, root_real: str | None, label
                     continue
                 cur = os.path.join(cur, part)
                 cur_abs = os.path.abspath(cur)
-                if (cur_abs != root_real and not cur_abs.startswith(root_pfx)) or (
-                    os.path.normcase(cur_abs) != root_nc and not os.path.normcase(cur_abs).startswith(root_pfx_nc)
-                ):
+                if not cur_abs.startswith(root_pfx):
                     raise ValueError(f"{label} escapes allowed_root")
                 if os.path.lexists(cur_abs):
                     st = os.lstat(cur_abs)
@@ -369,9 +408,12 @@ def _resolve_root(allowed_root: Path | str) -> tuple[str, str, str, str]:
 
 def _atomic_write_confined(dest: Path | str, payload: bytes, *, allowed_root: Path | str, label: str) -> str:
     root_real, root_pfx, root_nc, root_pfx_nc = _resolve_root(allowed_root)
-    _assert_no_symlink_or_reparse(str(dest), root_real=root_real, label=label)
-    dest_real = os.path.realpath(os.path.abspath(str(dest)))
-    if not dest_real.startswith(root_pfx) or not os.path.normcase(dest_real).startswith(root_pfx_nc):
+    dest_cased = _reanchor_under_root(
+        dest, root_real, root_pfx, root_nc, root_pfx_nc, label=label, allow_root=False
+    )
+    _assert_no_symlink_or_reparse(dest_cased, root_real=root_real, label=label)
+    dest_real = os.path.realpath(dest_cased)
+    if not dest_real.startswith(root_pfx):
         raise ValueError(f"{label} escapes allowed_root")
     if os.path.lexists(dest_real):
         st_d = os.lstat(dest_real)
@@ -380,23 +422,24 @@ def _atomic_write_confined(dest: Path | str, payload: bytes, *, allowed_root: Pa
         if not stat.S_ISREG(st_d.st_mode):
             raise ValueError(f"{label} must be a regular file")
     parent_real = os.path.realpath(os.path.dirname(dest_real))
-    parent_nc = os.path.normcase(parent_real)
-    if (parent_real != root_real and not parent_real.startswith(root_pfx)) or (
-        parent_nc != root_nc and not parent_nc.startswith(root_pfx_nc)
-    ):
-        raise ValueError(f"{label} parent escapes allowed_root")
-    os.makedirs(parent_real, exist_ok=True)
-    tfd, tmp_path = tempfile.mkstemp(prefix=".w2_repack_", suffix=".tmp", dir=parent_real)
+    if parent_real != root_real:
+        if not parent_real.startswith(root_pfx):
+            raise ValueError(f"{label} parent escapes allowed_root")
+        os.makedirs(parent_real, exist_ok=True)
+        stage_dir = parent_real
+    else:
+        stage_dir = root_real
+    tfd, tmp_path = tempfile.mkstemp(prefix=".w2_repack_", suffix=".tmp", dir=stage_dir)
     tmp_real = os.path.realpath(tmp_path)
+    if not tmp_real.startswith(root_pfx):
+        os.close(tfd)
+        raise ValueError(f"temp {label} escapes allowed_root")
     tmp_confined = False
     try:
         st_tfd = os.fstat(tfd)
         if not stat.S_ISREG(st_tfd.st_mode):
             os.close(tfd)
             raise ValueError("temporary file is not a regular file")
-        if not tmp_real.startswith(root_pfx) or not os.path.normcase(tmp_real).startswith(root_pfx_nc):
-            os.close(tfd)
-            raise ValueError(f"temp {label} escapes allowed_root")
         tmp_confined = True
         with os.fdopen(tfd, "wb") as fh:
             fh.write(payload)
@@ -413,24 +456,28 @@ def _atomic_write_confined(dest: Path | str, payload: bytes, *, allowed_root: Pa
         tmp_confined = False
         return dest_real
     finally:
-        if tmp_confined and os.path.lexists(tmp_real):
-            try:
-                st_clean = os.lstat(tmp_real)
-                if (
-                    stat.S_ISREG(st_clean.st_mode)
-                    and not stat.S_ISLNK(st_clean.st_mode)
-                    and not (int(getattr(st_clean, "st_file_attributes", 0) or 0) & _REPARSE_FLAG)
-                ):
-                    os.unlink(tmp_real)
-            except OSError:
-                pass
+        if tmp_confined and tmp_real.startswith(root_pfx):
+            if os.path.lexists(tmp_real):
+                try:
+                    st_clean = os.lstat(tmp_real)
+                    if (
+                        stat.S_ISREG(st_clean.st_mode)
+                        and not stat.S_ISLNK(st_clean.st_mode)
+                        and not (int(getattr(st_clean, "st_file_attributes", 0) or 0) & _REPARSE_FLAG)
+                    ):
+                        os.unlink(tmp_real)
+                except OSError:
+                    pass
 
 
 def _read_bounded_confined(path: Path | str, *, allowed_root: Path | str, cap_bytes: int, label: str) -> tuple[bytes, str]:
-    root_real, root_pfx, _root_nc, root_pfx_nc = _resolve_root(allowed_root)
-    _assert_no_symlink_or_reparse(str(path), root_real=root_real, label=label)
-    target_real = os.path.realpath(os.path.abspath(str(path)))
-    if not target_real.startswith(root_pfx) or not os.path.normcase(target_real).startswith(root_pfx_nc):
+    root_real, root_pfx, root_nc, root_pfx_nc = _resolve_root(allowed_root)
+    target_cased = _reanchor_under_root(
+        path, root_real, root_pfx, root_nc, root_pfx_nc, label=label, allow_root=False
+    )
+    _assert_no_symlink_or_reparse(target_cased, root_real=root_real, label=label)
+    target_real = os.path.realpath(target_cased)
+    if not target_real.startswith(root_pfx):
         raise ValueError(f"{label} escapes allowed_root")
     if not os.path.lexists(target_real):
         raise FileNotFoundError(f"Missing {label}: {os.path.basename(str(path))}")
@@ -523,12 +570,20 @@ def verify_w2_repack_fixture(
     receipt = _strict_json_loads(raw_rec.decode("utf-8"), label="W2 fixture receipt")
     if not isinstance(receipt, dict) or receipt.get("schema") != W2_FIXTURE_SCHEMA:
         raise ValueError("Invalid W2 fixture receipt schema")
+    if set(receipt) != _W2_FIXTURE_KEYS:
+        raise ValueError("Invalid W2 fixture receipt keys (expected exact 10-key closed schema)")
     rec_sha = receipt.get("receipt_sha256")
+    if (
+        not isinstance(rec_sha, str)
+        or len(rec_sha) != 64
+        or any(ch not in "0123456789abcdef" for ch in rec_sha)
+    ):
+        raise ValueError("W2 fixture receipt_sha256 must be lowercase 64-hex SHA-256")
     body = {k: v for k, v in receipt.items() if k != "receipt_sha256"}
     expected_rec_sha = hashlib.sha256(
         json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     ).hexdigest()
-    if not isinstance(rec_sha, str) or rec_sha != expected_rec_sha:
+    if rec_sha != expected_rec_sha:
         raise ValueError("W2 fixture receipt_sha256 mismatch")
     mode = receipt.get("mode")
     if mode not in ("pq2", "q4"):
@@ -544,9 +599,27 @@ def verify_w2_repack_fixture(
         raise ValueError("W2 fixture elements mismatch")
     if receipt.get("packed_bytes") != blocks * bpb or type(receipt.get("packed_bytes")) is not int:
         raise ValueError("W2 fixture packed_bytes mismatch")
+    in_sha = receipt.get("input_f32_sha256")
+    if (
+        not isinstance(in_sha, str)
+        or len(in_sha) != 64
+        or any(ch not in "0123456789abcdef" for ch in in_sha)
+    ):
+        raise ValueError("W2 fixture input_f32_sha256 must be lowercase 64-hex SHA-256")
     actual_sha = hashlib.sha256(raw_bin).hexdigest()
     if actual_sha != receipt.get("packed_sha256"):
         raise ValueError("W2 fixture packed_sha256 mismatch")
+    out_bin_name = receipt.get("output_bin_name")
+    if (
+        not isinstance(out_bin_name, str)
+        or not out_bin_name
+        or out_bin_name in (".", "..")
+        or "\x00" in out_bin_name
+        or "/" in out_bin_name
+        or "\\" in out_bin_name
+        or os.path.basename(out_bin_name) != out_bin_name
+    ):
+        raise ValueError("W2 fixture output_bin_name must be a safe basename without directory separators")
     if mode == "pq2":
         _ = w2_dequant_pq2(raw_bin)
     else:
@@ -558,6 +631,8 @@ def verify_w2_repack_fixture(
         "blocks": blocks,
         "packed_bytes": len(raw_bin),
         "packed_sha256": actual_sha,
+        "output_bin_name": out_bin_name,
+        "receipt_sha256": rec_sha,
     }
 
 

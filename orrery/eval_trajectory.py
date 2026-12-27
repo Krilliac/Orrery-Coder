@@ -406,7 +406,6 @@ def analyze_eval_trajectory_lines(
     families_at_atl = 0
     for fam_name in sorted(family_series):
         pts = family_series[fam_name]
-        bpbs = [p["val_bpb"] for p in pts]
         best_idx = min(range(len(pts)), key=lambda i: (pts[i]["val_bpb"], pts[i]["step"]))
         best_pt = pts[best_idx]
         first_pt = pts[0]
@@ -421,9 +420,24 @@ def analyze_eval_trajectory_lines(
             if prev_pt is not None and d_prev is not None and last_pt["step"] > prev_pt["step"]
             else None
         )
+        running_min = math.inf
+        atl_flags: list[bool] = []
+        for p in pts:
+            if p["val_bpb"] <= running_min + 1e-12:
+                running_min = min(running_min, p["val_bpb"])
+                atl_flags.append(True)
+            else:
+                atl_flags.append(False)
+        atl_streak = 0
+        for flag in reversed(atl_flags):
+            if flag:
+                atl_streak += 1
+            else:
+                break
         at_atl = bool(last_pt["val_bpb"] <= best_pt["val_bpb"] + 1e-12)
         if at_atl:
             families_at_atl += 1
+        steps_since_atl = 0 if at_atl else int(last_pt["step"] - best_pt["step"])
         families_summary[fam_name] = {
             "initial_bpb": _round_or_none(first_pt["val_bpb"]),
             "latest_bpb": _round_or_none(last_pt["val_bpb"]),
@@ -434,6 +448,8 @@ def analyze_eval_trajectory_lines(
             "delta_initial_bpb": _round_or_none(d_init),
             "velocity_bpb_per_1k_steps": _round_or_none(vel_1k),
             "at_all_time_low": at_atl,
+            "atl_streak": atl_streak,
+            "steps_since_atl": steps_since_atl,
             "eval_count": len(pts),
             "latest_val_loss": _round_or_none(last_pt["val_loss"]),
             "latest_val_ppl": _round_or_none(last_pt["val_ppl"], 4),
@@ -442,6 +458,8 @@ def analyze_eval_trajectory_lines(
         }
 
     total_families = len(families_summary)
+    max_family_atl_streak = max((info["atl_streak"] for info in families_summary.values()), default=0)
+    active_atl_families = sorted(name for name, info in families_summary.items() if info["at_all_time_low"])
     if eval_points:
         lp = eval_points[-1]
         parts = [f"EVAL step {lp['step']}"]
@@ -483,6 +501,8 @@ def analyze_eval_trajectory_lines(
         "families": families_summary,
         "families_at_all_time_low_count": families_at_atl,
         "total_families": total_families,
+        "max_family_atl_streak": max_family_atl_streak,
+        "active_atl_families": active_atl_families,
         "headline": headline,
     }
 
@@ -587,6 +607,7 @@ def compare_eval_trajectories(
     target_tokens: int = 2_000_000_000,
     plateau_abs_bpb_per_100m: float = 0.0005,
     min_evals_for_anneal: int = 3,
+    anneal_start_fraction: float = 0.82,
 ) -> dict[str, Any]:
     """Compare 1..16 Orrery eval trajectory reports and advise cosine-anneal readiness (zero regex/mmap)."""
     if not isinstance(runs, Mapping) or not (1 <= len(runs) <= MAX_COMPARE_RUNS):
@@ -598,6 +619,9 @@ def compare_eval_trajectories(
         raise ValueError("plateau_abs_bpb_per_100m must be a finite non-negative number")
     if isinstance(min_evals_for_anneal, bool) or not isinstance(min_evals_for_anneal, int) or min_evals_for_anneal < 1:
         raise ValueError("min_evals_for_anneal must be a positive integer")
+    asf = _finite_float_or_none(anneal_start_fraction)
+    if asf is None or not (0.0 < asf <= 1.0):
+        raise ValueError("anneal_start_fraction must be a finite float in (0.0, 1.0]")
 
     run_summaries: dict[str, dict[str, Any]] = {}
     family_across_runs: dict[str, dict[str, dict[str, Any]]] = {}
@@ -715,14 +739,16 @@ def compare_eval_trajectories(
         shallow_overall = recent_bpb_per_100m is not None and abs(recent_bpb_per_100m) <= plat_100m
         if eval_count < min_evals_for_anneal:
             anneal_status = "insufficient_evals"
+            recommended_checkpoint_action = "await_more_evals"
             recommendation = (
                 f"Collect at least {min_evals_for_anneal} eval points before deciding cosine anneal "
                 f"(currently {eval_count})."
             )
-        elif (pct_target is not None and pct_target >= 82.0) or (
+        elif (pct_target is not None and pct_target >= asf * 100.0) or (
             shallow_overall and (total_fams == 0 or atl_frac < 0.25)
         ):
             anneal_status = "ready_for_cosine_anneal"
+            recommended_checkpoint_action = "trigger_cosine_anneal_from_latest_ckpt"
             recommendation = (
                 "Run is ready for cosine anneal: target token horizon reached or overall/sub-family gains plateaued."
             )
@@ -730,11 +756,13 @@ def compare_eval_trajectories(
             total_fams > 0 and plat_or_bounce_frac >= 0.50 and (shallow_overall or recent_bpb_per_100m is None or abs(recent_bpb_per_100m) <= plat_100m * 4.0)
         ):
             anneal_status = "approaching_anneal_window"
+            recommended_checkpoint_action = "prepare_anneal_checkpoint_next_eval"
             recommendation = (
                 "Approaching cosine-anneal window; monitor the next eval interval before dropping LR."
             )
         else:
             anneal_status = "hold_constant_lr"
+            recommended_checkpoint_action = "continue_constant_lr_harvesting_atls"
             if macro_bounce:
                 recommendation = (
                     "Hold constant LR: overall val_bpb bounced at high LR while sub-families continue hitting all-time lows."
@@ -743,6 +771,56 @@ def compare_eval_trajectories(
                 recommendation = (
                     "Hold constant LR: sub-families are still breaking all-time lows below the anneal threshold."
                 )
+
+        latest_tok_per_s = _finite_float_or_none(report.get("latest_tok_per_s"))
+        anneal_trigger_tokens = int(round(target_tokens * asf))
+        tokens_to_anneal_window = max(0, anneal_trigger_tokens - est_tok) if est_tok is not None else None
+        steps_to_anneal_window = (
+            int(math.ceil(tokens_to_anneal_window / float(tps)))
+            if (tokens_to_anneal_window is not None and tps is not None and tps > 0)
+            else None
+        )
+        estimated_seconds_to_anneal_window = (
+            _round_or_none(tokens_to_anneal_window / float(latest_tok_per_s), 1)
+            if (tokens_to_anneal_window is not None and latest_tok_per_s is not None and latest_tok_per_s > 0.0)
+            else None
+        )
+        fam_streaks = [
+            _strict_int_or_none(finfo.get("atl_streak"))
+            for finfo in fam_map.values()
+            if isinstance(finfo, Mapping) and _strict_int_or_none(finfo.get("atl_streak")) is not None
+        ]
+        if fam_streaks:
+            max_fam_streak = max(s for s in fam_streaks if s is not None)
+        else:
+            max_fam_streak = _strict_int_or_none(report.get("max_family_atl_streak")) or 0
+        if fam_map:
+            active_atl_fams = sorted(
+                fname
+                for fname, finfo in fam_map.items()
+                if isinstance(fname, str)
+                and isinstance(finfo, Mapping)
+                and bool(
+                    finfo.get("at_all_time_low")
+                    if _finite_float_or_none(finfo.get("latest_bpb")) is None
+                    or _finite_float_or_none(finfo.get("best_bpb")) is None
+                    else float(finfo["latest_bpb"]) <= float(finfo["best_bpb"]) + 1e-12
+                )
+            )
+        else:
+            raw_active = report.get("active_atl_families")
+            active_atl_fams = sorted(x for x in raw_active if isinstance(x, str)) if isinstance(raw_active, list) else []
+
+        checkpoint_anneal_projection = {
+            "anneal_start_fraction": round(asf, 4),
+            "anneal_trigger_tokens": anneal_trigger_tokens,
+            "tokens_to_anneal_window": tokens_to_anneal_window,
+            "steps_to_anneal_window": steps_to_anneal_window,
+            "estimated_seconds_to_anneal_window": estimated_seconds_to_anneal_window,
+            "max_family_atl_streak": max_fam_streak,
+            "active_atl_families": active_atl_fams,
+            "recommended_checkpoint_action": recommended_checkpoint_action,
+        }
 
         run_summaries[label] = {
             "latest_eval_step": latest_eval_step,
@@ -769,6 +847,7 @@ def compare_eval_trajectories(
                 "plateau_abs_bpb_per_100m": plat_100m,
                 "plateau_abs_bpb_per_1k": _round_or_none(plateau_abs_bpb_per_1k),
                 "recommendation": recommendation,
+                "checkpoint_anneal_projection": checkpoint_anneal_projection,
             },
             "family_statuses": fam_statuses,
         }
@@ -843,6 +922,7 @@ def compare_eval_trajectory_logs(
     allowed_root: Path | str,
     tokens_per_step: int | None = None,
     target_tokens: int = 2_000_000_000,
+    anneal_start_fraction: float = 0.82,
 ) -> dict[str, Any]:
     """Stream multiple confined training logs via ``_confine_and_open_log`` and compare their trajectories."""
     if not named_logs or len(named_logs) > MAX_COMPARE_RUNS:
@@ -860,7 +940,11 @@ def compare_eval_trajectory_logs(
             allowed_root=allowed_root,
             tokens_per_step=tokens_per_step,
         )
-    return compare_eval_trajectories(reports, target_tokens=target_tokens)
+    return compare_eval_trajectories(
+        reports,
+        target_tokens=target_tokens,
+        anneal_start_fraction=anneal_start_fraction,
+    )
 
 
 def format_eval_trajectory_markdown(report: Mapping[str, Any]) -> str:
@@ -901,20 +985,22 @@ def format_eval_comparison_markdown(report: Mapping[str, Any]) -> str:
         "",
         str(report.get("headline", "")),
         "",
-        "| Run | Step | Evals | % Target | Latest BPB | Best BPB (Step) | bpb/100M | Flips | Macro Bounce | Anneal Status |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :--- |",
+        "| Run | Step | Evals | % Target | Latest BPB | Best BPB (Step) | bpb/100M | Flips | Macro Bounce | Max ATL Streak | Steps to Anneal | Anneal Status | Checkpoint Action |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: | :--- | :--- |",
     ]
     runs = report.get("runs") or {}
     for label in sorted(runs):
         r = runs[label]
         ar = r.get("anneal_readiness") or {}
+        proj = ar.get("checkpoint_anneal_projection") or {}
         pct_s = f"{r['pct_target_tokens']:.2f}%" if r.get("pct_target_tokens") is not None else "n/a"
         best_s = f"{r['best_val_bpb']} ({r['best_eval_step']})" if r.get("best_val_bpb") is not None else "n/a"
         lines.append(
             f"| {label} | {r.get('latest_eval_step')} | {r.get('eval_count')} | {pct_s} | "
             f"{r.get('latest_val_bpb')} | {best_s} | {r.get('recent_bpb_per_100m_tokens')} | "
             f"{r.get('sign_flip_count')} | {'yes' if r.get('constant_lr_macro_bounce') else 'no'} | "
-            f"{ar.get('anneal_status')} |"
+            f"{proj.get('max_family_atl_streak')} | {proj.get('steps_to_anneal_window')} | "
+            f"{ar.get('anneal_status')} | {proj.get('recommended_checkpoint_action')} |"
         )
     if runs:
         lines.append("")
@@ -945,12 +1031,16 @@ def format_eval_comparison_text(report: Mapping[str, Any]) -> str:
     lines = [str(report.get("headline", ""))]
     for label, r in sorted((report.get("runs") or {}).items()):
         ar = r.get("anneal_readiness") or {}
+        proj = ar.get("checkpoint_anneal_projection") or {}
         lines.append(
             f"  {label}: step={r.get('latest_eval_step')} bpb={r.get('latest_val_bpb')} "
             f"best={r.get('best_val_bpb')}@{r.get('best_eval_step')} "
             f"per_100m={r.get('recent_bpb_per_100m_tokens')} pct={r.get('pct_target_tokens')} "
             f"flips={r.get('sign_flip_count')} bounce={r.get('constant_lr_macro_bounce')} "
-            f"anneal={ar.get('anneal_status')}"
+            f"max_atl_streak={proj.get('max_family_atl_streak')} "
+            f"steps_to_anneal={proj.get('steps_to_anneal_window')} "
+            f"anneal={ar.get('anneal_status')} "
+            f"action={proj.get('recommended_checkpoint_action')}"
         )
     shared = report.get("shared_families") or {}
     if isinstance(shared, Mapping) and shared:
