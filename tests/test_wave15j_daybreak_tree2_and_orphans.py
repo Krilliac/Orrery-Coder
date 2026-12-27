@@ -749,6 +749,13 @@ def _install_fake_pyarrow_if_missing(monkeypatch: pytest.MonkeyPatch) -> bool:
         def __getitem__(self, key: str) -> list[Any]:
             return self._cols[key]
 
+        def column(self, key: str) -> list[Any]:
+            return self._cols[key]
+
+        def slice(self, offset: int = 0, length: int | None = None) -> "_FakeTable":
+            end = self.num_rows if length is None else offset + length
+            return _FakeTable({k: vals[offset:end] for k, vals in self._cols.items()})
+
         def filter(self, mask: list[bool]) -> "_FakeTable":
             return _FakeTable({k: [v for v, keep in zip(vals, mask) if keep] for k, vals in self._cols.items()})
 
@@ -777,9 +784,15 @@ def _install_fake_pyarrow_if_missing(monkeypatch: pytest.MonkeyPatch) -> bool:
 
     class _FakeParquetFile:
         def __init__(self, path: str):
-            cols = json.loads(Path(path).read_text(encoding="utf-8"))
-            n = len(next(iter(cols.values()), ()))
-            self.metadata = types.SimpleNamespace(num_rows=n)
+            self._cols = json.loads(Path(path).read_text(encoding="utf-8"))
+            n = len(next(iter(self._cols.values()), ()))
+            self.metadata = types.SimpleNamespace(num_rows=n, num_row_groups=1 if n else 0)
+
+        def iter_batches(self, batch_size: int = 65536) -> Any:
+            n = self.metadata.num_rows
+            for start in range(0, n, batch_size):
+                end = min(start + batch_size, n)
+                yield _FakeTable({k: vals[start:end] for k, vals in self._cols.items()})
 
     pa_mod = types.ModuleType("pyarrow")
     pa_mod.string = lambda: "string"

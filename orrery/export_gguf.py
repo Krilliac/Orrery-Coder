@@ -1174,6 +1174,7 @@ def export_orrery_to_gguf(
     cplm_lex_format: str = "csr_v1",
     richgate_receipt: Path | None = None,
     tree2_draft_receipt: Path | None = None,
+    tree2_budget_receipt: Path | None = None,
     allowed_root: Path | None = None,
 ) -> dict[str, Any]:
     """Export an Orrery HF checkpoint directory to a GGUF v3 file.
@@ -1541,8 +1542,10 @@ def export_orrery_to_gguf(
         cplm_lex_meta_summary: dict[str, str] = {}
         if not bool(cfg.get("use_cplm_head", False)) and richgate_receipt is not None:
             raise ValueError("Cannot apply --richgate-receipt: checkpoint has use_cplm_head=False")
-        if not bool(cfg.get("use_cplm_head", False)) and tree2_draft_receipt is not None:
-            raise ValueError("Cannot apply --tree2-draft-receipt: checkpoint has use_cplm_head=False")
+        if not bool(cfg.get("use_cplm_head", False)) and (
+            tree2_draft_receipt is not None or tree2_budget_receipt is not None
+        ):
+            raise ValueError("Cannot apply TREE2 draft/budget receipt: checkpoint has use_cplm_head=False")
         if bool(cfg.get("use_cplm_head", False)):
             import hashlib as _hashlib
 
@@ -1985,11 +1988,12 @@ def export_orrery_to_gguf(
                 if isinstance(_min_cnt, int) and not isinstance(_min_cnt, bool) and _min_cnt >= 1:
                     cplm_meta["orrery_cplm_lex_min_count"] = str(_min_cnt)
 
-            if richgate_receipt is not None or tree2_draft_receipt is not None:
+            if richgate_receipt is not None or tree2_draft_receipt is not None or tree2_budget_receipt is not None:
                 import stat as _rg_stat
                 from orrery.cplm_lexical import (
                     CONTEXTUAL_RICHGATE_10F_NOC3_SCHEMA,
                     CONTEXTUAL_RICHGATE_12F_DECL_SCHEMA,
+                    TREE2_BUDGET_SCHEMA,
                     TREE2_DRAFT_GATE_SCHEMA,
                     _assert_no_symlink_or_reparse_chain as _rg_check_chain,
                     build_cplm_lex_activation_envelope,
@@ -2039,10 +2043,16 @@ def export_orrery_to_gguf(
                     if tree2_draft_receipt is not None
                     else None
                 )
+                tb_doc = (
+                    _read_confined_receipt_json(Path(tree2_budget_receipt), label="CPLM TREE2 budget controller receipt")
+                    if tree2_budget_receipt is not None
+                    else None
+                )
                 env_json = build_cplm_lex_activation_envelope(
                     cplm_meta.get("orrery_cplm_lex_receipt_sha256"),
                     richgate_fit_doc=rg_doc,
                     tree2_draft_doc=t2_doc,
+                    tree2_budget_doc=tb_doc,
                 )
                 env_obj = json.loads(env_json)
                 cplm_meta["orrery_cplm_lex_receipt_json"] = env_json
@@ -2065,6 +2075,11 @@ def export_orrery_to_gguf(
                     cplm_meta["orrery_cplm_tree2_draft_sha256"] = t2_sha
                     cplm_lex_meta_summary["tree2_draft_sha256"] = t2_sha
                     cplm_lex_meta_summary["tree2_draft_schema"] = TREE2_DRAFT_GATE_SCHEMA
+                tb_sha = env_obj.get("tree2_budget_sha256")
+                if isinstance(tb_sha, str) and tb_sha:
+                    cplm_meta["orrery_cplm_tree2_budget_sha256"] = tb_sha
+                    cplm_lex_meta_summary["tree2_budget_sha256"] = tb_sha
+                    cplm_lex_meta_summary["tree2_budget_schema"] = TREE2_BUDGET_SCHEMA
 
             from safetensors.torch import save as _save_safetensors_bytes
 
@@ -2477,12 +2492,36 @@ def main():
         "to bundle in .cplm.safetensors orrery_cplm_lex_receipt_json alongside richgate metadata.",
     )
     parser.add_argument(
+        "--tree2-budget-receipt",
+        type=Path,
+        default=None,
+        help="Optional cplm_tree2_budget_controller_v1 (96-byte dynamic TREE2 budget controller) receipt JSON "
+        "to bundle in .cplm.safetensors orrery_cplm_lex_receipt_json.",
+    )
+    parser.add_argument(
+        "--build-turnkey-cplm-companion",
+        type=Path,
+        default=None,
+        help="Optional Wave-24 lane08 turnkey JSON config to build and verify a self-contained "
+        ".cplm.safetensors companion via orrery.cplm_turnkey (zero mmap).",
+    )
+    parser.add_argument(
         "--allowed-root",
         type=Path,
         default=None,
-        help="Optional confinement root for --richgate-receipt / --tree2-draft-receipt (defaults to --ckpt when omitted).",
+        help="Optional confinement root for --richgate-receipt / --tree2-draft-receipt / --tree2-budget-receipt / turnkey (defaults to --ckpt when omitted).",
     )
     args = parser.parse_args()
+
+    if args.build_turnkey_cplm_companion is not None:
+        from orrery.cplm_turnkey import build_turnkey_from_config
+
+        turnkey_info = build_turnkey_from_config(
+            args.build_turnkey_cplm_companion,
+            allowed_root=args.allowed_root,
+        )
+        print(json.dumps(turnkey_info, indent=2))
+        return
 
     info = export_orrery_to_gguf(
         args.ckpt,
@@ -2501,6 +2540,7 @@ def main():
         cplm_lex_format=args.cplm_lex_format,
         richgate_receipt=args.richgate_receipt,
         tree2_draft_receipt=args.tree2_draft_receipt,
+        tree2_budget_receipt=args.tree2_budget_receipt,
         allowed_root=args.allowed_root,
     )
     print(json.dumps(info, indent=2))

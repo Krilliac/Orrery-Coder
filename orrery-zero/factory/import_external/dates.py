@@ -5,7 +5,9 @@ this exact content, so the content existed by then. Dates written inside the fil
 """
 from __future__ import annotations
 
+import json
 import os
+import stat
 import subprocess
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -131,6 +133,169 @@ class GhArchiveRepoCreatedProvider(_LookupProvider):
     """Offline GH Archive index: repo creation proves existence of the repo only (a lower bound): tag, no pass."""
     name, kind = "gharchive.repo_created", "repo_created"
     provable = False
+
+
+def load_gharchive_repo_created_index(
+    index_path: Path,
+    *,
+    allowed_root: Optional[Path] = None,
+    expected_version: str | int | None = None,
+    expected_dataset_id: str | None = None,
+    max_bytes: int = 16 * 1024 * 1024,
+) -> tuple[dict[str, str], dict[str, Any]]:
+    """Load an approved offline local JSON or TSV GH Archive repo-created lookup index.
+
+    Returns ``(repo_to_timestamp_str, index_meta)``. Rejects symlinks/reparse points and oversized files.
+    """
+    p = Path(index_path)
+    if "\x00" in str(p):
+        raise ValueError(f"NUL byte in GH Archive index path: {p!r}")
+    reparse_flag = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400))
+    root_real = os.path.realpath(str(allowed_root) if allowed_root is not None else os.path.dirname(os.path.abspath(str(p))))
+    root_pfx = root_real if root_real.endswith(os.sep) else (root_real + os.sep)
+    cand_abs = os.path.abspath(str(p))
+    if os.path.normcase(cand_abs) != os.path.normcase(root_real) and not os.path.normcase(cand_abs).startswith(os.path.normcase(root_pfx)):
+        raise ValueError(f"GH Archive index escapes allowed_root {root_real}: {p}")
+    rel = os.path.relpath(cand_abs, root_real)
+    cur = root_real
+    if rel not in ("", "."):
+        for part in Path(rel).parts:
+            if part == "..":
+                raise ValueError(f"GH Archive index traverses outside {root_real}: {p}")
+            cur = os.path.join(cur, part)
+            if os.path.lexists(cur):
+                st_c = os.lstat(cur)
+                if stat.S_ISLNK(st_c.st_mode) or (int(getattr(st_c, "st_file_attributes", 0) or 0) & reparse_flag):
+                    raise ValueError(f"Refusing symlink or reparse point in GH Archive index path: {cur}")
+    idx_real = os.path.realpath(cand_abs)
+    if (idx_real != root_real and not idx_real.startswith(root_pfx)) or not os.path.normcase(idx_real).startswith(os.path.normcase(root_pfx)):
+        raise ValueError(f"GH Archive index resolves outside allowed_root {root_real}: {p}")
+    st_l = os.lstat(idx_real)
+    if stat.S_ISLNK(st_l.st_mode) or (int(getattr(st_l, "st_file_attributes", 0) or 0) & reparse_flag):
+        raise ValueError(f"Refusing symlink or reparse point for GH Archive index: {p}")
+    if not stat.S_ISREG(st_l.st_mode):
+        raise ValueError(f"GH Archive index must be a regular file: {p}")
+    if int(st_l.st_size) > max_bytes:
+        raise ValueError(f"GH Archive index ({st_l.st_size} bytes) exceeds cap ({max_bytes})")
+
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(idx_real, flags)
+    try:
+        st_f = os.fstat(fd)
+        if not stat.S_ISREG(st_f.st_mode) or (st_f.st_dev, st_f.st_ino, st_f.st_size) != (
+            st_l.st_dev, st_l.st_ino, st_l.st_size
+        ):
+            raise ValueError(f"GH Archive index changed during open: {p}")
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            raw = fh.read(max_bytes + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > max_bytes:
+        raise ValueError(f"GH Archive index exceeds cap ({max_bytes}): {p}")
+
+    text = raw.decode("utf-8")
+    mapping: dict[str, str] = {}
+    version: Any = None
+    dataset_id: Any = None
+    if p.suffix.lower() == ".json":
+        doc = json.loads(text)
+        if not isinstance(doc, dict):
+            raise ValueError("GH Archive JSON index must be an object")
+        version = doc.get("version")
+        dataset_id = doc.get("dataset_id")
+        repos_obj = doc.get("repos")
+        if not isinstance(repos_obj, dict):
+            raise ValueError("GH Archive JSON index missing 'repos' object")
+        for repo_key, ts_val in repos_obj.items():
+            if isinstance(repo_key, str) and repo_key.strip() and ts_val is not None:
+                mapping[repo_key.strip().lower()] = str(ts_val).strip()
+    elif p.suffix.lower() == ".tsv":
+        for line_no, line in enumerate(text.splitlines(), 1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if stripped.startswith("#"):
+                meta_part = stripped[1:].strip()
+                if meta_part.startswith("version="):
+                    version = meta_part.split("=", 1)[1].strip()
+                elif meta_part.startswith("dataset_id="):
+                    dataset_id = meta_part.split("=", 1)[1].strip()
+                continue
+            parts = stripped.split("\t")
+            if len(parts) < 2:
+                raise ValueError(f"Malformed TSV line {line_no} in GH Archive index: expected repo<TAB>timestamp")
+            repo_key, ts_val = parts[0].strip().lower(), parts[1].strip()
+            if repo_key and ts_val:
+                mapping[repo_key] = ts_val
+    else:
+        raise ValueError(f"Unsupported GH Archive index format {p.suffix!r}; expected .json or .tsv")
+
+    if expected_version is not None and (version is None or str(version) != str(expected_version)):
+        raise ValueError(
+            f"GH Archive index version mismatch: expected {expected_version!r}, got {version!r}"
+        )
+    if expected_dataset_id is not None and dataset_id != expected_dataset_id:
+        raise ValueError(
+            f"GH Archive index dataset_id mismatch: expected {expected_dataset_id!r}, got {dataset_id!r}"
+        )
+    meta = {
+        "index_format": p.suffix.lower().lstrip("."),
+        "version": version,
+        "dataset_id": dataset_id,
+        "repo_count": len(mapping),
+    }
+    return mapping, meta
+
+
+def build_default_date_resolver(
+    providers: Iterable[Any] = (),
+    *,
+    gharchive_index_path: Optional[Path] = None,
+    gharchive_allowed_root: Optional[Path] = None,
+    gharchive_expected_version: str | int | None = None,
+    gharchive_expected_dataset_id: str | None = None,
+) -> tuple["DateResolver", dict[str, Any]]:
+    """Compose ``DateResolver`` with optional offline ``GhArchiveRepoCreatedProvider`` lower-bound evidence.
+
+    Because ``GhArchiveRepoCreatedProvider.provable`` is ``False``, adding it enriches ``collect()`` audit
+    metadata without altering ``bucket_window()`` or ``bucket()`` admission decisions.
+    """
+    composed = list(providers)
+    meta: dict[str, Any] = {
+        "gharchive_enabled": False,
+        "gharchive_index": None,
+        "gharchive_hits": 0,
+        "gharchive_misses": 0,
+        "gharchive_unparseable": 0,
+    }
+    if gharchive_index_path is not None:
+        index_map, idx_meta = load_gharchive_repo_created_index(
+            Path(gharchive_index_path),
+            allowed_root=gharchive_allowed_root,
+            expected_version=gharchive_expected_version,
+            expected_dataset_id=gharchive_expected_dataset_id,
+        )
+
+        def _lookup(row: Row) -> Optional[datetime]:
+            repo_raw = getattr(row, "repo", None) or (row.upstream.get("repo") if isinstance(row.upstream, dict) else None)
+            if not isinstance(repo_raw, str) or not repo_raw.strip():
+                meta["gharchive_misses"] += 1
+                return None
+            raw_ts = index_map.get(repo_raw.strip().lower())
+            if raw_ts is None:
+                meta["gharchive_misses"] += 1
+                return None
+            parsed = parse_timestamp(raw_ts)
+            if parsed is None:
+                meta["gharchive_unparseable"] += 1
+                return None
+            meta["gharchive_hits"] += 1
+            return parsed
+
+        composed.append(GhArchiveRepoCreatedProvider(lookup=_lookup))
+        meta["gharchive_enabled"] = True
+        meta["gharchive_index"] = idx_meta
+    return DateResolver(composed), meta
 
 
 def git_commit_date(repo_dir: Path, commit: str) -> datetime:

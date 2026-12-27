@@ -156,6 +156,33 @@ TREE2_DRAFT_EXPERT_ORDER: tuple[str, ...] = ("pointer", "lexical")
 TREE2_DRAFT_PARAM_BYTES = 128
 DEFAULT_TREE2_DRAFT_L2 = 1e-3
 TREE2_STOP_TOKEN_IDS: tuple[int, ...] = (2, 15)
+TREE2_BUDGET_SCHEMA = "cplm_tree2_budget_controller_v1"
+TREE2_BUDGET_PARAM_BYTES = 96
+TREE2_BUDGET_MODES: tuple[str, ...] = ("greedy", "T0.8")
+TREE2_BUDGET_PRIMARY_FEATURES: tuple[str, ...] = (
+    "bias",
+    "D2_pointer",
+    "D2_lexical",
+    "pointer_top_if_primary",
+    "lex_top_if_primary",
+    "lex_top2_mass",
+    "lex_H_top1_top2_rest_nats",
+    "longest_previous_suffix/sqrt(lag)",
+    "declaration_cue",
+)
+TREE2_BUDGET_SIBLING_FEATURES: tuple[str, ...] = (
+    "bias",
+    "min_D2_match",
+    "raw_secondary_score",
+)
+DEFAULT_TREE2_BUDGET_L2 = 1e-3
+# Wave-24 lane04 measured verification prices in microseconds (B1, B2, B3, B4)
+DEFAULT_TREE2_BUDGET_PRICE_Q4: tuple[float, ...] = (1334.0, 1747.540, 2170.418, 2617.308)
+DEFAULT_TREE2_BUDGET_PRICE_Q4_Q8_GREEDY: tuple[float, ...] = (2112.100, 2508.640, 3296.518, 4136.008)
+DEFAULT_TREE2_BUDGET_PRICE_Q4_Q8_STOCHASTIC: tuple[float, ...] = (2272.650, 2712.690, 3441.018, 4193.158)
+# Wave-24 lane04 empirical policy recommendation: fixed B=2 for greedy (1.6097x Mixed Q4+Q8);
+# dynamic B in {1,2,3,4} for stochastic T>0 (1.1488x Mixed / 1.2278x E2).
+DEFAULT_TREE2_GREEDY_FIXED_BUDGET = 2
 MAX_ACTIVATION_ENVELOPE_BYTES = 8192
 _F32_MAX = 3.4028234e38
 _F32_STD_MIN = 1e-12
@@ -5118,6 +5145,61 @@ def _top2_candidates(scores: Mapping[int, float]) -> tuple[tuple[int, int], tupl
     return (ids[0], ids[1]), (ws[0], ws[1])
 
 
+def _tail_nonneg_int_list(
+    prefix_ids: Sequence[int] | np.ndarray,
+    context_window: int,
+    *,
+    chunk_size: int = 4096,
+) -> list[int]:
+    """Validate ``prefix_ids`` are non-negative integers in bounded chunks and convert only the trailing window to a list."""
+    if isinstance(context_window, bool) or not isinstance(context_window, int) or context_window < 1:
+        raise ValueError(f"context_window must be >= 1, got {context_window!r}")
+    if isinstance(prefix_ids, np.ndarray):
+        if prefix_ids.ndim != 1 or prefix_ids.size == 0:
+            raise ValueError(f"prefix_ids must be a non-empty 1D array, got shape {prefix_ids.shape}")
+        if prefix_ids.dtype == np.bool_ or not np.issubdtype(prefix_ids.dtype, np.integer):
+            raise ValueError(f"prefix_ids array must have an integer dtype, got {prefix_ids.dtype}")
+        n_total = int(prefix_ids.size)
+        if n_total > context_window:
+            stop = n_total - context_window
+            for start in range(0, stop, chunk_size):
+                if bool(np.any(prefix_ids[start : min(start + chunk_size, stop)] < 0)):
+                    raise ValueError("prefix_ids must contain non-negative token IDs")
+        tail = [int(x) for x in prefix_ids[-context_window:].tolist()]
+    elif isinstance(prefix_ids, Sequence) and not isinstance(prefix_ids, (str, bytes, bytearray)):
+        n_total = len(prefix_ids)
+        if n_total == 0:
+            raise ValueError("prefix_ids must be non-empty")
+        if n_total > context_window:
+            stop = n_total - context_window
+            for start in range(0, stop, chunk_size):
+                end = min(start + chunk_size, stop)
+                for idx in range(start, end):
+                    val = prefix_ids[idx]
+                    if isinstance(val, bool) or not isinstance(val, (int, np.integer)) or int(val) < 0:
+                        raise ValueError("prefix_ids must contain non-negative token IDs")
+        tail_slice = prefix_ids[n_total - context_window :] if n_total > context_window else prefix_ids
+        tail = []
+        for val in tail_slice:
+            if isinstance(val, bool) or not isinstance(val, (int, np.integer)) or int(val) < 0:
+                raise ValueError("prefix_ids must contain non-negative token IDs")
+            tail.append(int(val))
+    else:
+        buf: deque[int] = deque(maxlen=context_window)
+        saw_any = False
+        for val in prefix_ids:
+            saw_any = True
+            if isinstance(val, bool) or not isinstance(val, (int, np.integer)) or int(val) < 0:
+                raise ValueError("prefix_ids must contain non-negative token IDs")
+            buf.append(int(val))
+        if not saw_any:
+            raise ValueError("prefix_ids must be non-empty")
+        tail = list(buf)
+    if any(x < 0 for x in tail):
+        raise ValueError("prefix_ids must contain non-negative token IDs")
+    return tail
+
+
 def extract_tree2_draft_16f(
     prefix_ids: Sequence[int] | np.ndarray,
     *,
@@ -5127,19 +5209,7 @@ def extract_tree2_draft_16f(
     context_window: int = 32,
 ) -> dict[str, Any]:
     """Extract Wave-22 lane04 causal 16-feature vector and pointer/lexical top-2 candidates."""
-    if isinstance(context_window, bool) or not isinstance(context_window, int) or context_window < 1:
-        raise ValueError(f"context_window must be >= 1, got {context_window!r}")
-    if isinstance(prefix_ids, np.ndarray):
-        if prefix_ids.ndim != 1 or prefix_ids.size == 0:
-            raise ValueError(f"prefix_ids must be a non-empty 1D array, got shape {prefix_ids.shape}")
-        h_all = [int(x) for x in prefix_ids.tolist()]
-    else:
-        h_all = [int(x) for x in prefix_ids]
-        if not h_all:
-            raise ValueError("prefix_ids must be non-empty")
-    if any(x < 0 for x in h_all):
-        raise ValueError("prefix_ids must contain non-negative token IDs")
-    h = h_all[-context_window:]
+    h = _tail_nonneg_int_list(prefix_ids, context_window)
     n = len(h)
     last = h[n - 1]
 
@@ -5406,7 +5476,7 @@ def score_tree2_routed_draft(
 
     stops = {int(t) for t in stop_token_ids}
     child_ids = [-1, -1]
-    base_prefix = [int(x) for x in (prefix_ids.tolist() if isinstance(prefix_ids, np.ndarray) else prefix_ids)]
+    base_prefix = _tail_nonneg_int_list(prefix_ids, context_window)
     for i in range(min(max(0, int(children)), 2)):
         tok = root_ids[i]
         if tok < 0 or tok in stops:
@@ -5433,6 +5503,589 @@ def score_tree2_routed_draft(
     }
 
 
+def _validate_tree2_budget_weights_f32(raw_weights: Any, *, label: str = "weights_f32") -> np.ndarray:
+    """Validate a finite (2, 12) IEEE-754 float32 TREE2 budget controller matrix (exact 96 bytes)."""
+    if isinstance(raw_weights, np.ndarray):
+        arr_obj = raw_weights.tolist()
+    elif isinstance(raw_weights, (list, tuple)):
+        arr_obj = list(raw_weights)
+    else:
+        raise ValueError(f"{label} must be a 2x12 sequence, got {type(raw_weights).__name__}")
+    if len(arr_obj) != 2:
+        raise ValueError(f"{label} must have 2 rows (greedy, T0.8), got {len(arr_obj)}")
+    rows: list[list[float]] = []
+    for r_idx, row in enumerate(arr_obj):
+        vals = _require_finite_float_tuple(row, expected_len=12, label=f"{label}[{r_idx}]", require_float32=True)
+        rows.append(list(vals))
+    w_f32 = np.asarray(rows, dtype="<f4")
+    if w_f32.shape != (2, 12) or len(w_f32.tobytes()) != TREE2_BUDGET_PARAM_BYTES:
+        raise ValueError(f"{label} failed 96-byte float32 packing check")
+    if not bool(np.all(np.isfinite(w_f32))) or bool(np.any(np.abs(w_f32.astype(np.float64)) > _F32_MAX)):
+        raise ValueError(f"{label} contains non-finite or out-of-range float32 value")
+    return w_f32
+
+
+def _validate_price_profile(raw_prices: Any, *, label: str = "price_profile") -> list[float]:
+    vals = _require_finite_float_tuple(raw_prices, expected_len=4, label=label, strictly_positive=True)
+    return [float(v) for v in vals]
+
+
+def validate_tree2_budget_controller_receipt(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate a ``cplm_tree2_budget_controller_v1`` 96-byte ``<24f`` dynamic TREE2 budget controller receipt."""
+    if not isinstance(payload, Mapping):
+        raise ValueError(f"tree2 budget controller receipt must be a mapping, got {type(payload).__name__}")
+    if "schema_version" in payload:
+        doc = payload
+    elif "cplm_tree2_budget_controller" in payload or "tree2_budget_controller" in payload:
+        has_cplm = payload.get("cplm_tree2_budget_controller") is not None
+        has_plain = payload.get("tree2_budget_controller") is not None
+        if has_cplm and has_plain:
+            raise ValueError(
+                "tree2 budget controller receipt contains both 'cplm_tree2_budget_controller' and 'tree2_budget_controller'"
+            )
+        raw = payload["cplm_tree2_budget_controller"] if has_cplm else payload.get("tree2_budget_controller")
+        if not isinstance(raw, Mapping):
+            raise ValueError(f"tree2 budget controller entry must be a mapping, got {type(raw).__name__}")
+        doc = raw
+    else:
+        raise ValueError(
+            "tree2 budget controller receipt missing schema_version/cplm_tree2_budget_controller/tree2_budget_controller"
+        )
+
+    schema = doc.get("schema_version")
+    if schema != TREE2_BUDGET_SCHEMA:
+        raise ValueError(
+            f"Invalid tree2 budget controller schema_version {schema!r}; expected {TREE2_BUDGET_SCHEMA!r}"
+        )
+    pb = _require_strict_nonneg_int(doc.get("param_bytes"), label="param_bytes")
+    if pb != TREE2_BUDGET_PARAM_BYTES:
+        raise ValueError(f"Invalid tree2 budget controller param_bytes {pb}; expected {TREE2_BUDGET_PARAM_BYTES}")
+    if "feature_names" in doc:
+        fnames = doc["feature_names"]
+        if not isinstance(fnames, list) or tuple(fnames) != TREE2_BUDGET_PRIMARY_FEATURES:
+            raise ValueError(
+                f"Invalid tree2 budget controller feature_names {fnames!r}; "
+                f"expected {list(TREE2_BUDGET_PRIMARY_FEATURES)!r}"
+            )
+    if "sibling_feature_names" in doc:
+        snames = doc["sibling_feature_names"]
+        if not isinstance(snames, list) or tuple(snames) != TREE2_BUDGET_SIBLING_FEATURES:
+            raise ValueError(
+                f"Invalid tree2 budget controller sibling_feature_names {snames!r}; "
+                f"expected {list(TREE2_BUDGET_SIBLING_FEATURES)!r}"
+            )
+    if "modes" in doc:
+        modes = doc["modes"]
+        if not isinstance(modes, list) or tuple(modes) != TREE2_BUDGET_MODES:
+            raise ValueError(
+                f"Invalid tree2 budget controller modes {modes!r}; expected {list(TREE2_BUDGET_MODES)!r}"
+            )
+    payload_b64 = doc.get("payload_b64")
+    if not isinstance(payload_b64, str) or not payload_b64:
+        raise ValueError("tree2 budget controller missing payload_b64")
+    try:
+        blob = base64.b64decode(payload_b64.encode("ascii"), validate=True)
+    except Exception as exc:
+        raise ValueError(f"tree2 budget controller payload_b64 is invalid base64: {exc}") from exc
+    if len(blob) != TREE2_BUDGET_PARAM_BYTES:
+        raise ValueError(
+            f"tree2 budget controller decoded payload length {len(blob)} != {TREE2_BUDGET_PARAM_BYTES}"
+        )
+    if base64.b64encode(blob).decode("ascii") != payload_b64:
+        raise ValueError("tree2 budget controller payload_b64 is not canonical base64")
+    actual_sha = hashlib.sha256(blob).hexdigest()
+    recorded_sha = doc.get("payload_sha256")
+    if not isinstance(recorded_sha, str) or not _LOWER_SHA256_RE.fullmatch(recorded_sha):
+        raise ValueError(f"tree2 budget controller payload_sha256 must be lowercase 64-hex, got {recorded_sha!r}")
+    if recorded_sha != actual_sha:
+        raise ValueError(
+            f"tree2 budget controller payload_sha256 mismatch: recorded={recorded_sha}, computed={actual_sha}"
+        )
+    w_f32 = np.frombuffer(blob, dtype="<f4").reshape(2, 12)
+    if not bool(np.all(np.isfinite(w_f32))) or bool(np.any(np.abs(w_f32.astype(np.float64)) > _F32_MAX)):
+        raise ValueError("tree2 budget controller payload contains non-finite or out-of-range float32 value")
+    if "weights_f32" in doc and doc["weights_f32"] is not None:
+        w_listed = _validate_tree2_budget_weights_f32(doc["weights_f32"], label="weights_f32")
+        if w_listed.tobytes() != blob:
+            raise ValueError("tree2 budget controller weights_f32 does not round-trip identically to payload_b64")
+    price_profile = _validate_price_profile(
+        doc.get("price_profile", DEFAULT_TREE2_BUDGET_PRICE_Q4_Q8_STOCHASTIC),
+        label="price_profile",
+    )
+    greedy_fixed = doc.get("greedy_fixed_budget", DEFAULT_TREE2_GREEDY_FIXED_BUDGET)
+    if isinstance(greedy_fixed, bool) or not isinstance(greedy_fixed, int) or not (1 <= greedy_fixed <= 4):
+        raise ValueError(f"greedy_fixed_budget must be int in [1, 4], got {greedy_fixed!r}")
+    greedy_dyn_opt_in = doc.get("greedy_dynamic_opt_in", False)
+    if not isinstance(greedy_dyn_opt_in, bool):
+        raise ValueError(f"greedy_dynamic_opt_in must be bool, got {type(greedy_dyn_opt_in).__name__}")
+    l2_val = _require_strict_finite_float(doc.get("l2", DEFAULT_TREE2_BUDGET_L2), label="l2")
+    if l2_val < 0.0:
+        raise ValueError(f"tree2 budget controller l2 must be >= 0.0, got {l2_val!r}")
+    fit_rows = _require_strict_nonneg_int(doc.get("fit_rows", 0), label="fit_rows")
+    converged = doc.get("converged", True)
+    if not isinstance(converged, bool):
+        raise ValueError(f"tree2 budget controller converged must be bool, got {type(converged).__name__}")
+    out: dict[str, Any] = {
+        "schema_version": TREE2_BUDGET_SCHEMA,
+        "feature_names": list(TREE2_BUDGET_PRIMARY_FEATURES),
+        "sibling_feature_names": list(TREE2_BUDGET_SIBLING_FEATURES),
+        "modes": list(TREE2_BUDGET_MODES),
+        "param_bytes": TREE2_BUDGET_PARAM_BYTES,
+        "payload_b64": payload_b64,
+        "payload_sha256": actual_sha,
+        "weights_f32": [[float(v) for v in row] for row in w_f32],
+        "price_profile": price_profile,
+        "greedy_fixed_budget": greedy_fixed,
+        "greedy_dynamic_opt_in": greedy_dyn_opt_in,
+        "l2": l2_val,
+        "fit_rows": fit_rows,
+        "converged": converged,
+    }
+    if "target_schema" in doc and doc["target_schema"] is not None:
+        ts = doc["target_schema"]
+        if not isinstance(ts, str) or not ts.strip():
+            raise ValueError(f"tree2 budget controller target_schema must be non-empty str, got {ts!r}")
+        out["target_schema"] = ts
+    return out
+
+
+def _longest_previous_suffix_score(history: Sequence[int]) -> float:
+    """Longest matching prior suffix length divided by sqrt(nearest lag), matching Wave-24 lane04."""
+    n = len(history)
+    if n < 2:
+        return 0.0
+    best_len = 0
+    best_lag = 1
+    last_tok = history[-1]
+    for i in range(n - 2, -1, -1):
+        if history[i] != last_tok:
+            continue
+        length = 1
+        while i - length >= 0 and n - 1 - length >= 0 and history[i - length] == history[n - 1 - length]:
+            length += 1
+        if length > best_len:
+            best_len = length
+            best_lag = n - 1 - i
+    return float(best_len) / math.sqrt(float(best_lag)) if best_len > 0 else 0.0
+
+
+def extract_tree2_budget_features(
+    draft_receipt: Mapping[str, Any],
+    prefix_ids: Sequence[int] | np.ndarray,
+    *,
+    uni_successors: Mapping[Any, Sequence[tuple[int, float]]] | Sequence[tuple[int, float]] | None = None,
+    bi_successors: Mapping[Any, Sequence[tuple[int, float]]] | Sequence[tuple[int, float]] | None = None,
+    skip_successors: Mapping[Any, Sequence[tuple[int, float]]] | Sequence[tuple[int, float]] | None = None,
+    decl_cue: float = 0.0,
+    context_window: int = 32,
+    stop_token_ids: Sequence[int] = TREE2_STOP_TOKEN_IDS,
+) -> dict[str, Any]:
+    """Extract Wave-24 lane04 9-feature primary/child and 3-feature sibling vectors from a prefix."""
+    tail = _tail_nonneg_int_list(prefix_ids, context_window)
+    routed = score_tree2_routed_draft(
+        draft_receipt,
+        tail,
+        uni_successors=uni_successors,
+        bi_successors=bi_successors,
+        skip_successors=skip_successors,
+        children=1,
+        stop_token_ids=stop_token_ids,
+        context_window=context_window,
+        routed=True,
+    )
+    feat = routed["features"]
+    a, b = routed["confidence"]
+    x_top1 = float(feat[8])
+    y_top2 = float(feat[9])
+    rest = max(0.0, 1.0 - x_top1 - y_top2)
+    entropy = -sum(z * math.log(z) for z in (x_top1, y_top2, rest) if z > 0.0)
+    lexical = b > a
+    ptr_top = float(feat[5])
+    ptr_next = float(feat[6])
+    suffix_score = _longest_previous_suffix_score(tail)
+    cue = float(bool(decl_cue))
+    primary_9f = (
+        1.0,
+        float(a),
+        float(b),
+        0.0 if lexical else ptr_top,
+        x_top1 if lexical else 0.0,
+        x_top1 + y_top2,
+        float(entropy),
+        suffix_score,
+        cue,
+    )
+    secondary_3f = (
+        1.0,
+        float(min(a, b)),
+        (ptr_top if lexical else x_top1) if (a > 0.0 and b > 0.0) else (y_top2 if lexical else ptr_next),
+    )
+    child_id = int(routed["child_ids"][0])
+    child_primary_9f: tuple[float, ...] | None = None
+    if child_id >= 0:
+        ext_tail = (tail + [int(routed["root_ids"][0])])[-context_window:]
+        c_state = extract_tree2_draft_16f(
+            ext_tail,
+            uni_successors=uni_successors,
+            bi_successors=bi_successors,
+            skip_successors=skip_successors,
+            context_window=context_window,
+        )
+        c_feat = c_state["features"]
+        cx, cy = float(c_feat[8]), float(c_feat[9])
+        crest = max(0.0, 1.0 - cx - cy)
+        cent = -sum(z * math.log(z) for z in (cx, cy, crest) if z > 0.0)
+        child_primary_9f = (
+            1.0,
+            float(a),
+            float(b),
+            0.0 if lexical else float(c_feat[5]),
+            cx if lexical else 0.0,
+            cx + cy,
+            float(cent),
+            _longest_previous_suffix_score(ext_tail),
+            cue,
+        )
+    return {
+        "primary_9f": primary_9f,
+        "sibling_3f": secondary_3f,
+        "child_primary_9f": child_primary_9f,
+        "root_ids": routed["root_ids"],
+        "child_id": child_id,
+    }
+
+
+def _fit_weighted_logistic(
+    x: np.ndarray,
+    hit: np.ndarray,
+    exposure: np.ndarray,
+    *,
+    l2: float = DEFAULT_TREE2_BUDGET_L2,
+    max_iter: int = 60,
+) -> tuple[np.ndarray, bool]:
+    take = exposure > 0.0
+    if not bool(np.any(take)):
+        raise ValueError("No positive-exposure rows available for TREE2 budget controller logistic fit")
+    xs = np.asarray(x[take], dtype=np.float64)
+    hs = np.asarray(hit[take], dtype=np.float64)
+    es = np.asarray(exposure[take], dtype=np.float64)
+    if not bool(np.all(np.isfinite(xs))) or not bool(np.all(np.isfinite(hs))) or not bool(np.all(np.isfinite(es))):
+        raise ValueError("Non-finite input in TREE2 budget controller fit")
+    if bool(np.any(hs < 0.0)) or bool(np.any(hs > es + 1e-12)):
+        raise ValueError("TREE2 budget controller hit targets must lie in [0, exposure]")
+    d = xs.shape[1]
+    mu = xs[:, 1:].mean(axis=0)
+    sd = np.maximum(xs[:, 1:].std(axis=0), 1e-6)
+    z = np.empty_like(xs)
+    z[:, 0] = 1.0
+    z[:, 1:] = (xs[:, 1:] - mu) / sd
+    reg = np.diag([0.0] + [float(l2)] * (d - 1))
+    beta = np.zeros(d, dtype=np.float64)
+    denom = float(es.sum())
+    converged = False
+    for _ in range(max_iter):
+        p = _stable_sigmoid(z @ beta)
+        grad = z.T @ (es * p - hs) / denom + reg @ beta
+        if float(np.max(np.abs(grad))) < 1e-9:
+            converged = True
+            break
+        hess = z.T @ ((es * p * (1.0 - p))[:, None] * z) / denom + reg
+        try:
+            step = np.linalg.solve(hess, grad)
+        except np.linalg.LinAlgError:
+            hess = hess + np.eye(d) * 1e-8
+            step = np.linalg.solve(hess, grad)
+        beta = beta - step
+    if not converged:
+        p = _stable_sigmoid(z @ beta)
+        grad = z.T @ (es * p - hs) / denom + reg @ beta
+        converged = float(np.max(np.abs(grad))) < 1e-6
+    folded = np.empty(d, dtype=np.float64)
+    folded[1:] = beta[1:] / sd
+    folded[0] = beta[0] - float(mu @ folded[1:])
+    return folded, converged
+
+
+def fit_tree2_budget_controller(
+    primary_9f: np.ndarray,
+    sibling_3f: np.ndarray,
+    child_primary_9f: np.ndarray,
+    *,
+    greedy_hits: np.ndarray,
+    stochastic_hits: np.ndarray,
+    present_mask: np.ndarray | None = None,
+    price_profile: Sequence[float] = DEFAULT_TREE2_BUDGET_PRICE_Q4_Q8_STOCHASTIC,
+    target_schema: str = CONTEXTUAL_RICHGATE_10F_NOC3_SCHEMA,
+    l2: float = DEFAULT_TREE2_BUDGET_L2,
+    greedy_dynamic_opt_in: bool = False,
+) -> dict[str, Any]:
+    """Fit Wave-24 lane04 96-byte ``cplm_tree2_budget_controller_v1`` (2x12 float32: greedy & T=0.8)."""
+    x = np.asarray(primary_9f, dtype=np.float64)
+    s = np.asarray(sibling_3f, dtype=np.float64)
+    z = np.asarray(child_primary_9f, dtype=np.float64)
+    n = x.shape[0]
+    if x.shape != (n, 9) or s.shape != (n, 3) or z.shape != (n, 9) or n < 1:
+        raise ValueError(f"Expected primary(N,9), sibling(N,3), child(N,9) with N>=1, got {x.shape}, {s.shape}, {z.shape}")
+    gh = np.asarray(greedy_hits, dtype=np.float64)
+    sh = np.asarray(stochastic_hits, dtype=np.float64)
+    if gh.shape != (n, 3) or sh.shape != (n, 3):
+        raise ValueError(f"Expected greedy_hits and stochastic_hits shape ({n}, 3), got {gh.shape}, {sh.shape}")
+    if present_mask is None:
+        pm = np.ones((n, 3), dtype=np.float64)
+    else:
+        pm = np.asarray(present_mask, dtype=np.float64)
+        if pm.shape != (n, 3):
+            raise ValueError(f"Expected present_mask shape ({n}, 3), got {pm.shape}")
+    rows_f32: list[list[float]] = []
+    all_conv = True
+    for hits in (gh, sh):
+        a = hits[:, 0]
+        b = hits[:, 1]
+        c = hits[:, 2]
+        exp_primary = pm[:, 0] * 1.0
+        exp_child = pm[:, 2] * np.maximum(a, 0.0)
+        exp_sib = pm[:, 1] * np.maximum(1.0 - a, 0.0)
+        w_pc, c_pc = _fit_weighted_logistic(
+            np.vstack([x, z]),
+            np.concatenate([a, c]),
+            np.concatenate([exp_primary, exp_child]),
+            l2=l2,
+        )
+        w_sb, c_sb = _fit_weighted_logistic(s, b, exp_sib, l2=l2)
+        all_conv = all_conv and c_pc and c_sb
+        packed_row = np.asarray(np.concatenate([w_pc, w_sb]), dtype="<f4")
+        if not bool(np.all(np.isfinite(packed_row))):
+            raise ValueError("Non-finite float32 coefficient in TREE2 budget controller fit")
+        rows_f32.append([float(v) for v in packed_row])
+    blob = np.asarray(rows_f32, dtype="<f4").tobytes()
+    if len(blob) != TREE2_BUDGET_PARAM_BYTES:
+        raise ValueError(f"Expected 96 B payload, got {len(blob)} B")
+    doc = {
+        "schema_version": TREE2_BUDGET_SCHEMA,
+        "feature_names": list(TREE2_BUDGET_PRIMARY_FEATURES),
+        "sibling_feature_names": list(TREE2_BUDGET_SIBLING_FEATURES),
+        "modes": list(TREE2_BUDGET_MODES),
+        "param_bytes": TREE2_BUDGET_PARAM_BYTES,
+        "payload_b64": base64.b64encode(blob).decode("ascii"),
+        "payload_sha256": hashlib.sha256(blob).hexdigest(),
+        "weights_f32": rows_f32,
+        "price_profile": _validate_price_profile(price_profile),
+        "greedy_fixed_budget": DEFAULT_TREE2_GREEDY_FIXED_BUDGET,
+        "greedy_dynamic_opt_in": bool(greedy_dynamic_opt_in),
+        "target_schema": target_schema,
+        "l2": float(l2),
+        "fit_rows": int(n),
+        "converged": bool(all_conv),
+    }
+    return validate_tree2_budget_controller_receipt(doc)
+
+
+def predict_tree2_budget_expected_tau(
+    controller_doc: Mapping[str, Any],
+    primary_9f: Sequence[float],
+    sibling_3f: Sequence[float],
+    child_primary_9f: Sequence[float] | None = None,
+    *,
+    temperature: float = 0.0,
+    has_primary: bool = True,
+    has_sibling: bool = True,
+    has_child: bool = True,
+) -> tuple[float, float, float, float]:
+    """Predict ``E[tau(B)]`` for ``B in {1, 2, 3, 4}`` using the validated 96-byte controller."""
+    validated = validate_tree2_budget_controller_receipt(controller_doc)
+    if isinstance(temperature, bool) or not math.isfinite(float(temperature)) or float(temperature) < 0.0:
+        raise ValueError(f"temperature must be finite and >= 0, got {temperature!r}")
+    w_f32 = np.frombuffer(
+        base64.b64decode(validated["payload_b64"].encode("ascii"), validate=True), dtype="<f4"
+    ).reshape(2, 12).astype(np.float64)
+    row = w_f32[1] if float(temperature) > 0.0 else w_f32[0]
+    w_pc = row[:9]
+    w_sb = row[9:]
+
+    def _sig(w: np.ndarray, vec: Sequence[float]) -> float:
+        v = np.asarray(vec, dtype=np.float64)
+        z = float(np.clip(float(w @ v), -60.0, 60.0))
+        return 1.0 / (1.0 + math.exp(-z))
+
+    a = _sig(w_pc, primary_9f) if has_primary else 0.0
+    b = (1.0 - a) * _sig(w_sb, sibling_3f) if has_sibling else 0.0
+    c_vec = primary_9f if child_primary_9f is None else child_primary_9f
+    c = a * _sig(w_pc, c_vec) if has_child else 0.0
+    return (1.0, 1.0 + a, 1.0 + a + b, 1.0 + a + b + c)
+
+
+def select_tree2_budget(
+    controller_doc: Mapping[str, Any],
+    primary_9f: Sequence[float],
+    sibling_3f: Sequence[float],
+    child_primary_9f: Sequence[float] | None = None,
+    *,
+    temperature: float = 0.0,
+    price_profile: Sequence[float] | None = None,
+    overhead_us: float = 0.0,
+    has_primary: bool = True,
+    has_sibling: bool = True,
+    has_child: bool = True,
+    allow_dynamic_greedy: bool | None = None,
+) -> dict[str, Any]:
+    """Select verification budget ``B in {1, 2, 3, 4}``.
+
+    By Wave-24 lane04 empirical policy, greedy (``T=0``) defaults to fixed ``B=2`` unless
+    ``allow_dynamic_greedy=True`` (or the receipt sets ``greedy_dynamic_opt_in=True``).
+    Stochastic decoding (``T > 0``) dynamically maximizes ``E[tau(B)] / (price[B-1] + overhead_us)``.
+    """
+    validated = validate_tree2_budget_controller_receipt(controller_doc)
+    temp = float(temperature)
+    if isinstance(overhead_us, bool) or not math.isfinite(float(overhead_us)) or float(overhead_us) < 0.0:
+        raise ValueError(f"overhead_us must be finite and >= 0, got {overhead_us!r}")
+    prices = _validate_price_profile(
+        validated["price_profile"] if price_profile is None else price_profile, label="price_profile"
+    )
+    expected_tau = predict_tree2_budget_expected_tau(
+        validated,
+        primary_9f,
+        sibling_3f,
+        child_primary_9f,
+        temperature=temp,
+        has_primary=has_primary,
+        has_sibling=has_sibling,
+        has_child=has_child,
+    )
+    use_dynamic = (temp > 0.0) or (
+        validated["greedy_dynamic_opt_in"] if allow_dynamic_greedy is None else bool(allow_dynamic_greedy)
+    )
+    if not use_dynamic:
+        chosen = int(validated["greedy_fixed_budget"])
+        policy = "fixed_greedy_b2" if chosen == 2 else f"fixed_greedy_b{chosen}"
+    else:
+        scores = [expected_tau[j] / (prices[j] + float(overhead_us)) for j in range(4)]
+        best_j = max(range(4), key=lambda j: scores[j])  # Python max keeps first index on ties -> smallest B
+        chosen = best_j + 1
+        policy = "dynamic_stochastic" if temp > 0.0 else "dynamic_greedy_opt_in"
+    return {
+        "budget": chosen,
+        "policy": policy,
+        "expected_tau": expected_tau,
+        "prices_us": prices,
+        "overhead_us": float(overhead_us),
+        "temperature": temp,
+    }
+
+
+def is_multifile_repo_pack(
+    token_ids: Sequence[int] | np.ndarray,
+    *,
+    file_sep_id: int = DECL_RING_FILE_SEP_ID,
+) -> bool:
+    """Return True iff ``token_ids`` contains at least one ``<|file_sep|>`` separator with tokens on both sides."""
+    if isinstance(token_ids, np.ndarray):
+        if token_ids.ndim != 1 or token_ids.size < 3:
+            return False
+        sep_positions = np.flatnonzero(token_ids[1:-1] == int(file_sep_id))
+        return bool(sep_positions.size > 0)
+    n = len(token_ids)
+    if n < 3:
+        return False
+    target = int(file_sep_id)
+    return any(int(token_ids[i]) == target for i in range(1, n - 1))
+
+
+def recommend_richgate_mode_for_stream(
+    token_ids: Sequence[int] | np.ndarray,
+    *,
+    file_sep_id: int = DECL_RING_FILE_SEP_ID,
+) -> dict[str, Any]:
+    """Recommend ``L6a_noC3`` + ``D2_routed`` by default, or ``L7_decl_12f`` carry on verified multi-file repo packs."""
+    multifile = is_multifile_repo_pack(token_ids, file_sep_id=file_sep_id)
+    if multifile:
+        return {
+            "richgate_mode": "L7_decl_12f",
+            "declaration_carry": "carry_repo_pack",
+            "draft_mode": "D2_routed",
+            "is_multifile_repo_pack": True,
+            "file_sep_id": int(file_sep_id),
+        }
+    return {
+        "richgate_mode": "L6a_noC3",
+        "declaration_carry": "disabled",
+        "draft_mode": "D2_routed",
+        "is_multifile_repo_pack": False,
+        "file_sep_id": int(file_sep_id),
+    }
+
+
+def eval_repopack_decl_carry(
+    files: Sequence[tuple[str, str]],
+    tokenize_fn: Any,
+    *,
+    ring_pieces: Sequence[str],
+    mode: str = "carry_repo_pack",
+    capacity: int = 8192,
+    file_sep_id: int = DECL_RING_FILE_SEP_ID,
+) -> dict[str, Any]:
+    """Pack repository files via ``orrery.repo_topopack.order_repo_files`` and trace ``DeclarationSymbolRing``.
+
+    Supports ``mode`` in ``("carry_repo_pack", "reset_at_file", "cold")``.
+    """
+    if mode not in ("carry_repo_pack", "reset_at_file", "cold"):
+        raise ValueError(f"Unsupported repo-pack declaration mode {mode!r}")
+    from orrery.repo_topopack import order_repo_files
+
+    windows = order_repo_files(files, capacity=capacity)
+    if not windows:
+        return {
+            "mode": mode,
+            "windows": 0,
+            "files": 0,
+            "tokens_with_sep": 0,
+            "decl_hits": 0,
+            "prior_file_hits": 0,
+            "recommended": recommend_richgate_mode_for_stream([]),
+        }
+    ordered_files = windows[0]
+    packed_ids: list[int] = []
+    file_spans: list[tuple[str, int, int]] = []
+    for f_idx, (rel_path, text) in enumerate(ordered_files):
+        if f_idx > 0:
+            packed_ids.append(int(file_sep_id))
+        f_toks = [int(t) for t in tokenize_fn(text)]
+        start = len(packed_ids)
+        packed_ids.extend(f_toks)
+        file_spans.append((rel_path, start, len(packed_ids)))
+
+    ring = DeclarationSymbolRing(ring_pieces, file_sep_id=int(file_sep_id))
+    decl_hits = 0
+    prior_hits = 0
+    consumer_hits = 0
+    for f_idx, (_rel_path, start, end) in enumerate(file_spans):
+        if mode in ("reset_at_file", "cold"):
+            ring = DeclarationSymbolRing(ring_pieces, file_sep_id=int(file_sep_id))
+        elif f_idx > 0:
+            ring.consume(int(file_sep_id))
+        for pos in range(start, end):
+            if mode == "cold":
+                ring = DeclarationSymbolRing(ring_pieces, file_sep_id=int(file_sep_id))
+            sig = ring.query()
+            if sig.hit:
+                decl_hits += 1
+                if sig.prior:
+                    prior_hits += 1
+                if f_idx > 0:
+                    consumer_hits += 1
+            ring.consume(packed_ids[pos])
+    return {
+        "mode": mode,
+        "windows": len(windows),
+        "files": len(ordered_files),
+        "tokens_with_sep": len(packed_ids),
+        "decl_hits": decl_hits,
+        "prior_file_hits": prior_hits,
+        "consumer_decl_hits": consumer_hits,
+        "file_order": [fp for fp, _, _ in file_spans],
+        "recommended": recommend_richgate_mode_for_stream(packed_ids, file_sep_id=file_sep_id),
+    }
+
+
 def build_cplm_lex_activation_envelope(
     lex_receipt_sha256: str | None,
     richgate_fit_doc: Mapping[str, Any] | None = None,
@@ -5440,6 +6093,7 @@ def build_cplm_lex_activation_envelope(
     richgate_10f_noc3_doc: Mapping[str, Any] | None = None,
     richgate_12f_decl_doc: Mapping[str, Any] | None = None,
     tree2_draft_doc: Mapping[str, Any] | None = None,
+    tree2_budget_doc: Mapping[str, Any] | None = None,
 ) -> str:
     """Build bounded compact JSON for ``orrery_cplm_lex_receipt_json`` metadata.
 
@@ -5527,9 +6181,18 @@ def build_cplm_lex_activation_envelope(
         canonical_t2 = json.dumps(validated_t2, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
         envelope["tree2_draft_gate"] = validated_t2
         envelope["tree2_draft_sha256"] = hashlib.sha256(canonical_t2).hexdigest()
+    if tree2_budget_doc is not None:
+        validated_tb = validate_tree2_budget_controller_receipt(tree2_budget_doc)
+        canonical_tb = json.dumps(validated_tb, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        envelope["cplm_tree2_budget_controller"] = validated_tb
+        envelope["tree2_budget_sha256"] = hashlib.sha256(canonical_tb).hexdigest()
 
     encoded = json.dumps(envelope, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    cap_bytes = MAX_ACTIVATION_ENVELOPE_BYTES if tree2_draft_doc is not None else MAX_RICHGATE_ENVELOPE_BYTES
+    cap_bytes = (
+        MAX_ACTIVATION_ENVELOPE_BYTES
+        if (tree2_draft_doc is not None or tree2_budget_doc is not None)
+        else MAX_RICHGATE_ENVELOPE_BYTES
+    )
     if len(encoded.encode("utf-8")) > cap_bytes:
         raise ValueError(
             f"CPLM activation envelope ({len(encoded.encode('utf-8'))} B) exceeds {cap_bytes} B"
@@ -6177,11 +6840,11 @@ def _validate_strict_zip_bytes(raw: bytes, zf: zipfile.ZipFile, *, label: str) -
                 raise ValueError(f"{label} ZIP archive has invalid local file header for {info.filename!r}")
             (
                 lfh_sig,
-                _lfh_ver,
+                lfh_ver,
                 lfh_flags,
                 lfh_method,
-                _lfh_time,
-                _lfh_date,
+                lfh_time,
+                lfh_date,
                 lfh_crc,
                 lfh_csz,
                 lfh_usz,
@@ -6190,6 +6853,19 @@ def _validate_strict_zip_bytes(raw: bytes, zf: zipfile.ZipFile, *, label: str) -
             ) = struct.unpack_from("<4s5H3I2H", raw, hdr_off)
             if lfh_sig != b"PK\x03\x04":
                 raise ValueError(f"{label} ZIP archive has invalid local file header for {info.filename!r}")
+            if lfh_ver != int(info.extract_version):
+                raise ValueError(
+                    f"{label} ZIP archive local/CD version_needed mismatch for {info.filename!r}: "
+                    f"local={lfh_ver} cd={int(info.extract_version)}"
+                )
+            cd_dt = info.date_time
+            cd_dos_time = (int(cd_dt[3]) << 11) | (int(cd_dt[4]) << 5) | (int(cd_dt[5]) // 2)
+            cd_dos_date = ((int(cd_dt[0]) - 1980) << 9) | (int(cd_dt[1]) << 5) | int(cd_dt[2])
+            if lfh_time != cd_dos_time or lfh_date != cd_dos_date:
+                raise ValueError(
+                    f"{label} ZIP archive local/CD DOS timestamp mismatch for {info.filename!r}: "
+                    f"local=({lfh_time:#06x},{lfh_date:#06x}) cd=({cd_dos_time:#06x},{cd_dos_date:#06x})"
+                )
             if lfh_flags != int(info.flag_bits):
                 raise ValueError(
                     f"{label} ZIP archive local/CD flag_bits mismatch for {info.filename!r}: "
@@ -6626,12 +7302,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=Path,
         help="Evaluate a calibrated cplm_tree2_draft_gate_2x16_v1 receipt on .npz or .jsonl features (zero mmap)",
     )
+    group.add_argument(
+        "--fit-tree2-budget-controller",
+        type=Path,
+        help="Fit Wave-24 lane04 96-byte cplm_tree2_budget_controller_v1 receipt from .npz or .json dataset (zero mmap)",
+    )
+    group.add_argument(
+        "--eval-tree2-budget-controller",
+        type=Path,
+        help="Evaluate a calibrated cplm_tree2_budget_controller_v1 receipt on .npz or .json dataset (zero mmap)",
+    )
     parser.add_argument("--output", type=Path, default=None, help="Output path for --archive-csr / --unarchive-csr")
     parser.add_argument("--level", type=int, default=6, help="zlib compression level [0..9] for --archive-csr")
     parser.add_argument("--richgate-out", type=Path, default=None, help="Output receipt JSON path for --fit-richgate-6f")
     parser.add_argument("--richgate-in", type=Path, default=None, help="Input receipt JSON path for --eval-richgate-6f")
     parser.add_argument("--tree2-out", type=Path, default=None, help="Output receipt JSON path for --fit-tree2-draft-gate")
     parser.add_argument("--tree2-in", type=Path, default=None, help="Input receipt JSON path for --eval-tree2-draft-gate")
+    parser.add_argument(
+        "--tree2-budget-receipt",
+        type=Path,
+        default=None,
+        help="Input/output cplm_tree2_budget_controller_v1 (96 B) receipt JSON path",
+    )
+    parser.add_argument("--tree2-budget-l2", type=float, default=DEFAULT_TREE2_BUDGET_L2, help="L2 penalty for TREE2 budget controller")
+    parser.add_argument("--tree2-budget-temperature", type=float, default=0.0, help="Sampling temperature for --eval-tree2-budget-controller")
+    parser.add_argument("--allow-dynamic-greedy", action="store_true", help="Opt-in dynamic budget selection for greedy T=0")
     parser.add_argument("--tree2-l2", type=float, default=DEFAULT_TREE2_DRAFT_L2, help="L2 penalty on non-bias TREE2 draft gate weights")
     parser.add_argument(
         "--target-schema",
@@ -7403,6 +8098,147 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "routed_lexical_fraction": float(np.mean(choose_lex)),
                 "routed_first_hit_rate": float(np.mean(routed_hits)),
             },
+        }
+    elif args.fit_tree2_budget_controller is not None:
+        if args.tree2_budget_receipt is None:
+            parser.error("--tree2-budget-receipt is required with --fit-tree2-budget-controller")
+        in_path = Path(args.fit_tree2_budget_controller)
+        out_path = Path(args.tree2_budget_receipt)
+        _assert_no_symlink_or_reparse_chain(in_path, label="tree2 budget dataset", allowed_root=root_real)
+        _assert_no_symlink_or_reparse_chain(out_path, label="tree2 budget receipt output", allowed_root=root_real)
+        in_real = os.path.realpath(str(in_path))
+        out_real = os.path.realpath(str(out_path))
+        if not in_real.startswith(root_pfx) or not os.path.normcase(in_real).startswith(root_pfx_nc):
+            raise ValueError(f"tree2 budget dataset resolves outside {root_real}: {in_path}")
+        if not out_real.startswith(root_pfx) or not os.path.normcase(out_real).startswith(root_pfx_nc):
+            raise ValueError(f"tree2 budget output resolves outside {root_real}: {out_path}")
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        if not in_real.startswith(root_pfx) or not os.path.normcase(in_real).startswith(root_pfx_nc):
+            raise ValueError(f"tree2 budget dataset resolves outside {root_real}: {in_path}")
+        fd = os.open(in_real, flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or int(st.st_size) > _MAX_RICHGATE_FEATURES_BYTES:
+                raise ValueError(f"Invalid tree2 budget dataset file: {in_path}")
+            f_sz = int(st.st_size)
+            with os.fdopen(fd, "rb", closefd=False) as fh:
+                raw_ds = fh.read(f_sz + 1)
+            if len(raw_ds) != f_sz:
+                raise ValueError(f"tree2 budget dataset size changed during read: {in_path}")
+        finally:
+            os.close(fd)
+        if in_path.suffix.lower() == ".npz":
+            ds_obj = _load_npz_strict_no_mmap(raw_ds, label="tree2 budget dataset", allow_bool_keys=frozenset())
+            p9, s3, c9 = ds_obj["primary_9f"], ds_obj["sibling_3f"], ds_obj["child_primary_9f"]
+            gh, sh = ds_obj["greedy_hits"], ds_obj["stochastic_hits"]
+            pm = ds_obj.get("present_mask")
+        else:
+            ds_json = json.loads(raw_ds.decode("utf-8"))
+            p9, s3, c9 = ds_json["primary_9f"], ds_json["sibling_3f"], ds_json["child_primary_9f"]
+            gh, sh = ds_json["greedy_hits"], ds_json["stochastic_hits"]
+            pm = ds_json.get("present_mask")
+        ctrl_doc = fit_tree2_budget_controller(
+            np.asarray(p9, dtype=np.float64),
+            np.asarray(s3, dtype=np.float64),
+            np.asarray(c9, dtype=np.float64),
+            greedy_hits=np.asarray(gh, dtype=np.float64),
+            stochastic_hits=np.asarray(sh, dtype=np.float64),
+            present_mask=None if pm is None else np.asarray(pm, dtype=np.float64),
+            target_schema=args.target_schema,
+            l2=args.tree2_budget_l2,
+            greedy_dynamic_opt_in=args.allow_dynamic_greedy,
+        )
+        ctrl_bytes = (json.dumps(ctrl_doc, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+        out_dir = os.path.realpath(os.path.dirname(out_real))
+        if out_dir != root_real and (
+            not out_dir.startswith(root_pfx) or not os.path.normcase(out_dir).startswith(root_pfx_nc)
+        ):
+            raise ValueError(f"tree2 budget output parent resolves outside {root_real}: {out_dir}")
+        os.makedirs(out_dir, exist_ok=True)
+        tfd, tmp_path = tempfile.mkstemp(prefix=".tree2budget_", suffix=".tmp", dir=out_dir)
+        try:
+            with os.fdopen(tfd, "wb") as tfh:
+                tfh.write(ctrl_bytes)
+                tfh.flush()
+                os.fsync(tfh.fileno())
+            tmp_real = os.path.realpath(tmp_path)
+            if not tmp_real.startswith(root_pfx) or not os.path.normcase(tmp_real).startswith(root_pfx_nc):
+                raise ValueError(f"Temp tree2 budget receipt escapes {root_real}: {tmp_real}")
+            os.replace(tmp_real, out_real)
+        except BaseException:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            raise
+        receipt = {
+            "kind": "fit_tree2_budget_controller",
+            "input_path": in_real,
+            "output_path": out_real,
+            "param_bytes": TREE2_BUDGET_PARAM_BYTES,
+            "payload_sha256": ctrl_doc["payload_sha256"],
+            "cplm_tree2_budget_controller": ctrl_doc,
+        }
+    elif args.eval_tree2_budget_controller is not None:
+        if args.tree2_budget_receipt is None:
+            parser.error("--tree2-budget-receipt is required with --eval-tree2-budget-controller")
+        in_path = Path(args.eval_tree2_budget_controller)
+        r_path = Path(args.tree2_budget_receipt)
+        _assert_no_symlink_or_reparse_chain(in_path, label="tree2 budget eval dataset", allowed_root=root_real)
+        _assert_no_symlink_or_reparse_chain(r_path, label="tree2 budget receipt", allowed_root=root_real)
+        in_real = os.path.realpath(str(in_path))
+        r_real = os.path.realpath(str(r_path))
+        if not in_real.startswith(root_pfx) or not os.path.normcase(in_real).startswith(root_pfx_nc):
+            raise ValueError(f"tree2 budget eval dataset resolves outside {root_real}: {in_path}")
+        if not r_real.startswith(root_pfx) or not os.path.normcase(r_real).startswith(root_pfx_nc):
+            raise ValueError(f"tree2 budget receipt resolves outside {root_real}: {r_path}")
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        for p_real, max_sz, store_name in ((in_real, _MAX_RICHGATE_FEATURES_BYTES, "ds"), (r_real, _MAX_RICHGATE_RECEIPT_BYTES, "rc")):
+            if not p_real.startswith(root_pfx) or not os.path.normcase(p_real).startswith(root_pfx_nc):
+                raise ValueError(f"eval_tree2_budget_controller input resolves outside {root_real}: {p_real}")
+            fd = os.open(p_real, flags)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or int(st.st_size) > max_sz:
+                    raise ValueError(f"Invalid file for eval_tree2_budget_controller: {p_real}")
+                f_sz = int(st.st_size)
+                with os.fdopen(fd, "rb", closefd=False) as fh:
+                    buf = fh.read(f_sz + 1)
+                if len(buf) != f_sz:
+                    raise ValueError(f"File size changed during read for eval_tree2_budget_controller: {p_real}")
+            finally:
+                os.close(fd)
+            if store_name == "ds":
+                raw_ds = buf
+            else:
+                raw_rc = buf
+        ctrl_doc = validate_tree2_budget_controller_receipt(json.loads(raw_rc.decode("utf-8")))
+        if in_path.suffix.lower() == ".npz":
+            ds_obj = _load_npz_strict_no_mmap(raw_ds, label="tree2 budget eval dataset", allow_bool_keys=frozenset())
+            p9 = np.asarray(ds_obj["primary_9f"], dtype=np.float64)
+            s3 = np.asarray(ds_obj["sibling_3f"], dtype=np.float64)
+            c9 = np.asarray(ds_obj["child_primary_9f"], dtype=np.float64)
+        else:
+            ds_json = json.loads(raw_ds.decode("utf-8"))
+            p9 = np.asarray(ds_json["primary_9f"], dtype=np.float64)
+            s3 = np.asarray(ds_json["sibling_3f"], dtype=np.float64)
+            c9 = np.asarray(ds_json["child_primary_9f"], dtype=np.float64)
+        counts = {1: 0, 2: 0, 3: 0, 4: 0}
+        for i in range(p9.shape[0]):
+            sel = select_tree2_budget(
+                ctrl_doc,
+                p9[i],
+                s3[i],
+                c9[i],
+                temperature=args.tree2_budget_temperature,
+                allow_dynamic_greedy=True if args.allow_dynamic_greedy else None,
+            )
+            counts[sel["budget"]] += 1
+        receipt = {
+            "kind": "eval_tree2_budget_controller",
+            "schema_version": ctrl_doc["schema_version"],
+            "payload_sha256": ctrl_doc["payload_sha256"],
+            "temperature": float(args.tree2_budget_temperature),
+            "n_rows": int(p9.shape[0]),
+            "budget_counts": {f"B{k}": v for k, v in counts.items()},
         }
     print(json.dumps(receipt, indent=2, sort_keys=True, allow_nan=False))
     return 0

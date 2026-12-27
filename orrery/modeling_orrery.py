@@ -108,6 +108,7 @@ def _load_cplm_lexical(config: Any = None):
 
 _MAX_MANIFEST_BYTES = 16 * 1024 * 1024
 _FILE_ATTRIBUTE_REPARSE_POINT = getattr(os, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+_FAST_INFERENCE_INIT_LOCK = __import__("threading").Lock()
 
 
 def _assert_no_symlink_or_reparse_chain(
@@ -4786,6 +4787,85 @@ def _validate_confined_checkpoint_shard(
     ):
         raise ValueError(f"{label} resolves outside checkpoint directory: {shard_name!r}")
     return shard_real
+
+
+def _open_confined_regular_fd(
+    ckpt_dir: Path,
+    filename: str,
+    *,
+    label: str,
+    max_bytes: int | None = None,
+) -> tuple[int, str, os.stat_result]:
+    """Open a confined regular file inside ``ckpt_dir`` rejecting links/reparse points and verifying fd identity."""
+    import stat as _stat
+
+    _rd_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    _assert_no_symlink_or_reparse_chain(ckpt_dir, label="checkpoint directory")
+    ckpt_real = os.path.realpath(str(ckpt_dir))
+    ckpt_pfx = ckpt_real if ckpt_real.endswith(os.sep) else (ckpt_real + os.sep)
+    ckpt_pfx_nc = os.path.normcase(ckpt_pfx)
+    file_real = _validate_confined_checkpoint_shard(
+        ckpt_dir, filename, label=label, require_exists=True
+    )
+    if (
+        not file_real.startswith(ckpt_pfx)
+        or not os.path.normcase(file_real).startswith(ckpt_pfx_nc)
+        or os.path.normcase(os.path.dirname(file_real)) != os.path.normcase(ckpt_real)
+    ):
+        raise ValueError(f"{label} resolves outside checkpoint root {ckpt_real}: {filename!r}")
+    raw_abs = os.path.abspath(os.path.join(ckpt_real, filename))
+    if not raw_abs.startswith(ckpt_pfx) or not os.path.normcase(raw_abs).startswith(ckpt_pfx_nc):
+        raise ValueError(f"{label} escapes checkpoint root {ckpt_real}: {filename!r}")
+    reparse_flag = int(getattr(_stat, "FILE_ATTRIBUTE_REPARSE_POINT", _FILE_ATTRIBUTE_REPARSE_POINT))
+    lstat_before = os.lstat(raw_abs)
+    if _stat.S_ISLNK(lstat_before.st_mode) or bool(int(getattr(lstat_before, "st_file_attributes", 0) or 0) & reparse_flag):
+        raise ValueError(f"Refusing symlink/reparse {label}: {filename!r}")
+    if not _stat.S_ISREG(lstat_before.st_mode):
+        raise ValueError(f"{label} is not a regular file: {filename!r}")
+    fd = os.open(file_real, _rd_flags)
+    try:
+        fstat_opened = os.fstat(fd)
+        if not _stat.S_ISREG(fstat_opened.st_mode):
+            raise ValueError(f"{label} is not a regular file: {filename!r}")
+        if (fstat_opened.st_dev, fstat_opened.st_ino, fstat_opened.st_size) != (
+            lstat_before.st_dev,
+            lstat_before.st_ino,
+            lstat_before.st_size,
+        ):
+            raise ValueError(f"{label} changed during confined open: {filename!r}")
+        if max_bytes is not None and int(fstat_opened.st_size) > max_bytes:
+            raise ValueError(f"{label} ({fstat_opened.st_size} bytes) exceeds cap ({max_bytes}): {filename!r}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, file_real, fstat_opened
+
+
+def _read_confined_bounded_bytes(
+    ckpt_dir: Path,
+    filename: str,
+    *,
+    label: str,
+    max_bytes: int,
+) -> bytes:
+    """Read an entire confined regular file inside ``ckpt_dir`` through a verified fd with a hard byte cap."""
+    fd, _file_real, st_open = _open_confined_regular_fd(
+        ckpt_dir, filename, label=label, max_bytes=max_bytes
+    )
+    try:
+        expected_size = int(st_open.st_size)
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            data = fh.read(max_bytes + 1)
+        st_after = os.fstat(fd)
+        if len(data) > max_bytes or len(data) != expected_size or (
+            st_after.st_dev,
+            st_after.st_ino,
+            st_after.st_size,
+        ) != (st_open.st_dev, st_open.st_ino, st_open.st_size):
+            raise ValueError(f"{label} changed or exceeded cap during read: {filename!r}")
+        return data
+    finally:
+        os.close(fd)
 
 
 def _checkpoint_dir_has_fused_keys(ckpt_dir: Path) -> bool:
@@ -10620,21 +10700,29 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                 _wants_skip_lex = bool(getattr(_cfg_passed, "cplm_use_skip_bigram", False))
                 _wants_morph_lex = bool(getattr(_cfg_passed, "cplm_use_subword_morphology", False))
             elif _ckpt_dir_lex.is_dir():
+                _max_cfg_bytes = 16 * 1024 * 1024
                 _cfg_json_p = _ckpt_dir_lex / "config.json"
-                if _cfg_json_p.is_file():
+                if os.path.lexists(_cfg_json_p):
                     import json as _json_lex_cfg
 
+                    _cfg_bytes = _read_confined_bounded_bytes(
+                        _ckpt_dir_lex, "config.json", label="CPLM checkpoint config.json", max_bytes=_max_cfg_bytes
+                    )
                     try:
-                        _raw_cfg = _json_lex_cfg.loads(_cfg_json_p.read_text(encoding="utf-8"))
+                        _raw_cfg = _json_lex_cfg.loads(_cfg_bytes.decode("utf-8"))
+                    except (UnicodeDecodeError, ValueError):
+                        _raw_cfg = {}
+                    if isinstance(_raw_cfg, dict):
                         _wants_novel_lex = bool(_raw_cfg.get("cplm_use_novel_lexical_mem", False))
                         _wants_skip_lex = bool(_raw_cfg.get("cplm_use_skip_bigram", False))
                         _wants_morph_lex = bool(_raw_cfg.get("cplm_use_subword_morphology", False))
-                    except Exception:
-                        _wants_novel_lex = False
             if (_wants_novel_lex or _wants_morph_lex) and _ckpt_dir_lex.is_dir():
                 import json as _json_lex
                 import struct as _struct_lex
 
+                _max_idx_bytes_lex = 16 * 1024 * 1024
+                _max_st_hdr_bytes_lex = 100 * 1024 * 1024
+                _assert_no_symlink_or_reparse_chain(_ckpt_dir_lex, label="checkpoint directory")
                 _lex_keys: tuple[str, ...] = (
                     "cplm_head.lex_uni_keys",
                     "cplm_head.lex_uni_ids",
@@ -10670,47 +10758,62 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                     "F64": torch.float64,
                 }
 
-                def _read_st_header_no_mmap(sf_path: Path) -> tuple[dict[str, Any], int, int]:
-                    with sf_path.open("rb") as _fh:
-                        _fsize = int(os.fstat(_fh.fileno()).st_size)
+                def _read_st_header_from_fd(_fd: int, _fsize: int, _label_name: str) -> tuple[dict[str, Any], int, int]:
+                    os.lseek(_fd, 0, os.SEEK_SET)
+                    with os.fdopen(_fd, "rb", closefd=False) as _fh:
                         _hlen_b = _fh.read(8)
                         if len(_hlen_b) != 8:
-                            raise ValueError(f"Truncated safetensors header in {sf_path}")
+                            raise ValueError(f"Truncated safetensors header in {_label_name}")
                         _hlen = int(_struct_lex.unpack("<Q", _hlen_b)[0])
-                        if _hlen <= 0 or _hlen > 100 * 1024 * 1024 or 8 + _hlen > _fsize:
-                            raise ValueError(f"Invalid safetensors header length {_hlen} in {sf_path}")
-                        _hdr = _json_lex.loads(_fh.read(_hlen).decode("utf-8"))
+                        if _hlen <= 0 or _hlen > _max_st_hdr_bytes_lex or 8 + _hlen > _fsize:
+                            raise ValueError(f"Invalid safetensors header length {_hlen} in {_label_name}")
+                        _hdr_raw = _fh.read(_hlen)
+                        if len(_hdr_raw) != _hlen:
+                            raise ValueError(f"Truncated safetensors JSON header in {_label_name}")
+                        _hdr = _json_lex.loads(_hdr_raw.decode("utf-8"))
+                    if not isinstance(_hdr, dict):
+                        raise ValueError(f"Invalid safetensors header object in {_label_name}")
                     return _hdr, 8 + _hlen, _fsize
 
-                _st_files = [_ckpt_dir_lex / "model.safetensors"]
+                _st_names = ["model.safetensors"]
                 _idx_f = _ckpt_dir_lex / "model.safetensors.index.json"
                 _wm: dict[str, str] | None = None
-                if _idx_f.is_file():
-                    _wm = _json_lex.loads(_idx_f.read_text(encoding="utf-8")).get("weight_map") or {}
+                if os.path.lexists(_idx_f):
+                    _idx_bytes = _read_confined_bounded_bytes(
+                        _ckpt_dir_lex,
+                        "model.safetensors.index.json",
+                        label="CPLM checkpoint index",
+                        max_bytes=_max_idx_bytes_lex,
+                    )
+                    _idx_obj = _json_lex.loads(_idx_bytes.decode("utf-8"))
+                    if not isinstance(_idx_obj, dict):
+                        raise ValueError("Invalid CPLM checkpoint index JSON root: expected dict")
+                    _wm_raw = _idx_obj.get("weight_map")
+                    _wm = _wm_raw if isinstance(_wm_raw, dict) else {}
                     _rbase = os.path.realpath(str(_ckpt_dir_lex))
-                    _rpfx = _rbase + os.sep
-                    _st_files = []
+                    _rpfx = _rbase if _rbase.endswith(os.sep) else (_rbase + os.sep)
+                    _rpfx_nc = os.path.normcase(_rpfx)
+                    _st_names = []
                     for _sname in sorted(set(_wm.values())):
-                        if (
-                            not isinstance(_sname, str)
-                            or not _sname
-                            or "\x00" in _sname
-                            or "/" in _sname
-                            or "\\" in _sname
-                            or ":" in _sname
-                            or _sname in (".", "..")
-                        ):
-                            raise ValueError(f"Rejected unsafe shard path in weight_map: {_sname!r}")
-                        _rs = os.path.realpath(os.path.join(_rbase, _sname))
-                        if not _rs.startswith(_rpfx) or os.path.dirname(_rs) != _rbase:
+                        _rs = _validate_confined_checkpoint_shard(
+                            _ckpt_dir_lex, _sname, label="CPLM indexed checkpoint shard", require_exists=False
+                        )
+                        if not _rs.startswith(_rpfx) or not os.path.normcase(_rs).startswith(_rpfx_nc) or os.path.normcase(os.path.dirname(_rs)) != os.path.normcase(_rbase):
                             raise ValueError(f"Shard {_sname!r} resolves outside checkpoint root {_rbase}")
-                        _st_files.append(Path(_rs))
+                        _st_names.append(_sname)
                 _has_var_lex = False
                 _has_fused = False
-                for _sf in _st_files:
-                    if not _sf.is_file():
+                for _sf_name in _st_names:
+                    try:
+                        _sfd, _sreal, _sst = _open_confined_regular_fd(
+                            _ckpt_dir_lex, _sf_name, label="CPLM checkpoint shard"
+                        )
+                    except FileNotFoundError:
                         continue
-                    _hdr, _, _ = _read_st_header_no_mmap(_sf)
+                    try:
+                        _hdr, _, _ = _read_st_header_from_fd(_sfd, int(_sst.st_size), _sf_name)
+                    finally:
+                        os.close(_sfd)
                     if any(
                         isinstance(_k, str)
                         and (_k.endswith(".mixer.qkv_proj.weight") or _k.endswith(".ffn.gate_up_proj.weight"))
@@ -10724,40 +10827,48 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                         if isinstance(_meta, dict) and _meta.get("shape"):
                             _has_var_lex = True
                 if _has_var_lex and not _has_fused:
-                    # Zero-mmap full safetensors load (plain file seek+read into bytearray-backed tensors).
+                    # Zero-mmap full safetensors load via pinned confined descriptor (no TOCTOU between header and tensor reads).
                     _full_sd: dict[str, torch.Tensor] = {}
-                    for _sf in _st_files:
-                        if not _sf.is_file():
-                            raise FileNotFoundError(f"Checkpoint shard missing: {_sf}")
-                        _hdr, _data_start, _fsize = _read_st_header_no_mmap(_sf)
-                        _sf_name = _sf.name
-                        with _sf.open("rb") as _fh:
-                            for _tk, _tmeta in _hdr.items():
-                                if _tk == "__metadata__":
-                                    continue
-                                if _wm is not None and _wm.get(_tk) != _sf_name:
-                                    continue
-                                _dt_name = str(_tmeta["dtype"])
-                                if _dt_name not in _st_dtype_map:
-                                    raise ValueError(f"Unsupported safetensors dtype {_dt_name!r} for {_tk!r}")
-                                _dt = _st_dtype_map[_dt_name]
-                                _shape = tuple(int(d) for d in _tmeta["shape"])
-                                _begin, _end = int(_tmeta["data_offsets"][0]), int(_tmeta["data_offsets"][1])
-                                if _begin < 0 or _end < _begin or _data_start + _end > _fsize:
-                                    raise ValueError(f"Out-of-bounds safetensors offsets for {_tk!r} in {_sf}")
-                                _nbytes = _end - _begin
-                                _expected_nb = math.prod(_shape) * int(torch.empty((), dtype=_dt).element_size())
-                                if _nbytes != _expected_nb:
-                                    raise ValueError(f"Byte length mismatch for {_tk!r}: got {_nbytes}, expected {_expected_nb}")
-                                if _nbytes == 0:
-                                    _full_sd[_tk] = torch.empty(_shape, dtype=_dt)
-                                else:
-                                    _fh.seek(_data_start + _begin)
-                                    _buf = bytearray(_nbytes)
-                                    _got = _fh.readinto(_buf)
-                                    if _got != _nbytes:
-                                        raise ValueError(f"Short read for {_tk!r}: got {_got}/{_nbytes} bytes")
-                                    _full_sd[_tk] = torch.frombuffer(_buf, dtype=_dt).reshape(_shape)
+                    for _sf_name in _st_names:
+                        _sfd, _sreal, _sst = _open_confined_regular_fd(
+                            _ckpt_dir_lex, _sf_name, label="CPLM checkpoint shard"
+                        )
+                        try:
+                            _hdr, _data_start, _fsize = _read_st_header_from_fd(_sfd, int(_sst.st_size), _sf_name)
+                            with os.fdopen(_sfd, "rb", closefd=False) as _fh:
+                                for _tk, _tmeta in _hdr.items():
+                                    if _tk == "__metadata__":
+                                        continue
+                                    if _wm is not None and _wm.get(_tk) != _sf_name:
+                                        continue
+                                    _dt_name = str(_tmeta["dtype"])
+                                    if _dt_name not in _st_dtype_map:
+                                        raise ValueError(f"Unsupported safetensors dtype {_dt_name!r} for {_tk!r}")
+                                    _dt = _st_dtype_map[_dt_name]
+                                    _shape = tuple(int(d) for d in _tmeta["shape"])
+                                    _begin, _end = int(_tmeta["data_offsets"][0]), int(_tmeta["data_offsets"][1])
+                                    if _begin < 0 or _end < _begin or _data_start + _end > _fsize:
+                                        raise ValueError(f"Out-of-bounds safetensors offsets for {_tk!r} in {_sf_name}")
+                                    _nbytes = _end - _begin
+                                    _expected_nb = math.prod(_shape) * int(torch.empty((), dtype=_dt).element_size())
+                                    if _nbytes != _expected_nb:
+                                        raise ValueError(f"Byte length mismatch for {_tk!r}: got {_nbytes}, expected {_expected_nb}")
+                                    if _nbytes == 0:
+                                        _full_sd[_tk] = torch.empty(_shape, dtype=_dt)
+                                    else:
+                                        _fh.seek(_data_start + _begin)
+                                        _buf = bytearray(_nbytes)
+                                        _got = _fh.readinto(_buf)
+                                        if _got != _nbytes:
+                                            raise ValueError(f"Short read for {_tk!r}: got {_got}/{_nbytes} bytes")
+                                        _full_sd[_tk] = torch.frombuffer(_buf, dtype=_dt).reshape(_shape)
+                            _sst_after = os.fstat(_sfd)
+                            if (_sst_after.st_dev, _sst_after.st_ino, _sst_after.st_size) != (
+                                _sst.st_dev, _sst.st_ino, _sst.st_size
+                            ):
+                                raise ValueError(f"CPLM checkpoint shard changed during read: {_sf_name!r}")
+                        finally:
+                            os.close(_sfd)
                     saved_lex_bufs = {k: _full_sd.pop(k) for k in _dyn_keys if k in _full_sd}
                     if _wants_novel_lex and not all(k in saved_lex_bufs for k in _lex_keys):
                         raise ValueError(f"Incomplete CPLM lexical memory buffers in checkpoint: found {sorted(saved_lex_bufs)}")
@@ -12541,87 +12652,176 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                 self, dtype, quantize_lm_head=quantize_lm_head
             )
         cap = int(max_seq_len) if max_seq_len is not None else min(int(self.config.max_position_embeddings), 4096)
-        self._fast_inference_engine = OrreryFastInferenceEngine(
-            self,
-            max_seq_len=cap,
-            use_cuda_graph=use_cuda_graph,
-        )
+        _lock, cond = self._get_fast_inference_sync()
+        with cond:
+            self._fast_inference_engine = OrreryFastInferenceEngine(
+                self,
+                max_seq_len=cap,
+                use_cuda_graph=use_cuda_graph,
+            )
+            self._fast_inference_quant_info = quant_info
         return {"enabled": True, "max_seq_len": cap, "cuda_graph": bool(use_cuda_graph), "quant": quant_info}
+
+    def _get_fast_inference_sync(self) -> tuple[Any, Any]:
+        import threading
+
+        lock = getattr(self, "_fast_inference_lock", None)
+        cond = getattr(self, "_fast_inference_cond", None)
+        if lock is None or cond is None:
+            with _FAST_INFERENCE_INIT_LOCK:
+                lock = getattr(self, "_fast_inference_lock", None)
+                cond = getattr(self, "_fast_inference_cond", None)
+                if lock is None or cond is None:
+                    lock = threading.RLock()
+                    cond = threading.Condition(lock)
+                    self._fast_inference_lock = lock
+                    self._fast_inference_cond = cond
+                    if not hasattr(self, "_fast_inference_inflight"):
+                        self._fast_inference_inflight = 0
+                    if not hasattr(self, "_fast_inference_draining"):
+                        self._fast_inference_draining = False
+        return lock, cond
+
+    def _weight_representation_status(self) -> tuple[str, str | None]:
+        quant_info = getattr(self, "_fast_inference_quant_info", None)
+        if isinstance(quant_info, dict) and quant_info.get("dtype"):
+            return "quantized", str(quant_info["dtype"])
+        for mod in self.modules():
+            if getattr(mod, "_orrery_quant_dtype", None) is not None or type(mod).__name__.endswith(("QuantLinear", "FP8Linear", "Int4Linear", "NVFP4Linear", "MXFP8Linear")):
+                qd = getattr(mod, "_orrery_quant_dtype", None)
+                return "quantized", (str(qd) if qd is not None else type(mod).__name__)
+        return "dense", None
 
     def disable_fast_inference(self) -> None:
         """Detach any active `OrreryFastInferenceEngine` so `generate()` uses standard HF generation."""
         self._fast_inference_engine = None
 
+    def request_standard_inference(
+        self,
+        *,
+        reason: str = "manual_fallback",
+        timeout: float | None = 30.0,
+    ) -> dict[str, Any]:
+        """Drain in-flight fast generation, detach the fast engine, and return structured mode/weight status."""
+        import time as _time
+
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError(f"fallback reason must be a non-empty string, got {reason!r}")
+        if timeout is not None and (isinstance(timeout, bool) or not math.isfinite(float(timeout)) or float(timeout) < 0.0):
+            raise ValueError(f"timeout must be finite and >= 0 or None, got {timeout!r}")
+        lock, cond = self._get_fast_inference_sync()
+        deadline = None if timeout is None else (_time.monotonic() + float(timeout))
+        with cond:
+            self._fast_inference_draining = True
+            drained_initial = int(getattr(self, "_fast_inference_inflight", 0))
+            try:
+                while int(getattr(self, "_fast_inference_inflight", 0)) > 0:
+                    if deadline is None:
+                        cond.wait()
+                    else:
+                        rem = deadline - _time.monotonic()
+                        if rem <= 0.0:
+                            raise TimeoutError("Timed out draining in-flight fast inference before fallback")
+                        cond.wait(timeout=rem)
+                was_enabled = getattr(self, "_fast_inference_engine", None) is not None
+                self.disable_fast_inference()
+                weight_repr, quant_dtype = self._weight_representation_status()
+            finally:
+                self._fast_inference_draining = False
+                cond.notify_all()
+        return {
+            "fast_inference_enabled": False,
+            "was_enabled": was_enabled,
+            "weight_representation": weight_repr,
+            "quant_dtype": quant_dtype,
+            "fallback_reason": reason.strip(),
+            "drained_inflight": drained_initial,
+        }
+
     def generate(self, *args, **kwargs):
-        engine = getattr(self, "_fast_inference_engine", None)
-        if engine is not None and not self.training:
-            input_ids = args[0] if len(args) > 0 else kwargs.get("input_ids")
-            unsupported_keys = (
-                "inputs_embeds",
-                "past_key_values",
-                "cache",
-                "logits_processor",
-                "stopping_criteria",
-                "prefix_allowed_tokens_fn",
-                "synced_gpus",
-                "streamer",
-                "generation_config",
-                "assistant_model",
-                "prompt_lookup_num_tokens",
-            )
-            num_beams = int(kwargs.get("num_beams", 1) or 1)
-            num_return = int(kwargs.get("num_return_sequences", 1) or 1)
-            rep_pen = kwargs.get("repetition_penalty")
-            top_k = kwargs.get("top_k")
-            use_cache = kwargs.get("use_cache", True)
-            max_new = kwargs.get("max_new_tokens")
-            min_new = int(kwargs.get("min_new_tokens", 0) or 0)
-            eos_raw = kwargs.get("eos_token_id", getattr(self.generation_config, "eos_token_id", None))
-            can_fast = (
-                isinstance(input_ids, torch.Tensor)
-                and input_ids.ndim == 2
-                and input_ids.device.type == "cuda"
-                and use_cache is not False
-                and num_beams == 1
-                and num_return == 1
-                and (rep_pen is None or float(rep_pen) == 1.0)
-                and (top_k is None or int(top_k) == 0)
-                and max_new is not None
-                and int(max_new) >= 1
-                and int(input_ids.shape[1]) + int(max_new) <= engine.max_seq_len
-                and not kwargs.get("return_dict_in_generate", False)
-                and not kwargs.get("output_scores", False)
-                and not kwargs.get("output_logits", False)
-                and not any(kwargs.get(k) is not None for k in unsupported_keys)
-                and not (min_new > 0 and eos_raw is not None)
-            )
-            if can_fast:
-                do_sample = bool(kwargs.get("do_sample", False))
-                temperature = float(kwargs.get("temperature", 1.0)) if do_sample else 0.0
-                top_p = float(kwargs.get("top_p", 1.0)) if do_sample else 1.0
-                if isinstance(eos_raw, int):
-                    eos_ids: list[int] | None = [eos_raw]
-                elif isinstance(eos_raw, (list, tuple)):
-                    eos_ids = [int(v) for v in eos_raw if isinstance(v, int)]
-                else:
-                    eos_ids = None
-                pad_id = kwargs.get("pad_token_id", getattr(self.config, "pad_token_id", 0))
-                pad_id = 0 if pad_id is None else int(pad_id)
-                attn_mask = kwargs.get("attention_mask")
-                if attn_mask is not None and attn_mask.shape[0] == 1:
-                    # Single sequence: if unpadded (all ones), drop mask for fast CUDNN causal SDPA
-                    if bool(attn_mask.all().item()):
-                        attn_mask = None
-                full_ids, _, _ = engine.generate_tokens(
-                    input_ids,
-                    attention_mask=attn_mask,
-                    max_new_tokens=int(max_new),
-                    temperature=temperature,
-                    top_p=top_p,
-                    eos_token_ids=eos_ids,
-                    pad_token_id=pad_id,
+        lock, cond = self._get_fast_inference_sync()
+        engine = None
+        entered_fast = False
+        with cond:
+            if not getattr(self, "_fast_inference_draining", False):
+                engine = getattr(self, "_fast_inference_engine", None)
+                if engine is not None and not self.training:
+                    self._fast_inference_inflight = int(getattr(self, "_fast_inference_inflight", 0)) + 1
+                    entered_fast = True
+        if entered_fast and engine is not None:
+            try:
+                input_ids = args[0] if len(args) > 0 else kwargs.get("input_ids")
+                unsupported_keys = (
+                    "inputs_embeds",
+                    "past_key_values",
+                    "cache",
+                    "logits_processor",
+                    "stopping_criteria",
+                    "prefix_allowed_tokens_fn",
+                    "synced_gpus",
+                    "streamer",
+                    "generation_config",
+                    "assistant_model",
+                    "prompt_lookup_num_tokens",
                 )
-                return full_ids
+                num_beams = int(kwargs.get("num_beams", 1) or 1)
+                num_return = int(kwargs.get("num_return_sequences", 1) or 1)
+                rep_pen = kwargs.get("repetition_penalty")
+                top_k = kwargs.get("top_k")
+                use_cache = kwargs.get("use_cache", True)
+                max_new = kwargs.get("max_new_tokens")
+                min_new = int(kwargs.get("min_new_tokens", 0) or 0)
+                eos_raw = kwargs.get("eos_token_id", getattr(self.generation_config, "eos_token_id", None))
+                can_fast = (
+                    isinstance(input_ids, torch.Tensor)
+                    and input_ids.ndim == 2
+                    and input_ids.device.type == "cuda"
+                    and use_cache is not False
+                    and num_beams == 1
+                    and num_return == 1
+                    and (rep_pen is None or float(rep_pen) == 1.0)
+                    and (top_k is None or int(top_k) == 0)
+                    and max_new is not None
+                    and int(max_new) >= 1
+                    and int(input_ids.shape[1]) + int(max_new) <= engine.max_seq_len
+                    and not kwargs.get("return_dict_in_generate", False)
+                    and not kwargs.get("output_scores", False)
+                    and not kwargs.get("output_logits", False)
+                    and not any(kwargs.get(k) is not None for k in unsupported_keys)
+                    and not (min_new > 0 and eos_raw is not None)
+                )
+                if can_fast:
+                    do_sample = bool(kwargs.get("do_sample", False))
+                    temperature = float(kwargs.get("temperature", 1.0)) if do_sample else 0.0
+                    top_p = float(kwargs.get("top_p", 1.0)) if do_sample else 1.0
+                    if isinstance(eos_raw, int):
+                        eos_ids: list[int] | None = [eos_raw]
+                    elif isinstance(eos_raw, (list, tuple)):
+                        eos_ids = [int(v) for v in eos_raw if isinstance(v, int)]
+                    else:
+                        eos_ids = None
+                    pad_id = kwargs.get("pad_token_id", getattr(self.config, "pad_token_id", 0))
+                    pad_id = 0 if pad_id is None else int(pad_id)
+                    attn_mask = kwargs.get("attention_mask")
+                    if attn_mask is not None and attn_mask.shape[0] == 1:
+                        # Single sequence: if unpadded (all ones), drop mask for fast CUDNN causal SDPA
+                        if bool(attn_mask.all().item()):
+                            attn_mask = None
+                    full_ids, _, _ = engine.generate_tokens(
+                        input_ids,
+                        attention_mask=attn_mask,
+                        max_new_tokens=int(max_new),
+                        temperature=temperature,
+                        top_p=top_p,
+                        eos_token_ids=eos_ids,
+                        pad_token_id=pad_id,
+                    )
+                    return full_ids
+            finally:
+                with cond:
+                    self._fast_inference_inflight = max(0, int(getattr(self, "_fast_inference_inflight", 1)) - 1)
+                    if self._fast_inference_inflight == 0:
+                        cond.notify_all()
         return super().generate(*args, **kwargs)
 
 

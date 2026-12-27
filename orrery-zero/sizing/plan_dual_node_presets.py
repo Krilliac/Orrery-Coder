@@ -487,11 +487,26 @@ def verify_dense_gqa_growth_preservation(
 
     if isinstance(tolerance, bool) or not math.isfinite(float(tolerance)) or float(tolerance) <= 0.0:
         raise ValueError(f"tolerance must be finite and > 0, got {tolerance!r}")
-    root_real = os.path.realpath(str(allowed_root) if allowed_root is not None else os.getcwd())
+    if allowed_root is not None:
+        raw_root_s = str(allowed_root)
+        if "\x00" in raw_root_s:
+            raise ValueError(f"Unsafe NUL byte in allowed_root: {allowed_root!r}")
+        cand_root = Path(os.path.abspath(raw_root_s))
+        for comp in (*reversed(cand_root.parents), cand_root):
+            comp_s = str(comp)
+            if os.path.lexists(comp_s):
+                st_c = os.lstat(comp_s)
+                if stat.S_ISLNK(st_c.st_mode) or (int(getattr(st_c, "st_file_attributes", 0) or 0) & _REPARSE_FLAG):
+                    raise ValueError(f"Refusing symlink/reparse in allowed_root: {comp_s}")
+        root_real = os.path.realpath(str(cand_root))
+        if not os.path.isdir(root_real):
+            raise ValueError(f"allowed_root must be an existing directory: {allowed_root}")
+    else:
+        root_real = os.path.realpath(os.getcwd())
     root_pfx = root_real if root_real.endswith(os.sep) else (root_real + os.sep)
     root_nc = os.path.normcase(root_real)
     root_pfx_nc = os.path.normcase(root_pfx)
-    tmp_dir_arg: str | None = None
+    tmp_dir_arg: str | None = root_real if allowed_root is not None else None
     if tmp_base_dir is not None:
         tmp_real = os.path.realpath(
             _assert_no_link_or_reparse_chain(Path(tmp_base_dir), label="tmp_dir", allowed_root=root_real)

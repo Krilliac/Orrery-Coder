@@ -282,6 +282,196 @@ def iter_line_rule_removals(raw_path: Path, threshold: float = LINE_RULE_THRESHO
             yield text, nbytes
 
 
+_MAX_MANIFEST_BYTES = 16 * 1024 * 1024
+_REPARSE_FLAG = int(getattr(os, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400))
+
+
+def _validate_safe_segment(value: str, *, label: str) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or value in (".", "..")
+        or any(ch in value for ch in ("/", "\\", ":", "\x00"))
+    ):
+        raise AuditError(f"Unsafe {label}: {value!r}")
+    return value
+
+
+def _confine_and_read_bytes(path: Path, *, root_real: str, max_bytes: int, label: str) -> tuple[bytes, str]:
+    import hashlib as _h
+    import stat as _stat
+
+    root_pfx = root_real if root_real.endswith(os.sep) else (root_real + os.sep)
+    cand_abs = os.path.abspath(str(path))
+    if os.path.normcase(cand_abs) != os.path.normcase(root_real) and not os.path.normcase(cand_abs).startswith(os.path.normcase(root_pfx)):
+        raise ValueError(f"{label} escapes allowed_root {root_real}: {path}")
+    cand_real = os.path.realpath(cand_abs)
+    if (cand_real != root_real and not cand_real.startswith(root_pfx)) or not os.path.normcase(cand_real).startswith(os.path.normcase(root_pfx)):
+        raise ValueError(f"{label} resolves outside allowed_root {root_real}: {path}")
+    st_l = os.lstat(cand_real)
+    if _stat.S_ISLNK(st_l.st_mode) or (int(getattr(st_l, "st_file_attributes", 0) or 0) & _REPARSE_FLAG):
+        raise ValueError(f"Refusing symlink/reparse {label}: {path}")
+    if not _stat.S_ISREG(st_l.st_mode):
+        raise ValueError(f"{label} must be a regular file: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(cand_real, flags)
+    try:
+        st_f = os.fstat(fd)
+        if not _stat.S_ISREG(st_f.st_mode) or (st_f.st_dev, st_f.st_ino, st_f.st_size) != (
+            st_l.st_dev, st_l.st_ino, st_l.st_size
+        ):
+            raise ValueError(f"{label} changed during open: {path}")
+        if int(st_f.st_size) > max_bytes:
+            raise AuditError(f"{label} ({st_f.st_size} bytes) exceeds cap ({max_bytes})")
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            data = fh.read(max_bytes + 1)
+        if len(data) > max_bytes or len(data) != int(st_f.st_size):
+            raise AuditError(f"{label} changed or exceeded cap during read: {path}")
+    finally:
+        os.close(fd)
+    return data, _h.sha256(data).hexdigest()
+
+
+def count_line_rule_removals(
+    raw_path: Path,
+    *,
+    threshold: float = LINE_RULE_THRESHOLD,
+    max_bytes: Optional[int] = None,
+    allowed_root: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Stream ``iter_line_rule_removals`` in order, summing removed doc counts and UTF-8 bytes while discarding text."""
+    import hashlib as _h
+    import stat as _stat
+
+    p = Path(raw_path)
+    root_real = os.path.realpath(str(allowed_root) if allowed_root is not None else str(p.parent))
+    root_pfx = root_real if root_real.endswith(os.sep) else (root_real + os.sep)
+    p_real = os.path.realpath(os.path.abspath(str(p)))
+    if not p_real.startswith(root_pfx) or not os.path.normcase(p_real).startswith(os.path.normcase(root_pfx)):
+        raise ValueError(f"raw file resolves outside allowed_root {root_real}: {p}")
+    st_l = os.lstat(p_real)
+    if _stat.S_ISLNK(st_l.st_mode) or (int(getattr(st_l, "st_file_attributes", 0) or 0) & _REPARSE_FLAG):
+        raise ValueError(f"Refusing symlink/reparse raw file: {p}")
+    if not _stat.S_ISREG(st_l.st_mode):
+        raise ValueError(f"raw file must be a regular file: {p}")
+    file_size = int(st_l.st_size)
+    if max_bytes is not None and file_size > max_bytes:
+        raise AuditError(f"raw file {p} ({file_size} bytes) exceeds cap ({max_bytes})")
+    sha = _h.sha256()
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(p_real, flags)
+    try:
+        st_f = os.fstat(fd)
+        if not _stat.S_ISREG(st_f.st_mode) or (st_f.st_dev, st_f.st_ino, st_f.st_size) != (
+            st_l.st_dev, st_l.st_ino, st_l.st_size
+        ):
+            raise ValueError(f"raw file changed during open: {p}")
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                sha.update(chunk)
+    finally:
+        os.close(fd)
+    removed_docs = 0
+    removed_bytes = 0
+    for text, nbytes in iter_line_rule_removals(Path(p_real), threshold):
+        removed_docs += 1
+        removed_bytes += int(nbytes)
+        del text
+    return {
+        "removed_docs": removed_docs,
+        "removed_bytes": removed_bytes,
+        "threshold": float(threshold),
+        "source_bytes": file_size,
+        "source_sha256": sha.hexdigest(),
+    }
+
+
+def run_removal_counts_only(args: argparse.Namespace) -> dict[str, Any]:
+    """Bounded removal-count-only audit using an approved manifest or explicit ``--raw-dir`` files."""
+    t0 = time.time()
+    threshold = float(args.line_rule_threshold)
+    max_files = int(args.max_files)
+    max_total_bytes = int(args.max_bytes)
+    entries: list[tuple[str, Path]] = []
+    manifest_sha: Optional[str] = None
+    explicit_root = getattr(args, "allowed_root", None)
+    if args.manifest:
+        m_path = Path(args.manifest)
+        root_real = os.path.realpath(str(explicit_root) if explicit_root else str(m_path.parent))
+        m_raw, manifest_sha = _confine_and_read_bytes(
+            m_path, root_real=root_real, max_bytes=_MAX_MANIFEST_BYTES, label="removal-counts manifest"
+        )
+        manifest = json.loads(m_raw.decode("utf-8"))
+        if not isinstance(manifest, dict):
+            raise AuditError("removal-counts manifest must be a JSON object")
+        if "line_rule_threshold" in manifest:
+            threshold = float(manifest["line_rule_threshold"])
+        if "max_files" in manifest:
+            max_files = min(max_files, int(manifest["max_files"]))
+        if "max_bytes" in manifest:
+            max_total_bytes = min(max_total_bytes, int(manifest["max_bytes"]))
+        files_list = manifest.get("files")
+        if not isinstance(files_list, list):
+            raise AuditError("removal-counts manifest missing 'files' list")
+        base_dir = Path(os.path.realpath(str(m_path.parent)))
+        for item in files_list:
+            if not isinstance(item, dict) or not isinstance(item.get("lang"), str) or not isinstance(item.get("path"), str):
+                raise AuditError("removal-counts manifest file entry requires string 'lang' and 'path'")
+            lang_name = _validate_safe_segment(item["lang"], label="manifest language")
+            fp = Path(item["path"])
+            if not fp.is_absolute():
+                fp = base_dir / fp
+            entries.append((lang_name, fp))
+    else:
+        raw_dir = Path(args.raw_dir)
+        root_real = os.path.realpath(str(explicit_root) if explicit_root else str(raw_dir))
+        root_pfx = root_real if root_real.endswith(os.sep) else (root_real + os.sep)
+        raw_dir_real = os.path.realpath(str(raw_dir))
+        if (raw_dir_real != root_real and not raw_dir_real.startswith(root_pfx)) or (
+            os.path.normcase(raw_dir_real) != os.path.normcase(root_real)
+            and not os.path.normcase(raw_dir_real).startswith(os.path.normcase(root_pfx))
+        ):
+            raise ValueError(f"--raw-dir resolves outside allowed_root {root_real}: {args.raw_dir}")
+        langs = sorted(args.langs or [p.stem for p in Path(raw_dir_real).glob("*.jsonl")])
+        for lang in langs:
+            lang_name = _validate_safe_segment(lang, label="language")
+            entries.append((lang_name, Path(raw_dir_real) / f"{lang_name}.jsonl"))
+    if len(entries) > max_files:
+        raise AuditError(f"input file count ({len(entries)}) exceeds cap ({max_files})")
+    per_lang: dict[str, dict[str, Any]] = {}
+    total_source_bytes = 0
+    for lang, fp in entries:
+        remaining = max_total_bytes - total_source_bytes
+        if remaining < 0:
+            raise AuditError(f"total input bytes exceed cap ({max_total_bytes})")
+        res = count_line_rule_removals(
+            fp, threshold=threshold, max_bytes=remaining, allowed_root=Path(root_real)
+        )
+        total_source_bytes += res["source_bytes"]
+        if lang in per_lang:
+            prev = per_lang[lang]
+            prev["removed_docs"] += res["removed_docs"]
+            prev["removed_bytes"] += res["removed_bytes"]
+            prev["source_bytes"] += res["source_bytes"]
+            prev["file_count"] = int(prev.get("file_count", 1)) + 1
+            prev.setdefault("source_sha256s", [prev["source_sha256"]]).append(res["source_sha256"])
+        else:
+            per_lang[lang] = dict(res, file_count=1)
+    return {
+        "mode": "removal_counts_only",
+        "line_rule_threshold": threshold,
+        "manifest_sha256": manifest_sha,
+        "total_source_bytes": total_source_bytes,
+        "total_removed_docs": sum(v["removed_docs"] for v in per_lang.values()),
+        "total_removed_bytes": sum(v["removed_bytes"] for v in per_lang.values()),
+        "per_language": per_lang,
+        "wall_seconds": time.time() - t0,
+    }
+
+
 def replay_partner_stats(raw_path: Path, hasher: MinHasher, threshold: float = DEFAULT_THRESHOLD) -> dict[str, Any]:
     """(b) against the replay's own kept set: signatures of kept docs form the index, removed docs are looked up in it."""
     kept: list[np.ndarray] = []
@@ -494,7 +684,52 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--removal-langs", nargs="*", default=None,
                     help="default: every language with a raw file in full mode, DEFAULT_REMOVAL_LANGS when sampling")
     ap.add_argument("--tag", default=None, help="report file stem (default report-sample / report-full)")
+    ap.add_argument(
+        "--removal-counts-only",
+        action="store_true",
+        help="stream iter_line_rule_removals in order, emit per-language doc/byte totals, and discard text immediately",
+    )
+    ap.add_argument("--manifest", default=None, help="approved JSON manifest for --removal-counts-only")
+    ap.add_argument("--allowed-root", default=None, help="Optional root confinement directory for --removal-counts-only")
+    ap.add_argument("--line-rule-threshold", type=float, default=LINE_RULE_THRESHOLD)
+    ap.add_argument("--max-files", type=int, default=256)
+    ap.add_argument("--max-bytes", type=int, default=512 * 1024 * 1024)
     args = ap.parse_args(argv)
+    if args.removal_counts_only:
+        if not args.manifest and not args.raw_dir:
+            ap.error("--removal-counts-only requires --manifest or --raw-dir")
+        if not args.out:
+            ap.error("--out is required")
+        if args.max_files < 1 or args.max_bytes < 1:
+            ap.error("--max-files and --max-bytes must be >= 1")
+        report = run_removal_counts_only(args)
+        stem = _validate_safe_segment(args.tag or "report-removal-counts", label="--tag")
+        import stat as _stat
+
+        out_root_real = os.path.realpath(str(args.out))
+        ar_real = os.path.realpath(str(args.allowed_root) if args.allowed_root else out_root_real)
+        ar_pfx = ar_real if ar_real.endswith(os.sep) else (ar_real + os.sep)
+        if (out_root_real != ar_real and not out_root_real.startswith(ar_pfx)) or (
+            os.path.normcase(out_root_real) != os.path.normcase(ar_real)
+            and not os.path.normcase(out_root_real).startswith(os.path.normcase(ar_pfx))
+        ):
+            raise ValueError(f"--out resolves outside --allowed-root {ar_real}: {args.out}")
+        out_root_pfx = out_root_real if out_root_real.endswith(os.sep) else (out_root_real + os.sep)
+        out_file_real = os.path.realpath(os.path.join(out_root_real, f"{stem}.json"))
+        if (
+            not out_file_real.startswith(ar_pfx)
+            or not out_file_real.startswith(out_root_pfx)
+            or not os.path.normcase(out_file_real).startswith(os.path.normcase(ar_pfx))
+        ):
+            raise ValueError(f"Output report resolves outside {ar_real}: {stem}")
+        if os.path.lexists(out_file_real):
+            st_o = os.lstat(out_file_real)
+            if _stat.S_ISLNK(st_o.st_mode) or (int(getattr(st_o, "st_file_attributes", 0) or 0) & _REPARSE_FLAG):
+                raise ValueError(f"Refusing symlink/reparse output report path: {out_file_real}")
+        os.makedirs(out_root_real, exist_ok=True)
+        Path(out_file_real).write_text(json.dumps(report, indent=2, sort_keys=True), encoding="utf-8")
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
     for flag, val in (("--split-dir", args.split_dir), ("--raw-dir", args.raw_dir),
                       ("--shard-manifest", args.shard_manifest), ("--out", args.out)):
         if not val:

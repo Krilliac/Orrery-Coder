@@ -132,6 +132,112 @@ def document_languages(flat: Any, doc_start_id: int, decode: Callable[[list[int]
     return [UNATTRIBUTED if h is None else language_of_path(h) for h in document_headers(flat, doc_start_id, decode)]
 
 
+def preflight_language_coverage(
+    token_segments: Sequence[Any],
+    doc_start_id: int,
+    decode: Callable[[list[int]], str],
+    *,
+    max_documents: int = 100_000,
+    max_tokens: int = 2_000_000,
+) -> dict[str, Any]:
+    """Aggregate language coverage preflight using ``document_languages`` with boundary carry-over.
+
+    Never emits decoded file paths or document contents. Headers split across segment boundaries
+    are buffered (at most ``MAX_PATH_TOKENS + 1`` tokens) and classified once when complete.
+    """
+    import torch
+
+    if isinstance(max_documents, bool) or not isinstance(max_documents, int) or max_documents < 1:
+        raise ValueError(f"max_documents must be a positive int, got {max_documents!r}")
+    if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1:
+        raise ValueError(f"max_tokens must be a positive int, got {max_tokens!r}")
+
+    counts: dict[str, int] = {}
+    carry: list[int] = []
+    tokens_seen = 0
+    docs_seen = 0
+    truncated_tokens = False
+    truncated_docs = False
+
+    def _record_languages(langs: list[str]) -> bool:
+        nonlocal docs_seen, truncated_docs
+        for lang in langs:
+            if docs_seen >= max_documents:
+                truncated_docs = True
+                return False
+            counts[lang] = counts.get(lang, 0) + 1
+            docs_seen += 1
+        return True
+
+    def _flush_carry(final: bool = False) -> bool:
+        if not carry:
+            return True
+        if not final:
+            return True
+        buf_t = torch.tensor(carry, dtype=torch.int64)
+        carry.clear()
+        return _record_languages(document_languages(buf_t, doc_start_id, decode))
+
+    for seg in token_segments:
+        if truncated_tokens or truncated_docs:
+            break
+        if isinstance(seg, torch.Tensor):
+            raw_list = seg.detach().cpu().reshape(-1).to(torch.int64).tolist()
+        else:
+            raw_list = [int(x) for x in seg]
+        if not raw_list:
+            continue
+        remaining_tok = max_tokens - tokens_seen
+        if len(raw_list) > remaining_tok:
+            raw_list = raw_list[:remaining_tok]
+            truncated_tokens = True
+        tokens_seen += len(raw_list)
+
+        combined = carry + raw_list
+        carry.clear()
+        start_positions = [i for i, tok in enumerate(combined) if tok == doc_start_id]
+        if not start_positions:
+            continue
+        # If the final document header might still be incomplete at this segment boundary,
+        # carry it forward so it is classified once when the next segment arrives.
+        last_start = start_positions[-1]
+        tail_after_last = combined[last_start + 1 :]
+        if (
+            not truncated_tokens
+            and len(tail_after_last) < MAX_PATH_TOKENS
+            and "\n" not in decode(tail_after_last)
+        ):
+            complete_part = combined[:last_start]
+            carry.extend(combined[last_start : last_start + 1 + MAX_PATH_TOKENS])
+        else:
+            complete_part = combined
+        if complete_part:
+            if not _record_languages(document_languages(torch.tensor(complete_part, dtype=torch.int64), doc_start_id, decode)):
+                carry.clear()
+                break
+
+    if not truncated_docs and carry:
+        _flush_carry(final=True)
+
+    unattributed = counts.get(UNATTRIBUTED, 0)
+    other = counts.get(OTHER, 0)
+    named = docs_seen - unattributed - other
+    return {
+        "schema": "orrery-lang-coverage-preflight-v1",
+        "doc_start_id": int(doc_start_id),
+        "tokens_scanned": tokens_seen,
+        "documents_scanned": docs_seen,
+        "named_language_docs": named,
+        "other_docs": other,
+        "unattributed_docs": unattributed,
+        "language_counts": {k: counts[k] for k in sorted(counts)},
+        "truncated_tokens": truncated_tokens,
+        "truncated_documents": truncated_docs,
+        "max_tokens": max_tokens,
+        "max_documents": max_documents,
+    }
+
+
 # ----------------------------------------------------------------------------- families
 @dataclass(frozen=True)
 class FamilyParams:
@@ -765,15 +871,23 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--top-docs", type=int, default=10, help="per checkpoint: bpb of the N largest documents")
     ap.add_argument("--verify-trainer", action="store_true", help="also run evaluate_val and record the difference")
     ap.add_argument("--composition-only", action="store_true", help="no model: report the val set's language composition")
+    ap.add_argument(
+        "--preflight-language-coverage",
+        action="store_true",
+        help="no model: bounded aggregate language-coverage preflight via document_languages (no paths or bodies emitted)",
+    )
+    ap.add_argument("--preflight-max-docs", type=int, default=100_000, help="document cap for --preflight-language-coverage")
+    ap.add_argument("--preflight-max-tokens", type=int, default=2_000_000, help="token cap for --preflight-language-coverage")
     ap.add_argument("--threads", type=int, default=4)
+    ap.add_argument("--allowed-root", default=None, help="Optional root confinement directory for --out")
     ap.add_argument("--out", default=None, help="write the JSON here (also printed to stdout when absent)")
     return ap
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     ns = _build_parser().parse_args(argv)
-    if not ns.composition_only and not (ns.checkpoint or ns.average):
-        print("give at least one --checkpoint / --average (or --composition-only)", file=sys.stderr)
+    if not ns.preflight_language_coverage and not ns.composition_only and not (ns.checkpoint or ns.average):
+        print("give at least one --checkpoint / --average (or --composition-only / --preflight-language-coverage)", file=sys.stderr)
         return 2
     import torch
 
@@ -801,6 +915,52 @@ def main(argv: Sequence[str] | None = None) -> int:
     if int(byte_table.numel()) <= max_id:
         byte_table = torch.cat([byte_table, torch.zeros(max_id + 1 - int(byte_table.numel()), dtype=byte_table.dtype)])
     start_id = resolve_doc_start_id(tokenizer, batches, ns.doc_start_id)
+    if ns.preflight_language_coverage:
+        preflight = preflight_language_coverage(
+            batches,
+            start_id,
+            lambda ids: tokenizer.decode(ids, skip_special_tokens=False),
+            max_documents=ns.preflight_max_docs,
+            max_tokens=ns.preflight_max_tokens,
+        )
+        text = json.dumps(preflight, indent=2, sort_keys=True) + "\n"
+        if ns.out:
+            import os as _os
+            import stat as _stat
+
+            out_abs = _os.path.abspath(str(ns.out))
+            root_real = _os.path.realpath(str(ns.allowed_root) if ns.allowed_root else _os.path.dirname(out_abs))
+            root_pfx = root_real if root_real.endswith(_os.sep) else (root_real + _os.sep)
+            out_real = _os.path.realpath(out_abs)
+            if not out_real.startswith(root_pfx) or not _os.path.normcase(out_real).startswith(_os.path.normcase(root_pfx)):
+                raise ValueError(f"--out resolves outside allowed root {root_real}: {ns.out}")
+            if _os.path.lexists(out_real):
+                st_o = _os.lstat(out_real)
+                if _stat.S_ISLNK(st_o.st_mode) or (int(getattr(st_o, "st_file_attributes", 0) or 0) & 0x0400):
+                    raise ValueError(f"Refusing symlink/reparse --out path: {ns.out}")
+            out_parent = _os.path.realpath(_os.path.dirname(out_real))
+            if out_parent != root_real and not out_parent.startswith(root_pfx):
+                raise ValueError(f"--out parent resolves outside allowed root {root_real}: {out_parent}")
+            _os.makedirs(out_parent, exist_ok=True)
+            tfd, tmp_p = tempfile.mkstemp(prefix=".eval_lang_", suffix=".tmp", dir=out_parent)
+            try:
+                with _os.fdopen(tfd, "w", encoding="utf-8") as tfh:
+                    tfh.write(text)
+                    tfh.flush()
+                    _os.fsync(tfh.fileno())
+                tmp_real = _os.path.realpath(tmp_p)
+                if not tmp_real.startswith(root_pfx) or not _os.path.normcase(tmp_real).startswith(_os.path.normcase(root_pfx)):
+                    raise ValueError(f"Temp output escapes {root_real}")
+                _os.replace(tmp_real, out_real)
+            finally:
+                if _os.path.exists(tmp_p):
+                    try:
+                        _os.unlink(tmp_p)
+                    except OSError:
+                        pass
+        else:
+            print(text)
+        return 0 if preflight["named_language_docs"] > 0 else 2
     vocab = tokenizer.get_vocab()
     hex_id = vocab.get(ns.hex_token)
     attr = build_attribution(

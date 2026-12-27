@@ -1,0 +1,1326 @@
+"""Turnkey zero-mmap `.cplm.safetensors` companion builder and verifier (Wave-24 lane08).
+
+Builds or loads an OCSR14 (`rans_v1` `U8` tensor) lexical archive (+ optional `OCZ1` delta-zlib
+verification), reads row-streaming NPY or DEFLATE NPZ base-head summaries under a strict 64 MiB
+expansion budget, fits `contextual_richgate_10f_noc3_v1` (112 B) + optional
+`contextual_richgate_12f_decl_v1` (160 B) + `cplm_tree2_draft_gate_2x16_v1` (128 B) + optional
+`cplm_tree2_budget_controller_v1` (96 B), verifies full-file SHA-256 and header/receipt round-trip
+with zero `mmap`, and atomically publishes `.cplm.safetensors` via `os.replace`.
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import base64
+import hashlib
+import json
+import math
+import os
+import stat
+import struct
+import tempfile
+import zipfile
+import zlib
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
+from typing import Any, Iterator, Mapping, Sequence
+
+import numpy as np
+
+from orrery.cplm_lexical import (
+    CONTEXTUAL_RICHGATE_10F_NOC3_SCHEMA,
+    CONTEXTUAL_RICHGATE_12F_DECL_SCHEMA,
+    MAX_ACTIVATION_ENVELOPE_BYTES,
+    TREE2_BUDGET_PARAM_BYTES,
+    TREE2_BUDGET_SCHEMA,
+    TREE2_DRAFT_GATE_SCHEMA,
+    TREE2_DRAFT_PARAM_BYTES,
+    _assert_no_symlink_or_reparse_chain,
+    _validate_strict_zip_bytes,
+    build_cplm_lex_activation_envelope,
+    decode_mkn_u16,
+    decode_ocsr14_rans,
+    encode_mkn_u16,
+    encode_ocsr14_rans,
+    extract_tree2_draft_16f,
+    fit_contextual_richgate_10f_noc3,
+    fit_tree2_budget_controller,
+    fit_tree2_draft_gate,
+    ocsr14_validate_arrays,
+    score_tree2_routed_draft,
+    canonical_subword_stem,
+    validate_richgate_10f_noc3_receipt,
+    validate_richgate_12f_decl_receipt,
+    validate_tree2_budget_controller_receipt,
+    validate_tree2_draft_gate_receipt,
+)
+
+MIB = 1 << 20
+MAX_FILE_BYTES = 64 * MIB
+MAX_EXPANSION_BYTES = 64 * MIB
+MAX_HEADER_BYTES = 1 * MIB
+READ_CHUNK_BYTES = 1 * MIB
+MAX_SUMMARY_ROWS = 8192
+MAX_BUILD_TOKENS = 200_000
+ARCHIVE_TENSOR_NAME = "cplm_head.lex_rans_v1_blob"
+ACTIVATION_META_KEY = "orrery_cplm_lex_receipt_json"
+DRAFT_META_KEY = "orrery_cplm_tree2_draft_receipt_json"
+BUDGET_META_KEY = "orrery_cplm_tree2_budget_receipt_json"
+DECL_META_KEY = "orrery_cplm_contextual_richgate_12f_decl_json"
+SUMMARY_NPZ_FIELDS: tuple[str, ...] = (
+    "row_token_index",
+    "log_z",
+    "target_logit",
+    "novel_entropy",
+    "unseen_mass",
+    "top_ids",
+    "top_logits",
+)
+_ST_DTYPES: dict[str, int] = {
+    "U8": 1, "I8": 1, "BOOL": 1,
+    "I16": 2, "U16": 2, "F16": 2, "BF16": 2,
+    "F32": 4, "I32": 4, "U32": 4,
+    "F64": 8, "I64": 8, "U64": 8,
+}
+_NPY_STRUCT_CODE: dict[str, str] = {
+    "<f4": "f", "<f8": "d", "<i4": "i", "<i8": "q",
+    "<u2": "H", "<u4": "I", "<u8": "Q",
+}
+_REPARSE_FLAG = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400))
+_READ_FLAGS = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+
+
+def _canonical_bytes(doc: Any) -> bytes:
+    return json.dumps(doc, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def _sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _check_sha256_hex(expected: str, *, label: str = "sha256") -> str:
+    if (
+        not isinstance(expected, str)
+        or len(expected) != 64
+        or any(ch not in "0123456789abcdef" for ch in expected)
+    ):
+        raise ValueError(f"{label} must be lowercase 64-hex SHA-256, got {expected!r}")
+    return expected
+
+
+def _f32_exact(value: float) -> float:
+    v = float(value)
+    if not math.isfinite(v):
+        raise ValueError(f"Non-finite float32 parameter: {value!r}")
+    try:
+        out = float(struct.unpack("<f", struct.pack("<f", v))[0])
+    except OverflowError as exc:
+        raise ValueError(f"Float32 overflow: {value!r}") from exc
+    if not math.isfinite(out) or (v != 0.0 and out == 0.0):
+        raise ValueError(f"Float32 overflow or nonzero underflow: {value!r}")
+    return out if out != 0.0 else 0.0
+
+
+def _resolve_root_dir(allowed_root: Path | str, *, label: str = "allowed_root") -> tuple[str, str, str, str]:
+    raw_root = str(allowed_root)
+    if "\x00" in raw_root:
+        raise ValueError(f"NUL byte in {label}: {allowed_root!r}")
+    cand = Path(os.path.abspath(raw_root))
+    for comp in (*reversed(cand.parents), cand):
+        comp_s = str(comp)
+        if os.path.lexists(comp_s):
+            st_c = os.lstat(comp_s)
+            if stat.S_ISLNK(st_c.st_mode) or (int(getattr(st_c, "st_file_attributes", 0) or 0) & _REPARSE_FLAG):
+                raise ValueError(f"Refusing symlink/reparse in {label}: {comp_s}")
+    root_real = os.path.realpath(str(cand))
+    if not os.path.isdir(root_real):
+        raise ValueError(f"{label} must be an existing directory: {allowed_root}")
+    root_pfx = root_real if root_real.endswith(os.sep) else (root_real + os.sep)
+    return root_real, root_pfx, os.path.normcase(root_real), os.path.normcase(root_pfx)
+
+
+def _confine_path(path: Path | str, *, allowed_root: Path | str | None, label: str, allow_missing: bool = False) -> str:
+    p = Path(path)
+    if "\x00" in str(p):
+        raise ValueError(f"NUL byte in {label}: {p!r}")
+    if allowed_root is not None:
+        root_real, root_pfx, root_nc, root_pfx_nc = _resolve_root_dir(allowed_root, label="allowed_root")
+        cand_abs = os.path.abspath(str(p))
+        cand_abs_nc = os.path.normcase(cand_abs)
+        if cand_abs_nc != root_nc and not cand_abs_nc.startswith(root_pfx_nc):
+            raise ValueError(f"{label} escapes allowed_root {root_real}: {p}")
+        _assert_no_symlink_or_reparse_chain(p, label=label, allowed_root=root_real)
+        cand_real = os.path.realpath(cand_abs)
+        if (
+            (cand_real != root_real and not cand_real.startswith(root_pfx))
+            or (os.path.normcase(cand_real) != root_nc and not os.path.normcase(cand_real).startswith(root_pfx_nc))
+        ):
+            raise ValueError(f"{label} resolves outside allowed_root {root_real}: {p}")
+    else:
+        _assert_no_symlink_or_reparse_chain(p, label=label)
+        cand_real = os.path.realpath(str(p))
+    if not allow_missing and not os.path.lexists(cand_real):
+        raise FileNotFoundError(f"Missing {label}: {p}")
+    if os.path.lexists(cand_real):
+        st_l = os.lstat(cand_real)
+        if stat.S_ISLNK(st_l.st_mode) or (int(getattr(st_l, "st_file_attributes", 0) or 0) & _REPARSE_FLAG):
+            raise ValueError(f"Refusing symlink/reparse {label}: {p}")
+        if not stat.S_ISREG(st_l.st_mode):
+            raise ValueError(f"{label} must be a regular file: {p}")
+    return cand_real
+
+
+@contextmanager
+def _open_bounded_fd(
+    path: Path | str,
+    *,
+    allowed_root: Path | str | None = None,
+    cap_bytes: int = MAX_FILE_BYTES,
+    label: str = "input",
+) -> Iterator[tuple[int, int]]:
+    p = Path(path)
+    if "\x00" in str(p):
+        raise ValueError(f"NUL byte in {label}: {p!r}")
+    eff_root = allowed_root if allowed_root is not None else os.path.dirname(os.path.realpath(str(p)))
+    root_real, root_pfx, root_nc, root_pfx_nc = _resolve_root_dir(eff_root, label="allowed_root")
+    cand_abs = os.path.abspath(str(p))
+    cand_abs_nc = os.path.normcase(cand_abs)
+    if cand_abs_nc != root_nc and not cand_abs_nc.startswith(root_pfx_nc):
+        raise ValueError(f"{label} escapes allowed_root {root_real}: {p}")
+    _assert_no_symlink_or_reparse_chain(p, label=label, allowed_root=root_real)
+    resolved = os.path.realpath(cand_abs)
+    if (
+        (resolved != root_real and not resolved.startswith(root_pfx))
+        or (os.path.normcase(resolved) != root_nc and not os.path.normcase(resolved).startswith(root_pfx_nc))
+    ):
+        raise ValueError(f"{label} resolves outside allowed_root {root_real}: {p}")
+    if not os.path.lexists(resolved):
+        raise FileNotFoundError(f"Missing {label}: {p}")
+    st_before = os.lstat(resolved)
+    if stat.S_ISLNK(st_before.st_mode) or (int(getattr(st_before, "st_file_attributes", 0) or 0) & _REPARSE_FLAG):
+        raise ValueError(f"Refusing symlink/reparse {label}: {p}")
+    if not stat.S_ISREG(st_before.st_mode):
+        raise ValueError(f"{label} must be a regular file: {p}")
+    fd = os.open(resolved, _READ_FLAGS)
+    try:
+        st_open = os.fstat(fd)
+        if not stat.S_ISREG(st_open.st_mode) or (st_open.st_dev, st_open.st_ino, st_open.st_size) != (
+            st_before.st_dev, st_before.st_ino, st_before.st_size
+        ):
+            raise ValueError(f"{label} changed during open: {path}")
+        size = int(st_open.st_size)
+        if not (0 < size <= cap_bytes):
+            raise ValueError(f"{label} size {size} out of bounds (1..{cap_bytes}): {path}")
+        yield fd, size
+        st_after = os.fstat(fd)
+        if (st_after.st_dev, st_after.st_ino, st_after.st_size) != (
+            st_open.st_dev, st_open.st_ino, st_open.st_size
+        ):
+            raise ValueError(f"{label} changed during read: {path}")
+    finally:
+        os.close(fd)
+
+
+def _read_exact_fd(fd: int, count: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < count:
+        chunk = os.read(fd, min(READ_CHUNK_BYTES, count - len(buf)))
+        if not chunk:
+            raise ValueError("Truncated input read")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _hash_fd(fd: int, size: int) -> str:
+    os.lseek(fd, 0, os.SEEK_SET)
+    digest = hashlib.sha256()
+    remaining = size
+    while remaining > 0:
+        step = min(READ_CHUNK_BYTES, remaining)
+        chunk = _read_exact_fd(fd, step)
+        digest.update(chunk)
+        remaining -= len(chunk)
+    os.lseek(fd, 0, os.SEEK_SET)
+    return digest.hexdigest()
+
+
+def _read_verified_bytes(
+    path: Path | str,
+    expected_sha256: str | None = None,
+    *,
+    allowed_root: Path | str | None = None,
+    cap_bytes: int = MAX_FILE_BYTES,
+    label: str = "input",
+) -> bytes:
+    if expected_sha256 is not None:
+        _check_sha256_hex(expected_sha256, label=f"{label}_sha256")
+    with _open_bounded_fd(path, allowed_root=allowed_root, cap_bytes=cap_bytes, label=label) as (fd, size):
+        data = _read_exact_fd(fd, size)
+    if expected_sha256 is not None and _sha256_hex(data) != expected_sha256:
+        raise ValueError(f"{label} SHA-256 mismatch")
+    return data
+
+
+def _unique_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"Duplicate JSON key: {k!r}")
+        out[k] = v
+    return out
+
+
+def _strict_json_loads(raw: bytes | str) -> Any:
+    return json.loads(
+        raw,
+        object_pairs_hook=_unique_json_pairs,
+        parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"Non-finite JSON constant: {c}")),
+    )
+
+
+def _atomic_write_confined(
+    dest_path: Path | str,
+    parts: Sequence[bytes],
+    *,
+    allowed_root: Path | str | None = None,
+    before_replace: Any = None,
+    label: str = "output",
+) -> Any:
+    p = Path(dest_path)
+    if "\x00" in str(p):
+        raise ValueError(f"NUL byte in {label}: {p!r}")
+    eff_root = allowed_root if allowed_root is not None else os.path.dirname(os.path.realpath(str(p)))
+    root_real, root_pfx, root_nc, root_pfx_nc = _resolve_root_dir(eff_root, label="allowed_root")
+    dest_abs = os.path.abspath(str(p))
+    dest_abs_nc = os.path.normcase(dest_abs)
+    if dest_abs_nc != root_nc and not dest_abs_nc.startswith(root_pfx_nc):
+        raise ValueError(f"{label} escapes allowed_root {root_real}: {p}")
+    _assert_no_symlink_or_reparse_chain(p, label=label, allowed_root=root_real)
+    dest_real = os.path.realpath(dest_abs)
+    if (
+        (dest_real != root_real and not dest_real.startswith(root_pfx))
+        or (os.path.normcase(dest_real) != root_nc and not os.path.normcase(dest_real).startswith(root_pfx_nc))
+    ):
+        raise ValueError(f"{label} resolves outside allowed_root {root_real}: {p}")
+    if os.path.lexists(dest_real):
+        st_d = os.lstat(dest_real)
+        if stat.S_ISLNK(st_d.st_mode) or (int(getattr(st_d, "st_file_attributes", 0) or 0) & _REPARSE_FLAG):
+            raise ValueError(f"Refusing symlink/reparse {label}: {p}")
+        if not stat.S_ISREG(st_d.st_mode):
+            raise ValueError(f"{label} must be a regular file: {p}")
+    parent_dir = os.path.realpath(os.path.dirname(dest_real))
+    if (
+        (parent_dir != root_real and not parent_dir.startswith(root_pfx))
+        or (os.path.normcase(parent_dir) != root_nc and not os.path.normcase(parent_dir).startswith(root_pfx_nc))
+    ):
+        raise ValueError(f"{label} parent directory escapes allowed_root {root_real}: {parent_dir}")
+    os.makedirs(parent_dir, exist_ok=True)
+    tfd, tmp_path = tempfile.mkstemp(prefix=".cplm-turnkey-", suffix=".tmp", dir=parent_dir)
+    try:
+        try:
+            for part in parts:
+                mv = memoryview(part)
+                while mv:
+                    written = os.write(tfd, mv[:READ_CHUNK_BYTES])
+                    if written <= 0:
+                        raise OSError("Short atomic write")
+                    mv = mv[written:]
+            os.fsync(tfd)
+        finally:
+            os.close(tfd)
+        tmp_real = os.path.realpath(tmp_path)
+        if (
+            not tmp_real.startswith(root_pfx)
+            or not os.path.normcase(tmp_real).startswith(root_pfx_nc)
+        ):
+            raise ValueError(f"Staged temp file escapes allowed_root {root_real}: {tmp_real}")
+        res = before_replace(Path(tmp_real)) if before_replace is not None else None
+        if (
+            not dest_real.startswith(root_pfx)
+            or not os.path.normcase(dest_real).startswith(root_pfx_nc)
+        ):
+            raise ValueError(f"{label} resolves outside allowed_root {root_real}: {dest_real}")
+        os.replace(tmp_real, dest_real)
+        return res, dest_real
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _read_stream_exact(stream: Any, count: int) -> bytes:
+    buf = stream.read(count)
+    if len(buf) != count:
+        raise ValueError("Truncated array stream")
+    return buf
+
+
+class _NpyRowReader:
+    """Zero-mmap, row-streaming NPY v1/v2/v3 reader for C-order numeric matrices/vectors."""
+
+    def __init__(self, stream: Any, size: int) -> None:
+        self.stream = stream
+        if _read_stream_exact(stream, 6) != b"\x93NUMPY":
+            raise ValueError("Missing NPY magic")
+        ver = _read_stream_exact(stream, 2)
+        if ver not in (b"\x01\x00", b"\x02\x00", b"\x03\x00"):
+            raise ValueError(f"Unsupported NPY version: {ver!r}")
+        width = 2 if ver[0] == 1 else 4
+        hdr_len = int.from_bytes(_read_stream_exact(stream, width), "little")
+        if not (0 < hdr_len <= 4096):
+            raise ValueError(f"NPY header size out of bounds: {hdr_len}")
+        hdr = _read_stream_exact(stream, hdr_len)
+        if not hdr.endswith(b"\n"):
+            raise ValueError("Invalid NPY header terminator")
+        node = ast.parse(hdr.decode("utf-8").strip(), mode="eval").body
+        if not isinstance(node, ast.Dict):
+            raise ValueError("NPY header must be a dict literal")
+        spec = _unique_json_pairs(list(zip(map(ast.literal_eval, node.keys), map(ast.literal_eval, node.values))))
+        if set(spec) != {"descr", "fortran_order", "shape"} or spec["fortran_order"] is not False:
+            raise ValueError("NPY must be C-contiguous with exact keys (descr, fortran_order, shape)")
+        dtype = spec["descr"]
+        if not isinstance(dtype, str) or dtype not in _NPY_STRUCT_CODE:
+            raise ValueError(f"Unsupported NPY dtype: {dtype!r}")
+        shape = spec["shape"]
+        if (
+            not isinstance(shape, tuple)
+            or len(shape) not in (1, 2)
+            or any(type(v) is not int or not (0 < v <= MAX_BUILD_TOKENS) for v in shape)
+        ):
+            raise ValueError(f"Invalid NPY shape: {shape!r}")
+        self.shape = shape
+        self.itemsize = struct.calcsize("<" + _NPY_STRUCT_CODE[dtype])
+        cols = shape[1] if len(shape) == 2 else 1
+        self.row_bytes = self.itemsize * cols
+        self._unpack = struct.Struct("<" + _NPY_STRUCT_CODE[dtype] * cols).unpack
+        expected_total = 8 + width + hdr_len + shape[0] * self.row_bytes
+        if size != expected_total:
+            raise ValueError(f"NPY file size mismatch: got {size}, expected {expected_total}")
+
+    def read_row(self) -> tuple[Any, ...]:
+        return self._unpack(_read_stream_exact(self.stream, self.row_bytes))
+
+    def assert_eof(self) -> None:
+        if self.stream.read(1):
+            raise ValueError("Trailing bytes in NPY stream")
+
+
+def _validate_summary_row(
+    values: Sequence[float],
+    ids: Sequence[Any],
+    logits: Sequence[float],
+    *,
+    start: int,
+    tokens: Sequence[int],
+    vocab_size: int,
+    prev_pos: int,
+) -> tuple[int, float, float, float, float, tuple[int, ...], tuple[float, ...]]:
+    pos_raw, log_z, target_logit, entropy, unseen = values
+    pos = int(pos_raw)
+    if float(pos_raw) != float(pos) or not (max(prev_pos + 1, start + 1) <= pos < start + len(tokens)):
+        raise ValueError(f"Summary row index out of order or out of slice: {pos_raw}")
+    int_ids = tuple(int(x) for x in ids)
+    if not (2 <= len(int_ids) <= 64) or len(set(int_ids)) != len(int_ids):
+        raise ValueError("Invalid summary top-K token IDs")
+    if any(x < 0 or x >= vocab_size for x in int_ids):
+        raise ValueError("Summary top-K token ID outside vocabulary")
+    f_logits = tuple(float(v) for v in logits)
+    if not all(math.isfinite(v) for v in (*f_logits, log_z, target_logit, entropy, unseen)):
+        raise ValueError("Non-finite summary value")
+    if any((-f_logits[i], int_ids[i]) > (-f_logits[i + 1], int_ids[i + 1]) for i in range(len(int_ids) - 1)):
+        raise ValueError("Summary top-K ordering inconsistent")
+    if max(f_logits[0], target_logit) > log_z + 1e-6:
+        raise ValueError("Summary log_z inconsistent with logits")
+    y = int(tokens[pos - start])
+    if y in int_ids:
+        if abs(target_logit - f_logits[int_ids.index(y)]) > 1e-6:
+            raise ValueError("Summary target_logit disagrees with top-K entry")
+    elif target_logit > f_logits[-1] + 1e-6:
+        raise ValueError("Summary target_logit exceeds bottom top-K logit for out-of-shortlist token")
+    if not (0.0 <= unseen <= 1.0) or not (0.0 <= entropy <= math.log(vocab_size) + 1e-6):
+        raise ValueError("Summary unseen mass or entropy out of bounds")
+    return pos, float(log_z), float(target_logit), float(entropy), float(unseen), int_ids, f_logits
+
+
+def iter_base_summary_rows(
+    path: Path | str,
+    expected_sha256: str | None = None,
+    *,
+    start: int,
+    tokens: Sequence[int],
+    vocab_size: int,
+    row_limit: int = MAX_SUMMARY_ROWS,
+    allowed_root: Path | str | None = None,
+) -> Iterator[tuple[int, float, float, float, float, tuple[int, ...], tuple[float, ...]]]:
+    """Stream validated base-head summary rows from `.npy` or DEFLATE `.npz` (`<= 64 MiB` expansion budget)."""
+    if expected_sha256 is not None:
+        _check_sha256_hex(expected_sha256, label="summary_sha256")
+    if not (1 <= row_limit <= MAX_SUMMARY_ROWS):
+        raise ValueError(f"row_limit must be in [1, {MAX_SUMMARY_ROWS}]")
+    with ExitStack() as stack:
+        fd, size = stack.enter_context(
+            _open_bounded_fd(path, allowed_root=allowed_root, cap_bytes=MAX_FILE_BYTES, label="base summary")
+        )
+        if expected_sha256 is not None and _hash_fd(fd, size) != expected_sha256:
+            raise ValueError("base summary SHA-256 mismatch")
+        fh = stack.enter_context(os.fdopen(os.dup(fd), "rb"))
+        suffix = Path(path).suffix.lower()
+        prev_pos = start
+        if suffix == ".npy":
+            reader = _NpyRowReader(fh, size)
+            if len(reader.shape) != 2 or not (9 <= reader.shape[1] <= 133) or reader.shape[1] % 2 != 1:
+                raise ValueError("NPY summary must have shape (N, 5 + 2K) with K in [2, 64]")
+            n_rows, width = reader.shape
+            if n_rows > row_limit:
+                raise ValueError(f"Summary row count {n_rows} exceeds limit {row_limit}")
+            k = (width - 5) // 2
+            for _ in range(n_rows):
+                vals = reader.read_row()
+                row = _validate_summary_row(
+                    vals[:5], vals[5 : 5 + k], vals[5 + k :],
+                    start=start, tokens=tokens, vocab_size=vocab_size, prev_pos=prev_pos,
+                )
+                prev_pos = row[0]
+                yield row
+            reader.assert_eof()
+            return
+        if suffix != ".npz":
+            raise ValueError(f"Unsupported base summary suffix {suffix!r}; expected .npy or .npz")
+        import io as _io
+
+        fh.seek(0)
+        raw_npz = fh.read(MAX_FILE_BYTES + 1)
+        if len(raw_npz) > MAX_FILE_BYTES or len(raw_npz) != size:
+            raise ValueError("NPZ base summary exceeded cap or changed during read")
+        zf = stack.enter_context(zipfile.ZipFile(_io.BytesIO(raw_npz), "r"))
+        _validate_strict_zip_bytes(raw_npz, zf, label="base summary")
+        entries = zf.infolist()
+        if (
+            len(entries) != len(SUMMARY_NPZ_FIELDS)
+            or {e.filename for e in entries} != {f"{k}.npy" for k in SUMMARY_NPZ_FIELDS}
+            or sum(int(e.file_size) for e in entries) > MAX_EXPANSION_BYTES
+            or any(
+                (e.flag_bits & ~0x80E)
+                or e.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+                or e.file_size == 0
+                for e in entries
+            )
+        ):
+            raise ValueError("Invalid or over-budget NPZ base summary archive")
+
+        # Track actual decompressed bytes across all members <= MAX_EXPANSION_BYTES
+        class _BudgetedStream:
+            def __init__(self, inner: Any, counter: list[int]) -> None:
+                self._inner = inner
+                self._counter = counter
+
+            def read(self, n: int = -1) -> bytes:
+                chunk = self._inner.read(n)
+                self._counter[0] += len(chunk)
+                if self._counter[0] > MAX_EXPANSION_BYTES:
+                    raise ValueError(f"NPZ decompressed bytes exceed {MAX_EXPANSION_BYTES} B budget")
+                return chunk
+
+        expanded_bytes = [0]
+        cols = [
+            _NpyRowReader(
+                _BudgetedStream(stack.enter_context(zf.open(zf.getinfo(f"{name}.npy"), "r")), expanded_bytes),
+                int(zf.getinfo(f"{name}.npy").file_size),
+            )
+            for name in SUMMARY_NPZ_FIELDS
+        ]
+        n_rows = cols[0].shape[0]
+        if (
+            n_rows > row_limit
+            or any(c.shape != (n_rows,) for c in cols[:5])
+            or len(cols[5].shape) != 2
+            or cols[5].shape != cols[6].shape
+            or cols[5].shape[0] != n_rows
+            or not (2 <= cols[5].shape[1] <= 64)
+        ):
+            raise ValueError("Invalid NPZ column shapes or row count")
+        for _ in range(n_rows):
+            row = _validate_summary_row(
+                tuple(c.read_row()[0] for c in cols[:5]),
+                cols[5].read_row(),
+                cols[6].read_row(),
+                start=start, tokens=tokens, vocab_size=vocab_size, prev_pos=prev_pos,
+            )
+            prev_pos = row[0]
+            yield row
+        for c in cols:
+            c.assert_eof()
+
+
+def _safetensors_tensor_nbytes(dtype: str, shape: Sequence[int]) -> int:
+    if dtype not in _ST_DTYPES or len(shape) > 8:
+        raise ValueError(f"Invalid safetensors dtype/shape: {dtype!r}, {shape!r}")
+    if any(type(d) is not int or not (0 <= d <= MAX_FILE_BYTES) for d in shape):
+        raise ValueError(f"Invalid safetensors dimension in {shape!r}")
+    nbytes = int(math.prod(shape)) * _ST_DTYPES[dtype]
+    if nbytes > MAX_FILE_BYTES:
+        raise ValueError(f"Tensor exceeds cap: {nbytes} bytes")
+    return nbytes
+
+
+def serialize_safetensors_parts(
+    tensors: Mapping[str, tuple[str, tuple[int, ...], bytes]],
+    metadata: Mapping[str, str],
+) -> list[bytes]:
+    if any(not isinstance(k, str) or not isinstance(v, str) for k, v in metadata.items()):
+        raise ValueError("safetensors metadata must map strings to strings")
+    header: dict[str, Any] = {"__metadata__": dict(metadata)}
+    names = sorted(tensors, key=lambda name: (len(tensors[name][2]) != 0, name))
+    offset = 0
+    for name in names:
+        dtype, shape, data = tensors[name]
+        if not name.startswith("cplm_head.") or len(data) != _safetensors_tensor_nbytes(dtype, shape):
+            raise ValueError(f"Invalid tensor entry {name!r}")
+        header[name] = {"dtype": dtype, "shape": list(shape), "data_offsets": [offset, offset + len(data)]}
+        offset += len(data)
+    enc = _canonical_bytes(header)
+    enc += b" " * (-len(enc) % 8)
+    if len(enc) > MAX_HEADER_BYTES or 8 + len(enc) + offset > MAX_FILE_BYTES:
+        raise ValueError("safetensors companion exceeds header or file cap")
+    return [struct.pack("<Q", len(enc)), enc, *(tensors[n][2] for n in names)]
+
+
+def read_safetensors_no_mmap(
+    path: Path | str,
+    *,
+    expected_sha256: str | None = None,
+    allowed_root: Path | str | None = None,
+    load_payload: bool = True,
+) -> tuple[dict[str, tuple[str, tuple[int, ...], bytes | None]], dict[str, str], str, int]:
+    """Read a `.cplm.safetensors` companion via bounded fd I/O with zero `mmap`."""
+    if expected_sha256 is not None:
+        _check_sha256_hex(expected_sha256, label="safetensors_sha256")
+    with _open_bounded_fd(path, allowed_root=allowed_root, cap_bytes=MAX_FILE_BYTES, label="safetensors") as (fd, size):
+        digest = _hash_fd(fd, size)
+        if expected_sha256 is not None and digest != expected_sha256:
+            raise ValueError("safetensors SHA-256 mismatch")
+        (hdr_len,) = struct.unpack("<Q", _read_exact_fd(fd, 8))
+        if not (0 < hdr_len <= min(MAX_HEADER_BYTES, size - 8)):
+            raise ValueError(f"Invalid safetensors header length: {hdr_len}")
+        header = _strict_json_loads(_read_exact_fd(fd, hdr_len))
+        if not isinstance(header, dict) or len(header) > 256:
+            raise ValueError("Invalid safetensors header object")
+        meta = header.pop("__metadata__", {})
+        if not isinstance(meta, dict) or any(not isinstance(v, str) for v in meta.values()):
+            raise ValueError("Invalid safetensors metadata")
+        entries = []
+        for name, item in header.items():
+            if not name.startswith("cplm_head.") or not isinstance(item, dict) or set(item) != {"dtype", "shape", "data_offsets"}:
+                raise ValueError(f"Invalid safetensors tensor metadata for {name!r}")
+            offsets = item["data_offsets"]
+            if not isinstance(offsets, list) or len(offsets) != 2 or any(type(x) is not int for x in offsets):
+                raise ValueError(f"Invalid safetensors offsets for {name!r}")
+            begin, end = offsets
+            if begin < 0 or end - begin != _safetensors_tensor_nbytes(item["dtype"], item["shape"]):
+                raise ValueError(f"safetensors offset/shape mismatch for {name!r}")
+            entries.append((begin, end, name, item["dtype"], tuple(item["shape"])))
+        tensors: dict[str, tuple[str, tuple[int, ...], bytes | None]] = {}
+        cursor = 0
+        payload_total = size - hdr_len - 8
+        for begin, end, name, dtype, shape in sorted(entries):
+            if cursor != begin or end > payload_total:
+                raise ValueError("safetensors payload gap/overlap/overflow")
+            payload = _read_exact_fd(fd, end - begin) if load_payload else None
+            tensors[name] = (dtype, shape, payload)
+            cursor = end
+        if cursor != payload_total:
+            raise ValueError("safetensors contains unreferenced trailing payload bytes")
+    return tensors, meta, digest, size
+
+
+def _project_mkn_table(
+    group: str,
+    counts: dict[tuple[int, ...], int],
+    lower: dict[tuple[int, ...], int],
+    base: Sequence[float],
+    vocab_size: int,
+    top_k: int,
+    discounts: tuple[float, float, float],
+) -> dict[str, np.ndarray]:
+    grouped: dict[tuple[int, ...], list[tuple[int, int, int]]] = {}
+    for key, raw in counts.items():
+        ctx, tgt = key[:-1], key[-1]
+        grouped.setdefault(ctx, []).append((tgt, raw, lower.get(key, raw)))
+    rows: list[tuple[tuple[int, ...], list[tuple[int, int]]]] = []
+    for ctx, cands in sorted(grouped.items()):
+        total = float(sum(x[2] for x in cands))
+        selected = sorted(cands, key=lambda x: (-x[1], x[0]))[:top_k]
+        direct = [x[2] - discounts[min(x[2], 3) - 1] for x in selected]
+        remainder = total - sum(direct)
+        if remainder <= 0.0:
+            raise ValueError("Non-positive MKN backoff mass")
+        scores = [
+            (d + remainder * base[x[0]]) / total if group == "uni" else d / remainder
+            for x, d in zip(selected, direct)
+        ]
+        codes = encode_mkn_u16(np.asarray(scores, dtype="<f4"), group)
+        ordered = sorted(zip(selected, codes.tolist()), key=lambda x: (-x[1], x[0][0]))
+        rows.append((ctx, [(x[0][0], x[1]) for x in ordered]))
+    if not rows:
+        raise ValueError(f"OCSR14 requires non-empty {group} lexical table")
+    p = f"lex.{group}."
+    arrays: dict[str, np.ndarray] = {
+        p + "indptr": np.asarray([0] + np.cumsum([len(r[1]) for r in rows]).tolist(), dtype="<u4"),
+        p + "ids": np.asarray([t for _, r in rows for t, _ in r], dtype="<u2"),
+        p + "log2_weights": np.asarray([w for _, r in rows for _, w in r], dtype="<u2"),
+    }
+    if group == "uni":
+        arrays[p + "keys"] = np.asarray([c[0] for c, _ in rows], dtype="<u2")
+    else:
+        n_per_prev = np.bincount([c[0] for c, _ in rows], minlength=vocab_size)
+        arrays[p + "prev_offsets"] = np.asarray([0] + np.cumsum(n_per_prev).tolist(), dtype="<u4")
+        arrays[p + "cur_keys"] = np.asarray([c[1] for c, _ in rows], dtype="<u2")
+    return arrays
+
+
+def build_ocsr14_archive_bytes(
+    tokens: Sequence[int],
+    tokenizer_vocab: Mapping[str, int],
+    tokenizer_sha256: str,
+    *,
+    vocab_size: int = 32768,
+    sep_token_id: int = 15,
+    top_k: int = 32,
+    discounts: tuple[float, float, float] = (0.5, 1.0, 1.5),
+    special_ids: Sequence[int] = (0, 1, 2, 15),
+) -> tuple[bytes, dict[str, np.ndarray], dict[str, Any]]:
+    """Build a bounded OCSR14 rANS archive and round-trip verify it without `mmap`."""
+    from collections import Counter
+
+    tok_sha = _check_sha256_hex(tokenizer_sha256, label="tokenizer_sha256")
+    if len(tokens) > MAX_BUILD_TOKENS:
+        raise ValueError(f"Token count {len(tokens)} exceeds build budget {MAX_BUILD_TOKENS}")
+    uni: Counter[tuple[int, int]] = Counter()
+    bi: Counter[tuple[int, int, int]] = Counter()
+    skip: Counter[tuple[int, int, int]] = Counter()
+    hist: list[int] = []
+    for raw in tokens:
+        t = int(raw)
+        if not (0 <= t < vocab_size):
+            raise ValueError(f"Token {t} outside vocabulary [0, {vocab_size})")
+        if t != sep_token_id and hist:
+            uni[(hist[-1], t)] += 1
+            if len(hist) >= 2 and hist[-1] != sep_token_id:
+                bi[(hist[-2], hist[-1], t)] += 1
+            if len(hist) >= 3 and hist[-1] != sep_token_id and hist[-2] != sep_token_id:
+                skip[(hist[-3], hist[-1], t)] += 1
+        hist.append(t)
+        if len(hist) > 3:
+            del hist[0]
+    lower: Counter[tuple[int, int]] = Counter()
+    for _p, q, t in bi:
+        lower[(q, t)] += 1
+    base_counts = Counter(t for _q, t in uni)
+    base = [(base_counts[t] + 0.5) / (len(uni) + 0.5 * vocab_size) for t in range(vocab_size)]
+    arrays: dict[str, np.ndarray] = {}
+    for g, cnt, low in (("uni", uni, lower), ("bi", bi, {}), ("skip", skip, {})):
+        arrays.update(_project_mkn_table(g, cnt, low, base, vocab_size, top_k, discounts))
+
+    special_set = set(special_ids) | {sep_token_id}
+    stem_groups: dict[str, list[int]] = {}
+    for surface, tid in tokenizer_vocab.items():
+        stem = canonical_subword_stem(surface)
+        if stem is not None and 0 <= int(tid) < vocab_size and int(tid) not in special_set:
+            stem_groups.setdefault(stem, []).append(int(tid))
+    stem_of_tok = np.full(vocab_size, -1, dtype="<i2")
+    members: list[int] = []
+    indptr = [0]
+    for cls_idx, key in enumerate(sorted(stem_groups)):
+        row = sorted(set(stem_groups[key]))
+        stem_of_tok[row] = cls_idx
+        members.extend(row)
+        indptr.append(len(members))
+    arrays["stem.indptr"] = np.asarray(indptr, dtype="<u2")
+    arrays["stem.members_of_stem"] = np.asarray(members, dtype="<u2")
+    arrays["stem.stem_of_tok"] = stem_of_tok
+    ocsr14_validate_arrays(arrays, vocab_size=vocab_size, sep_token_id=sep_token_id)
+    blob = encode_ocsr14_rans(
+        arrays, vocab_size=vocab_size, sep_token_id=sep_token_id, tokenizer_sha256=bytes.fromhex(tok_sha)
+    )
+    restored, info = decode_ocsr14_rans(
+        blob, vocab_size=vocab_size, sep_token_id=sep_token_id, expected_tokenizer_sha256=bytes.fromhex(tok_sha)
+    )
+    if any(not np.array_equal(a, restored[k]) for k, a in arrays.items()):
+        raise AssertionError("OCSR14 round-trip mismatch")
+    return blob, arrays, info
+
+
+def encode_and_verify_ocz1(
+    arrays: Mapping[str, np.ndarray],
+    *,
+    vocab_size: int,
+    top_k: int,
+) -> bytes:
+    """Encode OCSR14 CSR rows as OCZ1 delta-zlib and verify round-trip under a 16 MiB cap."""
+    csr: dict[str, np.ndarray] = {}
+    for group in ("uni", "bi", "skip"):
+        p = f"lex.{group}."
+        q = f"cplm_head.lex_{group}_"
+        if group == "uni":
+            keys = arrays[p + "keys"].astype("<u2", copy=True)
+        else:
+            offsets = arrays[p + "prev_offsets"]
+            prev = np.repeat(np.arange(vocab_size, dtype="<u4"), np.diff(offsets))
+            keys = (prev << np.uint32(16)) | arrays[p + "cur_keys"].astype("<u4")
+        csr[q + "keys"] = keys
+        csr[q + "indptr"] = arrays[p + "indptr"].astype("<u4", copy=True)
+        csr[q + "ids"] = arrays[p + "ids"].astype("<u2", copy=True)
+        csr[q + "cnts"] = arrays[p + "log2_weights"].astype("<u2", copy=True)
+    meta = {
+        "orrery_cplm_lex_format": "csr_v1",
+        "orrery_cplm_lex_score_encoding": "mkn_u16_v1",
+        "orrery_cplm_lex_vocab_size": str(vocab_size),
+        "orrery_cplm_lexical_top_k": str(top_k),
+    }
+    chunks: list[bytes] = []
+    manifest: dict[str, Any] = {}
+    offset = 0
+    for key, arr in csr.items():
+        suffix = key.rsplit("_", 1)[-1]
+        delta = suffix in ("keys", "indptr")
+        work = arr.copy()
+        if delta and len(arr) > 1:
+            work[1:] = arr[1:] - arr[:-1]
+        data = work.tobytes()
+        manifest[key] = {
+            "dtype": "U32" if arr.dtype.itemsize == 4 else "U16",
+            "numel": int(len(arr)),
+            "enc": "delta" if delta else "raw",
+            "offset": offset,
+            "nbytes": len(data),
+        }
+        offset += len(data)
+        chunks.append(data)
+    raw = b"".join(chunks)
+    hdr = _canonical_bytes({
+        "schema": "orrery_cplm_lex_csr_delta_zlib_v1",
+        "meta": meta,
+        "tensors": manifest,
+        "raw_nbytes": len(raw),
+        "raw_sha256": _sha256_hex(raw),
+    })
+    blob = b"OCZ1" + struct.pack("<I", len(hdr)) + hdr + zlib.compress(raw, level=6)
+    # Round-trip verify with strict expansion ceiling
+    hdr_n = struct.unpack_from("<I", blob, 4)[0]
+    parsed = _strict_json_loads(blob[8 : 8 + hdr_n])
+    raw_n = int(parsed["raw_nbytes"])
+    if not (0 < raw_n <= 16 * MIB):
+        raise ValueError("OCZ1 expansion exceeds 16 MiB cap")
+    dec = zlib.decompressobj()
+    restored = dec.decompress(blob[8 + hdr_n :], raw_n + 1)
+    if len(restored) != raw_n or not dec.eof or dec.unused_data or _sha256_hex(restored) != parsed["raw_sha256"]:
+        raise ValueError("OCZ1 verification failed")
+    return blob
+
+
+def _lookup_row(arrays: Mapping[str, np.ndarray], group: str, prev: int, cur: int, vocab_size: int) -> list[tuple[int, float]]:
+    if not (0 <= cur < vocab_size):
+        return []
+    p = f"lex.{group}."
+    keys = arrays[p + ("keys" if group == "uni" else "cur_keys")]
+    if group == "uni":
+        lo, hi = 0, len(keys)
+    elif 0 <= prev < vocab_size:
+        po = arrays[p + "prev_offsets"]
+        lo, hi = int(po[prev]), int(po[prev + 1])
+    else:
+        return []
+    at = int(np.searchsorted(keys[lo:hi], cur)) + lo
+    if at >= hi or int(keys[at]) != cur:
+        return []
+    ptr = arrays[p + "indptr"]
+    s, e = int(ptr[at]), int(ptr[at + 1])
+    ids = arrays[p + "ids"][s:e]
+    vals = decode_mkn_u16(arrays[p + "log2_weights"][s:e], group)
+    return list(zip(map(int, ids.tolist()), map(float, vals.tolist())))
+
+
+def _tree_maps_from_arrays(arrays: Mapping[str, np.ndarray], vocab_size: int) -> dict[str, dict[Any, list[tuple[int, float]]]]:
+    maps: dict[str, dict[Any, list[tuple[int, float]]]] = {"uni": {}, "bi": {}, "skip": {}}
+    ukeys = arrays["lex.uni.keys"]
+    for cur in ukeys.tolist():
+        maps["uni"][int(cur)] = _lookup_row(arrays, "uni", -1, int(cur), vocab_size)
+    for g in ("bi", "skip"):
+        po = arrays[f"lex.{g}.prev_offsets"]
+        ck = arrays[f"lex.{g}.cur_keys"]
+        for prev in range(vocab_size):
+            a, b = int(po[prev]), int(po[prev + 1])
+            for idx in range(a, b):
+                cur = int(ck[idx])
+                maps[g][(prev, cur)] = _lookup_row(arrays, g, prev, cur, vocab_size)
+    return maps
+
+
+def _lexical_features_10f(
+    arrays: Mapping[str, np.ndarray],
+    prefix: Sequence[int],
+    target: int,
+    *,
+    vocab_size: int,
+    sep_token_id: int = 15,
+    beta: float = 0.5,
+) -> tuple[float, bool, tuple[float, ...]]:
+    h = [int(t) for t in prefix[-32:]]
+    if sep_token_id in h:
+        h = h[len(h) - h[::-1].index(sep_token_id) - 1 :]
+    if not h:
+        return 0.0, False, (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    seen = set(h)
+    rows: dict[str, list[tuple[int, float]]] = {}
+    for g, dist in (("uni", 0), ("bi", 1), ("skip", 2)):
+        prev = h[-1 - dist] if dist and len(h) > dist else -1
+        rows[g] = [(t, w) for t, w in _lookup_row(arrays, g, prev, h[-1], vocab_size) if t not in seen]
+    raw_mass = {g: sum(w for _, w in r) for g, r in rows.items()}
+    total = raw_mass["bi"] + raw_mass["uni"] + beta * raw_mass["skip"]
+    dist_map: dict[int, float] = {}
+    if total > 0.0 and math.isfinite(total):
+        inv = 1.0 / max(total, 1e-30)
+        for g in ("bi", "uni", "skip"):
+            for tok, val in rows[g]:
+                rw = float(np.float32(beta * val)) if g == "skip" else val
+                w = float(np.float32(rw * inv))
+                dist_map[tok] = float(np.float32(dist_map.get(tok, 0.0) + w))
+    b_mass = float(np.float32(raw_mass["bi"]))
+    s_mass = float(np.float32(raw_mass["skip"])) * 0.5
+    agree = 0.0
+    if b_mass > 0.0 and s_mass > 0.0:
+        sk = dict(rows["skip"])
+        agree = sum(w * sk.get(t, 0.0) * 0.5 for t, w in rows["bi"]) / (b_mass * s_mass)
+    feats = (
+        math.log1p(max(dist_map.values(), default=0.0)),
+        float(b_mass > 0.0),
+        float(s_mass > 0.0),
+        float(np.float32(math.log1p(b_mass))),
+        float(np.float32(math.log1p(s_mass))),
+        float(np.float32(agree)),
+    )
+    return dist_map.get(int(target), 0.0), bool(dist_map), feats
+
+
+def build_turnkey_cplm_companion(
+    *,
+    output_path: Path | str,
+    tokenizer_vocab: Mapping[str, int],
+    tokenizer_sha256: str,
+    train_tokens: Sequence[int],
+    features_10f: np.ndarray,
+    base_p: np.ndarray,
+    base_outside: np.ndarray,
+    lex_p_y: np.ndarray,
+    lex_active_mass: np.ndarray,
+    tree2_features_16f: np.ndarray,
+    tree2_labels: np.ndarray,
+    base_novel: np.ndarray | None = None,
+    token_bytes: np.ndarray | None = None,
+    archive_blob: bytes | None = None,
+    head_tensors: Mapping[str, tuple[str, tuple[int, ...], bytes]] | None = None,
+    head_metadata: Mapping[str, str] | None = None,
+    richgate_12f_decl_doc: Mapping[str, Any] | None = None,
+    tree2_budget_doc: Mapping[str, Any] | None = None,
+    write_ocz1_path: Path | str | None = None,
+    allowed_root: Path | str | None = None,
+    vocab_size: int = 32768,
+    sep_token_id: int = 15,
+    top_k: int = 32,
+) -> dict[str, Any]:
+    """Build, verify round-trip (zero mmap), and atomically publish a self-contained `.cplm.safetensors` companion."""
+    tok_sha = _check_sha256_hex(tokenizer_sha256, label="tokenizer_sha256")
+    if archive_blob is None:
+        blob, arrays, arch_info = build_ocsr14_archive_bytes(
+            train_tokens, tokenizer_vocab, tok_sha,
+            vocab_size=vocab_size, sep_token_id=sep_token_id, top_k=top_k,
+        )
+    else:
+        arrays, arch_info = decode_ocsr14_rans(
+            archive_blob,
+            vocab_size=vocab_size,
+            sep_token_id=sep_token_id,
+            expected_tokenizer_sha256=bytes.fromhex(tok_sha),
+        )
+        blob = bytes(archive_blob)
+
+    ocz1_sha: str | None = None
+    ocz1_len: int | None = None
+    if write_ocz1_path is not None:
+        ocz1_blob = encode_and_verify_ocz1(arrays, vocab_size=vocab_size, top_k=top_k)
+        _atomic_write_confined(write_ocz1_path, [ocz1_blob], allowed_root=allowed_root, label="OCZ1 archive")
+        ocz1_sha = _sha256_hex(ocz1_blob)
+        ocz1_len = len(ocz1_blob)
+
+    rg_10f_obj = fit_contextual_richgate_10f_noc3(
+        np.asarray(features_10f, dtype=np.float64),
+        base_p=np.asarray(base_p, dtype=np.float64),
+        base_outside=np.asarray(base_outside, dtype=np.float64),
+        lex_p_y=np.asarray(lex_p_y, dtype=np.float64),
+        lex_active_mass=np.asarray(lex_active_mass, dtype=np.float64),
+        base_novel=None if base_novel is None else np.asarray(base_novel, dtype=np.float64),
+        token_bytes=None if token_bytes is None else np.asarray(token_bytes, dtype=np.float64),
+    )
+    rg_10f_doc = validate_richgate_10f_noc3_receipt(rg_10f_obj.to_receipt_dict())
+    # Enforce exact float32 canonicality before digesting
+    rg_10f_f32 = struct.pack(
+        "<28f",
+        *(_f32_exact(v) for v in (*rg_10f_doc["weights"], *rg_10f_doc["feature_mean"], *rg_10f_doc["feature_std"])),
+    )
+    rg_10f_f32_sha = _sha256_hex(rg_10f_f32)
+
+    t2_draft_doc = validate_tree2_draft_gate_receipt(
+        fit_tree2_draft_gate(
+            np.asarray(tree2_features_16f, dtype=np.float64),
+            np.asarray(tree2_labels, dtype=np.float64),
+            target_schema=CONTEXTUAL_RICHGATE_10F_NOC3_SCHEMA,
+        )
+    )
+    validated_budget = (
+        validate_tree2_budget_controller_receipt(tree2_budget_doc)
+        if tree2_budget_doc is not None
+        else None
+    )
+    validated_decl = (
+        validate_richgate_12f_decl_receipt(richgate_12f_decl_doc)
+        if richgate_12f_decl_doc is not None
+        else None
+    )
+
+    lex_provenance = {
+        "schema": "orrery_cplm_turnkey_provenance_v1",
+        "tokenizer_sha256": tok_sha,
+        "archive_sha256": _sha256_hex(blob),
+        "vocab_size": int(vocab_size),
+        "sep_token_id": int(sep_token_id),
+        "top_k": int(top_k),
+        "richgate_10f_f32_sha256": rg_10f_f32_sha,
+    }
+    if ocz1_sha is not None:
+        lex_provenance["csr_delta_zlib_sha256"] = ocz1_sha
+    lex_prov_bytes = _canonical_bytes(lex_provenance)
+    lex_prov_sha = _sha256_hex(lex_prov_bytes)
+
+    env_json = build_cplm_lex_activation_envelope(
+        lex_prov_sha,
+        richgate_10f_noc3_doc=rg_10f_doc,
+        tree2_draft_doc=t2_draft_doc,
+        tree2_budget_doc=validated_budget,
+    )
+    if len(env_json.encode("utf-8")) > MAX_ACTIVATION_ENVELOPE_BYTES:
+        raise ValueError("Activation envelope exceeds 8192 B limit")
+    env_obj_emitted = _strict_json_loads(env_json)
+
+    _, _, *dims, tok_dig_b, payload_dig_b = struct.unpack_from("<8sI8I32s32s", blob)
+    tensors: dict[str, tuple[str, tuple[int, ...], bytes]] = dict(head_tensors or {})
+    tensors[ARCHIVE_TENSOR_NAME] = ("U8", (len(blob),), blob)
+    metadata: dict[str, str] = dict(head_metadata or {})
+    metadata.update({
+        "orrery_cplm_lex_format": "rans_v1",
+        "orrery_cplm_lex_score_encoding": "mkn_u16_v1",
+        "orrery_cplm_lex_vocab_size": str(vocab_size),
+        "orrery_cplm_lexical_top_k": str(top_k),
+        "orrery_cplm_lex_rans_blob_sha256": lex_provenance["archive_sha256"],
+        "orrery_cplm_lex_rans_tokenizer_sha256": tok_dig_b.hex(),
+        "orrery_cplm_lex_rans_payload_sha256": payload_dig_b.hex(),
+        "orrery_cplm_lex_rans_raw_bytes": str(sum(int(a.nbytes) for a in arrays.values())),
+        "orrery_cplm_lex_receipt_sha256": lex_prov_sha,
+        "orrery_cplm_richgate_10f_f32_sha256": rg_10f_f32_sha,
+        "orrery_cplm_tree2_draft_sha256": env_obj_emitted["tree2_draft_sha256"],
+        "orrery_cplm_tree2_draft_payload_sha256": t2_draft_doc["payload_sha256"],
+        ACTIVATION_META_KEY: env_json,
+        DRAFT_META_KEY: _canonical_bytes(t2_draft_doc).decode("utf-8"),
+        "orrery_cplm_turnkey_provenance_json": lex_prov_bytes.decode("utf-8"),
+    })
+    for dim_name, dim_val in zip(
+        ("bi_rows", "bi_nnz", "skip_rows", "skip_nnz", "uni_rows", "uni_nnz", "morph_classes", "morph_members"),
+        dims,
+    ):
+        metadata[f"orrery_cplm_lex_{dim_name}"] = str(dim_val)
+    if validated_budget is not None:
+        metadata[BUDGET_META_KEY] = _canonical_bytes(validated_budget).decode("utf-8")
+        metadata["orrery_cplm_tree2_budget_sha256"] = env_obj_emitted["tree2_budget_sha256"]
+        metadata["orrery_cplm_tree2_budget_payload_sha256"] = validated_budget["payload_sha256"]
+    if validated_decl is not None:
+        metadata[DECL_META_KEY] = _canonical_bytes(validated_decl).decode("utf-8")
+        metadata["orrery_cplm_richgate_12f_decl_f32_sha256"] = validated_decl["payload_sha256"]
+
+    parts = serialize_safetensors_parts(tensors, metadata)
+    file_hasher = hashlib.sha256()
+    for _chunk in parts:
+        file_hasher.update(_chunk)
+    expected_file_sha = file_hasher.hexdigest()
+
+    def _verify_staged(staged_path: Path) -> tuple[str, int]:
+        rd_tensors, rd_meta, rd_sha, rd_size = read_safetensors_no_mmap(
+            staged_path, expected_sha256=expected_file_sha, allowed_root=allowed_root, load_payload=True
+        )
+        if rd_sha != expected_file_sha:
+            raise ValueError("Staged companion SHA-256 readback mismatch")
+        if rd_tensors[ARCHIVE_TENSOR_NAME][2] != blob:
+            raise ValueError("Staged OCSR14 tensor bytes mismatch")
+        env_obj = _strict_json_loads(rd_meta[ACTIVATION_META_KEY])
+        if _sha256_hex(_canonical_bytes(env_obj["contextual_richgate_10f_noc3"])) != env_obj["richgate_10f_noc3_sha256"]:
+            raise ValueError("Staged 10f richgate digest mismatch")
+        if _sha256_hex(_canonical_bytes(env_obj["tree2_draft_gate"])) != env_obj["tree2_draft_sha256"]:
+            raise ValueError("Staged TREE2 draft gate digest mismatch")
+        if rd_meta.get("orrery_cplm_tree2_draft_sha256") != env_obj["tree2_draft_sha256"]:
+            raise ValueError("Outer orrery_cplm_tree2_draft_sha256 disagrees with activation envelope")
+        if validated_budget is not None:
+            if _sha256_hex(_canonical_bytes(env_obj["cplm_tree2_budget_controller"])) != env_obj["tree2_budget_sha256"]:
+                raise ValueError("Staged TREE2 budget controller digest mismatch")
+            if rd_meta.get("orrery_cplm_tree2_budget_sha256") != env_obj["tree2_budget_sha256"]:
+                raise ValueError("Outer orrery_cplm_tree2_budget_sha256 disagrees with activation envelope")
+        return rd_sha, rd_size
+
+    (companion_sha, companion_bytes), dest_real = _atomic_write_confined(
+        output_path,
+        parts,
+        allowed_root=allowed_root,
+        before_replace=_verify_staged,
+        label="CPLM turnkey companion",
+    )
+    return {
+        "schema": "orrery_cplm_turnkey_result_v1",
+        "output_path": dest_real,
+        "companion_sha256": companion_sha,
+        "companion_bytes": companion_bytes,
+        "ocsr14_bytes": len(blob),
+        "ocsr14_sha256": lex_provenance["archive_sha256"],
+        "ocz1_bytes": ocz1_len,
+        "ocz1_sha256": ocz1_sha,
+        "richgate_10f_f32_bytes": 112,
+        "richgate_10f_f32_sha256": rg_10f_f32_sha,
+        "richgate_12f_decl_f32_bytes": 160 if validated_decl is not None else None,
+        "richgate_12f_decl_f32_sha256": validated_decl["payload_sha256"] if validated_decl is not None else None,
+        "tree2_draft_f32_bytes": TREE2_DRAFT_PARAM_BYTES,
+        "tree2_draft_sha256": env_obj_emitted["tree2_draft_sha256"],
+        "tree2_draft_payload_sha256": t2_draft_doc["payload_sha256"],
+        "tree2_budget_f32_bytes": TREE2_BUDGET_PARAM_BYTES if validated_budget is not None else None,
+        "tree2_budget_sha256": env_obj_emitted["tree2_budget_sha256"] if validated_budget is not None else None,
+        "tree2_budget_payload_sha256": validated_budget["payload_sha256"] if validated_budget is not None else None,
+        "activation_envelope_bytes": len(env_json.encode("utf-8")),
+        "archive_info": {k: v for k, v in arch_info.items() if not isinstance(v, (bytes, bytearray))},
+    }
+
+
+def _read_u16_token_slice(
+    path: Path | str,
+    expected_sha256: str,
+    start: int,
+    count: int,
+    vocab_size: int,
+    *,
+    allowed_root: Path | str | None,
+    label: str,
+) -> list[int]:
+    from array import array
+
+    if (
+        isinstance(start, bool)
+        or isinstance(count, bool)
+        or not isinstance(start, int)
+        or not isinstance(count, int)
+        or start < 0
+        or count < 0
+    ):
+        raise ValueError(f"Invalid slice bounds (start={start!r}, count={count!r}) for {label}")
+    raw = _read_verified_bytes(path, expected_sha256, allowed_root=allowed_root, label=label)
+    if len(raw) % 2 or 2 * (start + count) > len(raw):
+        raise ValueError(f"Invalid uint16 shard slice in {label}")
+    arr = array("H")
+    arr.frombytes(raw[2 * start : 2 * (start + count)])
+    if struct.pack("=H", 1) != b"\x01\x00":
+        arr.byteswap()
+    if len(arr) != count or (arr and max(arr) >= vocab_size):
+        raise ValueError(f"Token outside vocabulary [0, {vocab_size}) in {label}")
+    return list(arr)
+
+
+def build_turnkey_from_config(config_path: Path | str, *, allowed_root: Path | str | None = None) -> dict[str, Any]:
+    """Run the turnkey `.cplm.safetensors` pipeline from a Wave-24 lane08 JSON config."""
+    caller_root_real, _cr_pfx, _cr_nc, _cr_pfx_nc = _resolve_root_dir(
+        allowed_root if allowed_root is not None else os.path.dirname(os.path.realpath(str(config_path))),
+        label="allowed_root",
+    )
+    cfg_raw = _read_verified_bytes(
+        config_path, allowed_root=caller_root_real, cap_bytes=MAX_HEADER_BYTES, label="turnkey config"
+    )
+    cfg = _strict_json_loads(cfg_raw)
+    if not isinstance(cfg, dict):
+        raise ValueError("turnkey config must be a JSON object")
+    cfg_root_val = cfg.get("allowed_root")
+    if allowed_root is not None:
+        if cfg_root_val is not None:
+            if not isinstance(cfg_root_val, str) or not cfg_root_val.strip():
+                raise ValueError("config allowed_root must be a non-empty string")
+            cfg_root_real, _cf_pfx, _cf_nc, _cf_pfx_nc = _resolve_root_dir(cfg_root_val, label="config allowed_root")
+            cr_pfx = caller_root_real if caller_root_real.endswith(os.sep) else (caller_root_real + os.sep)
+            if (
+                (cfg_root_real != caller_root_real and not cfg_root_real.startswith(cr_pfx))
+                or (
+                    os.path.normcase(cfg_root_real) != os.path.normcase(caller_root_real)
+                    and not os.path.normcase(cfg_root_real).startswith(os.path.normcase(cr_pfx))
+                )
+            ):
+                raise ValueError(
+                    f"config allowed_root {cfg_root_real!r} escapes caller allowed_root {caller_root_real!r}"
+                )
+            root = cfg_root_real
+        else:
+            root = caller_root_real
+    elif cfg_root_val is not None:
+        if not isinstance(cfg_root_val, str) or not cfg_root_val.strip():
+            raise ValueError("config allowed_root must be a non-empty string")
+        root, _r_pfx, _r_nc, _r_pfx_nc = _resolve_root_dir(cfg_root_val, label="config allowed_root")
+    else:
+        root = caller_root_real
+    vocab_size = int(cfg.get("vocab_size", 32768))
+    sep_id = int(cfg.get("sep_token_id", 15))
+    top_k = int(cfg.get("top_k", 32))
+
+    tok_raw = _read_verified_bytes(cfg["tokenizer"], cfg["tokenizer_sha256"], allowed_root=root, cap_bytes=8 * MIB, label="tokenizer")
+    tok_json = _strict_json_loads(tok_raw)
+    vocab = tok_json["model"]["vocab"]
+    def _req_nonneg_int(val: Any, name: str) -> int:
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise ValueError(f"config field {name!r} must be a non-negative integer, got {val!r}")
+        return int(val)
+
+    train_tokens = _read_u16_token_slice(
+        cfg["train"], cfg["train_sha256"],
+        _req_nonneg_int(cfg["train_start"], "train_start"),
+        _req_nonneg_int(cfg["train_count"], "train_count"),
+        vocab_size, allowed_root=root, label="train shard",
+    )
+    val_tokens = _read_u16_token_slice(
+        cfg["val"], cfg["val_sha256"],
+        _req_nonneg_int(cfg["val_start"], "val_start"),
+        _req_nonneg_int(cfg["val_count"], "val_count"),
+        vocab_size, allowed_root=root, label="val shard",
+    )
+    if cfg["train_sha256"] == cfg["val_sha256"]:
+        raise ValueError("train and val shards must be disjoint")
+    archive_blob = None
+    if cfg.get("archive"):
+        archive_blob = _read_verified_bytes(
+            cfg["archive"], cfg["archive_sha256"], allowed_root=root, cap_bytes=16 * MIB, label="archive"
+        )
+        arrays, _ = decode_ocsr14_rans(
+            archive_blob, vocab_size=vocab_size, sep_token_id=sep_id, expected_tokenizer_sha256=bytes.fromhex(cfg["tokenizer_sha256"])
+        )
+    else:
+        archive_blob, arrays, _ = build_ocsr14_archive_bytes(
+            train_tokens, vocab, cfg["tokenizer_sha256"], vocab_size=vocab_size, sep_token_id=sep_id, top_k=top_k
+        )
+    head_tensors: dict[str, tuple[str, tuple[int, ...], bytes]] = {}
+    head_meta: dict[str, str] = {}
+    if cfg.get("head"):
+        rd_t, rd_m, _hsha, _hsz = read_safetensors_no_mmap(
+            cfg["head"], expected_sha256=cfg["head_sha256"], allowed_root=root, load_payload=True
+        )
+        for k, (dt, sh, data) in rd_t.items():
+            if not k.startswith(("cplm_head.lex_", "cplm_head.morph_")) and data is not None:
+                head_tensors[k] = (dt, sh, data)
+        head_meta = {k: v for k, v in rd_m.items() if not k.startswith(("orrery_cplm_lex_", "orrery_cplm_tree2_"))}
+
+    tree_maps = _tree_maps_from_arrays(arrays, vocab_size)
+    first = int(cfg["val_start"])
+    f10_rows: list[list[float]] = []
+    bp_rows: list[float] = []
+    bo_rows: list[float] = []
+    lp_rows: list[float] = []
+    la_rows: list[float] = []
+    bn_rows: list[float] = []
+    t2_feats: list[np.ndarray] = []
+    t2_labels: list[tuple[float, float]] = []
+    for pos, log_z, logits_y, entropy, unseen, ids, logits in iter_base_summary_rows(
+        cfg["summary"], cfg["summary_sha256"], start=first, tokens=val_tokens, vocab_size=vocab_size, allowed_root=root
+    ):
+        rel = pos - first
+        prefix = val_tokens[max(0, rel - 32) : rel]
+        if sep_id in prefix:
+            prefix = prefix[len(prefix) - prefix[::-1].index(sep_id) :]
+        if not prefix:
+            continue
+        y = val_tokens[rel]
+        lex_p, active, lfeats = _lexical_features_10f(arrays, prefix, y, vocab_size=vocab_size, sep_token_id=sep_id)
+        f10_rows.append([1.0, entropy, *lfeats[:3], 1.0 - unseen, *lfeats[3:], math.exp(logits[0] - log_z)])
+        bp_rows.append(math.exp(logits_y - log_z))
+        bo_rows.append(unseen if active else 0.0)
+        lp_rows.append(lex_p)
+        la_rows.append(1.0 if active else 0.0)
+        bn_rows.append(1.0 if y not in prefix else 0.0)
+        t_state = extract_tree2_draft_16f(
+            prefix,
+            uni_successors=tree_maps["uni"],
+            bi_successors=tree_maps["bi"],
+            skip_successors=tree_maps["skip"],
+        )
+        t2_feats.append(t_state["features"])
+        t2_labels.append((float(t_state["ptr_ids"][0] == ids[0]), float(t_state["lex_ids"][0] == ids[0])))
+    tree2_budget_doc = None
+    if cfg.get("tree2_budget_receipt"):
+        tb_raw = _read_verified_bytes(
+            cfg["tree2_budget_receipt"],
+            cfg.get("tree2_budget_receipt_sha256"),
+            allowed_root=root,
+            cap_bytes=MAX_HEADER_BYTES,
+            label="tree2_budget_receipt",
+        )
+        tree2_budget_doc = validate_tree2_budget_controller_receipt(_strict_json_loads(tb_raw))
+    richgate_12f_decl_doc = None
+    if cfg.get("richgate_12f_decl"):
+        rg12_raw = _read_verified_bytes(
+            cfg["richgate_12f_decl"],
+            cfg.get("richgate_12f_decl_sha256"),
+            allowed_root=root,
+            cap_bytes=MAX_HEADER_BYTES,
+            label="richgate_12f_decl",
+        )
+        richgate_12f_decl_doc = validate_richgate_12f_decl_receipt(_strict_json_loads(rg12_raw))
+    return build_turnkey_cplm_companion(
+        output_path=cfg["output"],
+        tokenizer_vocab=vocab,
+        tokenizer_sha256=cfg["tokenizer_sha256"],
+        train_tokens=train_tokens,
+        features_10f=np.asarray(f10_rows, dtype=np.float64),
+        base_p=np.asarray(bp_rows, dtype=np.float64),
+        base_outside=np.asarray(bo_rows, dtype=np.float64),
+        lex_p_y=np.asarray(lp_rows, dtype=np.float64),
+        lex_active_mass=np.asarray(la_rows, dtype=np.float64),
+        base_novel=np.asarray(bn_rows, dtype=np.float64),
+        tree2_features_16f=np.asarray(t2_feats, dtype=np.float64),
+        tree2_labels=np.asarray(t2_labels, dtype=np.float64),
+        archive_blob=archive_blob,
+        head_tensors=head_tensors or None,
+        head_metadata=head_meta or None,
+        richgate_12f_decl_doc=richgate_12f_decl_doc,
+        tree2_budget_doc=tree2_budget_doc,
+        write_ocz1_path=cfg.get("delta_output"),
+        allowed_root=root,
+        vocab_size=vocab_size,
+        sep_token_id=sep_id,
+        top_k=top_k,
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--config", type=Path, required=True, help="Turnkey JSON config path")
+    parser.add_argument("--result", type=Path, default=None, help="Optional JSON result output path")
+    parser.add_argument("--allowed-root", type=Path, default=None, help="Optional root confinement directory")
+    args = parser.parse_args(argv)
+    result = build_turnkey_from_config(args.config, allowed_root=args.allowed_root)
+    encoded = _canonical_bytes(result) + b"\n"
+    if args.result is not None:
+        res_root = args.allowed_root if args.allowed_root is not None else os.path.dirname(os.path.realpath(str(args.result)))
+        _atomic_write_confined(args.result, [encoded], allowed_root=res_root, label="turnkey result JSON")
+    print(encoded.decode("utf-8"), end="")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

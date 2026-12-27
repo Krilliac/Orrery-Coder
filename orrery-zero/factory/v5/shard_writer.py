@@ -549,44 +549,66 @@ def _check_doc_meta(gen: Path, info: Mapping[str, Any]) -> Path:
     return path
 
 
-def find_documents(family_dir: Path | str, *, ids: Optional[Iterable[str]] = None,
-                   licences: Optional[Iterable[str]] = None, generation: Optional[Path | str] = None,
-                   max_results: Optional[int] = None) -> list[dict[str, Any]]:
+_FIND_DOCS_BATCH_SIZE = 256
+
+
+def find_documents(
+    family_dir: Path | str,
+    *,
+    ids: Optional[Iterable[str]] = None,
+    licences: Optional[Iterable[str]] = None,
+    generation: Optional[Path | str] = None,
+    max_results: Optional[int] = None,
+    batch_size: int = _FIND_DOCS_BATCH_SIZE,
+) -> list[dict[str, Any]]:
     """doc_meta rows (dicts, including the shard file name) whose id is in ``ids`` OR licence is in ``licences``.
 
     With neither argument nothing matches.  Uses the current generation unless ``generation`` is given.  Each sidecar's
     sha256 and row count are verified before it is read.  When ``max_results`` is given, stops collecting once that
-    many matching rows are gathered so broad licence queries stay bounded."""
+    many matching rows are gathered using bounded ``iter_batches`` scans so broad licence queries stay bounded."""
     import pyarrow.compute as pc
     import pyarrow.parquet as pq
 
     if max_results is not None and (isinstance(max_results, bool) or not isinstance(max_results, int) or max_results < 1):
         raise ShardWriterError(f"max_results must be a positive integer, got {max_results!r}")
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+        raise ShardWriterError(f"batch_size must be a positive integer, got {batch_size!r}")
+    eff_batch = min(batch_size, max_results) if max_results is not None else batch_size
     gen = Path(generation) if generation is not None else current_generation(family_dir)
     want_ids = set(ids) if ids is not None else set()
     want_lic = set(licences) if licences is not None else set()
     if not want_ids and not want_lic:
         return []
     manifest = json.loads((gen / "manifest.json").read_text(encoding="utf-8"))
+    id_set = _arrow_strings(want_ids) if want_ids else None
+    lic_set = _arrow_strings(want_lic) if want_lic else None
     out: list[dict[str, Any]] = []
     for info in _shard_infos(manifest):
-        table = pq.read_table(str(_check_doc_meta(gen, info)))
-        mask = None
-        if want_ids:
-            mask = pc.is_in(table["id"], value_set=_arrow_strings(want_ids))
-        if want_lic:
-            m2 = pc.is_in(table["licence"], value_set=_arrow_strings(want_lic))
-            mask = m2 if mask is None else pc.or_(mask, m2)
-        rows = table.filter(mask).to_pylist()
-        if max_results is not None:
-            remaining = max_results - len(out)
-            if remaining <= 0:
-                break
-            out.extend(rows[:remaining])
-            if len(out) >= max_results:
-                break
-        else:
-            out.extend(rows)
+        meta_path = _check_doc_meta(gen, info)
+        pf = pq.ParquetFile(str(meta_path))
+        if pf.metadata is None or pf.metadata.num_row_groups < 0:
+            raise ShardWriterError(f"Invalid parquet metadata for {meta_path}")
+        for batch in pf.iter_batches(batch_size=eff_batch):
+            mask = None
+            if id_set is not None:
+                mask = pc.is_in(batch.column("id"), value_set=id_set)
+            if lic_set is not None:
+                m2 = pc.is_in(batch.column("licence"), value_set=lic_set)
+                mask = m2 if mask is None else pc.or_(mask, m2)
+            filtered = batch.filter(mask)
+            if filtered.num_rows == 0:
+                continue
+            if max_results is not None:
+                remaining = max_results - len(out)
+                if remaining <= 0:
+                    return out
+                if filtered.num_rows > remaining:
+                    filtered = filtered.slice(0, remaining)
+                out.extend(filtered.to_pylist())
+                if len(out) >= max_results:
+                    return out
+            else:
+                out.extend(filtered.to_pylist())
     return out
 
 

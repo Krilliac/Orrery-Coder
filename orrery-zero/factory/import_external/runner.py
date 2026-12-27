@@ -16,7 +16,7 @@ from . import (EXIT_ANOMALY, EXIT_CANARY_SURVIVED, EXIT_EVAL_FREEZE, EXIT_LOCK, 
                GATE_VERSION, gate_bit, reuse)
 from .canary import CanarySurvived, CanaryUnavailable, canary_rows, decon_canaries, run_canaries, runtime_canaries
 from .caps import apply_problem_cap, repo_cap_drops
-from .dates import DateResolver
+from .dates import DateResolver, build_default_date_resolver
 from .dedup import SortedDigestIndex, V4Index, canon_repo, row_signature
 from .decon import DeconSuite
 from .framework import GateChain, GateCounters, Row, RunContext, Verdict, find_anomalies
@@ -73,6 +73,10 @@ class RunOptions:
     # ``{eval id: reason}`` when the eval freeze holds stand-in files (see decon.freeze_evals); every artefact of the run
     # then says so (NON-CANONICAL EVAL FREEZE).
     stand_in_freeze: dict[str, str] = field(default_factory=dict)
+    gharchive_index_path: Optional[Path] = None
+    gharchive_allowed_root: Optional[Path] = None
+    gharchive_expected_version: Optional[str | int] = None
+    gharchive_expected_dataset_id: Optional[str] = None
     # Production default. When True the run refuses to start without the v4 index and the decon suite, with a
     # required gate disabled, and refuses to publish a row that skipped a required gate. Only tests that exercise a
     # single gate in isolation switch it off; the CLI cannot.
@@ -149,11 +153,25 @@ def build_canaries(spec: SourceSpec, opts: "RunOptions") -> list[tuple[Row, str]
 
 def make_context(job: Job, cfg: GateConfig, opts: RunOptions) -> RunContext:
     providers = job.adapter.date_providers() if hasattr(job.adapter, "date_providers") else []
-    return RunContext(
+    date_resolver, gh_meta = build_default_date_resolver(
+        providers,
+        gharchive_index_path=opts.gharchive_index_path,
+        gharchive_allowed_root=opts.gharchive_allowed_root,
+        gharchive_expected_version=opts.gharchive_expected_version,
+        gharchive_expected_dataset_id=opts.gharchive_expected_dataset_id,
+    )
+    ctx = RunContext(
         spec=job.spec, seed=opts.seed, licence_policy=cfg.licence_policy, language_policy=cfg.language_policy,
-        date_resolver=DateResolver(providers), parsers=opts.parsers or ParserRegistry(), v4_index=opts.v4_index, decon=opts.decon,
+        date_resolver=date_resolver, parsers=opts.parsers or ParserRegistry(), v4_index=opts.v4_index, decon=opts.decon,
         fetcher=job.adapter.fetcher() if hasattr(job.adapter, "fetcher") else None,
         prior_k2=load_prior_k2(opts.against_family))
+    if hasattr(ctx, "extra") and isinstance(ctx.extra, dict):
+        ctx.extra["gharchive"] = gh_meta
+    elif hasattr(ctx, "audit") and isinstance(ctx.audit, dict):
+        ctx.audit["gharchive"] = gh_meta
+    elif hasattr(ctx, "metadata") and isinstance(ctx.metadata, dict):
+        ctx.metadata["gharchive"] = gh_meta
+    return ctx
 
 
 def _clean_upstream(up: dict[str, Any]) -> dict[str, Any]:
