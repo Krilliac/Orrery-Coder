@@ -174,7 +174,10 @@ def _parse_fp8_to_bf16_decay_step_linear(line: str) -> int | None:
 def _finite_float_or_none(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    fv = float(value)
+    try:
+        fv = float(value)
+    except OverflowError:
+        return None
     if not math.isfinite(fv):
         return None
     return fv
@@ -736,11 +739,18 @@ def compare_eval_trajectories(
             live_step = latest_eval_step
         else:
             live_step = rep_latest_step
+        eval_est_tok_f = _finite_float_or_none(eval_est_tok)
+        est_tok_f = _finite_float_or_none(est_tok)
+        target_tokens_f = _finite_float_or_none(target_tokens)
         eval_pct_target = (
-            round(100.0 * float(eval_est_tok) / float(target_tokens), 4) if eval_est_tok is not None else None
+            _round_or_none(100.0 * eval_est_tok_f / target_tokens_f, 4)
+            if (eval_est_tok_f is not None and target_tokens_f is not None and target_tokens_f > 0.0)
+            else None
         )
         live_pct_target = (
-            round(100.0 * float(est_tok) / float(target_tokens), 4) if est_tok is not None else None
+            _round_or_none(100.0 * est_tok_f / target_tokens_f, 4)
+            if (est_tok_f is not None and target_tokens_f is not None and target_tokens_f > 0.0)
+            else None
         )
         pct_target = live_pct_target
 
@@ -756,9 +766,10 @@ def compare_eval_trajectories(
         sign_flips = _count_delta_sign_flips(raw_pts)
 
         # Convert 100M-token plateau threshold to 1k-step threshold using tokens_per_step when available.
+        tps_f = _finite_float_or_none(tps)
         plateau_abs_bpb_per_1k = (
-            plat_100m * (float(tps) * 1000.0) / 100_000_000.0
-            if (tps is not None and tps > 0)
+            plat_100m * (tps_f * 1000.0) / 100_000_000.0
+            if (tps_f is not None and tps_f > 0.0)
             else plat_100m
         )
 
@@ -895,7 +906,11 @@ def compare_eval_trajectories(
                 "Run is ready for cosine anneal: target token horizon reached or overall/sub-family gains plateaued."
             )
         elif (pct_target is not None and pct_target >= 75.0) or (
-            total_fams > 0 and plat_or_bounce_frac >= 0.50 and (shallow_overall or recent_bpb_per_100m is None or abs(recent_bpb_per_100m) <= plat_100m * 4.0)
+            not macro_bounce
+            and total_fams > 0
+            and atl_frac < 0.25
+            and plat_or_bounce_frac >= 0.50
+            and (shallow_overall or recent_bpb_per_100m is None or abs(recent_bpb_per_100m) <= plat_100m * 4.0)
         ):
             anneal_status = "approaching_anneal_window"
             recommended_checkpoint_action = "prepare_anneal_checkpoint_next_eval"
@@ -915,16 +930,24 @@ def compare_eval_trajectories(
                 )
 
         latest_tok_per_s = _finite_float_or_none(report.get("latest_tok_per_s"))
-        anneal_trigger_tokens = int(round(target_tokens * asf))
-        tokens_to_anneal_window = max(0, anneal_trigger_tokens - est_tok) if est_tok is not None else None
-        steps_to_anneal_window = (
-            int(math.ceil(tokens_to_anneal_window / float(tps)))
-            if (tokens_to_anneal_window is not None and tps is not None and tps > 0)
+        try:
+            anneal_trigger_tokens: int | None = int(round(target_tokens * asf))
+        except OverflowError:
+            anneal_trigger_tokens = None
+        tokens_to_anneal_window = (
+            max(0, anneal_trigger_tokens - est_tok)
+            if (anneal_trigger_tokens is not None and est_tok is not None)
             else None
         )
+        tokens_to_anneal_f = _finite_float_or_none(tokens_to_anneal_window)
+        if tokens_to_anneal_f is not None and tps_f is not None and tps_f > 0.0:
+            raw_steps = tokens_to_anneal_f / tps_f
+            steps_to_anneal_window = int(math.ceil(raw_steps)) if math.isfinite(raw_steps) else None
+        else:
+            steps_to_anneal_window = None
         estimated_seconds_to_anneal_window = (
-            _round_or_none(tokens_to_anneal_window / float(latest_tok_per_s), 1)
-            if (tokens_to_anneal_window is not None and latest_tok_per_s is not None and latest_tok_per_s > 0.0)
+            _round_or_none(tokens_to_anneal_f / latest_tok_per_s, 1)
+            if (tokens_to_anneal_f is not None and latest_tok_per_s is not None and latest_tok_per_s > 0.0)
             else None
         )
         fam_streaks = [

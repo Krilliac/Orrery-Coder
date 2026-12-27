@@ -2516,7 +2516,12 @@ def _load_readonly_array_no_mmap(
 
 
 class PinnedShardLoader:
-    """Memory-mapped uint16 shard loader with disjoint worker partitioning, pinned ring H2D, and exact resume.
+    """Uint16 shard loader with disjoint worker partitioning, pinned ring H2D, and exact resume.
+
+    Defaults to memory-mapped reads (``use_mmap=True``); pass ``use_mmap=False`` or set
+    ``ORRERY_DISABLE_MMAP=1`` (also ``true``/``yes``/``on``) to load both ``uint16`` token shards
+    and ``uint8`` sidecars via regular buffered file I/O (``_load_readonly_array_no_mmap``, zero
+    ``mmap``), which avoids Windows commit-charge pressure during concurrent training.
 
     ``bin_path`` is one shard file or an ordered sequence of shard files that are read as a single
     concatenated token stream. The worker slice ``[shard_start, shard_end)`` is taken from that stream.
@@ -2533,14 +2538,17 @@ class PinnedShardLoader:
     in flight, whatever the ring size and however many batches the caller queues. On CPU there are no
     events.
 
-    Ownership/threading: owns its mmaps, host staging ring and ring events; use from one thread only;
-    ``close()`` releases the mmaps (needed on Windows before the files can be replaced). Hot path
-    (``next_batch``): no allocation on CUDA after each slot's first use (ring buffers and events are
-    reused), one or two mmap-to-host copies, one event wait (normally already complete) and one event
-    record per call. With ``doc_shuffle`` there is one copy per document piece, and with ``fim_rate > 0``
-    a ``default_rng`` and an ``np.concatenate`` per row; both run synchronously in the caller.
+    Ownership/threading: owns its shard arrays (mmaps when ``use_mmap=True``, read-only buffered
+    ``np.ndarray`` objects when ``use_mmap=False`` or ``ORRERY_DISABLE_MMAP=1``), host staging ring
+    and ring events; use from one thread only; ``close()`` releases both mmaps and buffered arrays
+    (needed on Windows before memory-mapped files can be replaced). Hot path (``next_batch``): no
+    allocation on CUDA after each slot's first use (ring buffers and events are reused), one or two
+    array-to-host copies, one event wait (normally already complete) and one event record per call.
+    With ``doc_shuffle`` there is one copy per document piece, and with ``fim_rate > 0`` a
+    ``default_rng`` and an ``np.concatenate`` per row; both run synchronously in the caller.
 
-    Sidecars (``sidecars={name: SidecarSpec}``): per-token ``uint8`` arrays that are memory-mapped with the same
+    Sidecars (``sidecars={name: SidecarSpec}``): per-token ``uint8`` arrays loaded with the same
+    ``use_mmap`` / ``ORRERY_DISABLE_MMAP`` mode (via ``np.memmap`` or ``_load_readonly_array_no_mmap``),
     slice, document-permutation, ring and epoch logic as the tokens, so ``side[name][r, t]`` always describes
     ``x[r, t]``. The FIM rewrite gathers them with the source index of ``apply_fim_row`` (inserted sentinels take
     ``fill_inserted``). With sidecars ``next_batch`` returns ``(x, y, side)`` where ``side`` maps each name to a
@@ -3544,7 +3552,7 @@ class PinnedShardLoader:
         self._perm_key = None
 
     def close(self) -> None:
-        """Explicitly release underlying mmap handles (important on Windows)."""
+        """Explicitly release underlying mmap handles and read-only buffered arrays (important on Windows)."""
         if getattr(self, "_ring_events", None):
             try:
                 self._wait_ring_events()

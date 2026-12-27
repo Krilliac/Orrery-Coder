@@ -23,7 +23,7 @@ import zipfile
 import zlib
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 import numpy as np
 
@@ -64,6 +64,7 @@ from orrery.cplm_lexical import (
     validate_tree2_draft_gate_receipt,
     validate_tree2_lazy_pregate_receipt,
 )
+from orrery.execution_guard import ExecutionRefused
 from orrery.path_confinement import (
     REPARSE_FLAG,
     assert_no_symlink_or_reparse_chain,
@@ -1654,6 +1655,8 @@ def score_richgate_10f_noc3_from_json_file(
         if not isinstance(scales_raw, list) or len(scales_raw) != 3:
             raise ValueError("scales must be a JSON list of 3 finite numbers")
         s_vals = [_require_json_finite_float(v, label="scales") for v in scales_raw]
+        if any(s < 0.0 for s in s_vals):
+            raise ValueError("scales must be non-negative finite numbers")
         scales = (s_vals[0], s_vals[1], s_vals[2])
 
     target_raw = doc["target"]
@@ -3216,6 +3219,131 @@ def emit_and_verify_golden_w2_cplm_bundle(
     }
 
 
+def inspect_checkpoint_rotation_dir(
+    run_dir: Path | str,
+    *,
+    allowed_root: Path | str | None = None,
+    keep_last: int = 2,
+) -> dict[str, Any]:
+    """Read-only confined inspection of rolling checkpoint states via ``CheckpointRotator.rotation_summary``.
+
+    Expects the standard ``CheckpointRotator`` layout ``<root>/runs/<run_id>`` so that
+    ``rotator.run_dir`` resolves strictly to ``run_dir`` and ``rotator._suffix`` matches
+    ``.pt`` rolling state files (never creates directories, never opens ``.pt`` files, zero ``mmap``).
+    """
+    if allowed_root is None:
+        raise ValueError("allowed_root is required")
+    if type(keep_last) is not int or not (1 <= keep_last <= 1024):
+        raise ValueError("keep_last must be an integer in [1, 1024]")
+    p = Path(run_dir)
+    raw_str = str(p)
+    if "\x00" in raw_str:
+        raise ValueError("NUL byte in checkpoint run_dir")
+    if ".." in p.parts:
+        raise ValueError("Parent traversal '..' not allowed in checkpoint run_dir")
+    root_real, root_pfx, root_nc, root_pfx_nc = resolve_root_dir(allowed_root, label="allowed_root")
+    reanchored_abs = reanchor_under_root(
+        p,
+        root_real,
+        root_pfx,
+        root_nc,
+        root_pfx_nc,
+        label="checkpoint run_dir",
+        allow_root=False,
+    )
+    if not reanchored_abs.startswith(root_pfx):
+        raise ValueError("checkpoint run_dir escapes allowed_root")
+    assert_no_symlink_or_reparse_chain(
+        Path(reanchored_abs), label="checkpoint run_dir", allowed_root=root_real
+    )
+    resolved = os.path.realpath(reanchored_abs)
+    if not resolved.startswith(root_pfx):
+        raise ValueError("checkpoint run_dir resolves outside allowed_root")
+    if not os.path.normcase(resolved).startswith(root_pfx_nc):
+        raise ValueError("checkpoint run_dir resolves outside allowed_root")
+    if not os.path.isdir(resolved):
+        raise ValueError("checkpoint run_dir must be an existing directory")
+
+    from orrery.checkpointing import CheckpointRotator, RUNS_DIRNAME
+
+    resolved_path = Path(resolved)
+    if resolved_path.parent == resolved_path or resolved_path.parent.name != RUNS_DIRNAME:
+        raise ValueError(
+            f"checkpoint run_dir must follow <root>/{RUNS_DIRNAME}/<run_id> layout"
+        )
+    rot_root = os.path.normpath(str(resolved_path.parent.parent))
+    rot_root_nc = os.path.normcase(rot_root)
+    if rot_root != root_real and not rot_root.startswith(root_pfx):
+        raise ValueError("checkpoint run_dir parent root escapes allowed_root")
+    if rot_root_nc != root_nc and not rot_root_nc.startswith(root_pfx_nc):
+        raise ValueError("checkpoint run_dir parent root escapes allowed_root")
+    with os.scandir(resolved) as it:
+        for entry in it:
+            if entry.is_symlink():
+                raise ValueError("checkpoint run_dir contains a symlink entry")
+            st_entry = entry.stat(follow_symlinks=False)
+            if int(getattr(st_entry, "st_file_attributes", 0) or 0) & REPARSE_FLAG:
+                raise ValueError("checkpoint run_dir contains a reparse point entry")
+    rotator = CheckpointRotator(
+        resolved_path.parent.parent / "training_state.pt",
+        run_id=resolved_path.name,
+        keep_last=keep_last,
+    )
+    rot_dir_real = os.path.realpath(str(rotator.run_dir))
+    if not rot_dir_real.startswith(root_pfx):
+        raise ValueError("checkpoint run_dir resolves outside allowed_root")
+    if not os.path.normcase(rot_dir_real).startswith(root_pfx_nc):
+        raise ValueError("checkpoint run_dir resolves outside allowed_root")
+    return {
+        "schema": "orrery_checkpoint_rotation_inspection_v1",
+        **rotator.rotation_summary(),
+    }
+
+
+def inspect_runtime_execution_protocol(
+    *,
+    probe_live_backend: bool = False,
+    adapter: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Read-only summary of backend capabilities, isolation counters, and tool protocol.
+
+    With ``probe_live_backend=False`` (default), inspection is strictly passive and zero-spawn
+    even when ``ORRERY_EXEC_ISOLATION`` is set; pass ``probe_live_backend=True`` to query the
+    live isolation backend (or supply an explicit ``adapter`` callable).
+    """
+    from orrery.exec_isolation import isolation_counters
+    from orrery.execution_guard import inspect_selected_backend_capabilities
+    from orrery.tool_protocol import tool_protocol_summary
+
+    if adapter is not None:
+        exec_backend = inspect_selected_backend_capabilities(adapter=adapter)
+    elif probe_live_backend:
+        exec_backend = inspect_selected_backend_capabilities()
+    else:
+        raw_iso = os.environ.get("ORRERY_EXEC_ISOLATION")
+        if raw_iso is None:
+            exec_backend = inspect_selected_backend_capabilities()
+        else:
+            iso_name = raw_iso.strip()
+            if not iso_name or iso_name not in ("windows-sandbox", "wsl", "auto"):
+                raise ExecutionRefused(
+                    "ORRERY_EXEC_ISOLATION names an unsupported isolation backend"
+                )
+            exec_backend = {
+                "configured": True,
+                "backend": iso_name,
+                "probed": False,
+                "capabilities": {"languages": {}, "shells": {}},
+            }
+
+    return {
+        "schema": "orrery_runtime_execution_protocol_v1",
+        "execution_backend": exec_backend,
+        "isolation_counters": isolation_counters(),
+        "tool_protocol": tool_protocol_summary(),
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     import sys as _sys
 
@@ -3241,6 +3369,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=Path,
         help="Score a single context with richgate 10f_noc3 from a confined JSON file (zero mmap)",
     )
+    grp.add_argument(
+        "--inspect-checkpoint-rotation",
+        type=Path,
+        help="Read-only inspection of rolling checkpoint states in a confined <root>/runs/<run_id> dir (zero .pt opens, zero mmap)",
+    )
+    grp.add_argument(
+        "--inspect-runtime-protocol",
+        action="store_true",
+        help="Print read-only execution backend capabilities, isolation counters, and tool protocol summary",
+    )
     parser.add_argument("--result", type=Path, default=None, help="Optional JSON result output path")
     parser.add_argument("--allowed-root", type=Path, default=None, help="Root confinement directory")
     parser.add_argument("--seed", type=int, default=17)
@@ -3258,6 +3396,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--lazy-temperature-mode", type=str, default="T0.8", help="Temperature mode for --evaluate-lazy-tree2-policy (default: T0.8)")
     parser.add_argument("--lazy-root-us", type=float, default=0.35, help="Root cost (us) for --evaluate-lazy-tree2-policy (default: 0.35)")
     parser.add_argument("--lazy-preview-us", type=float, default=0.85, help="Preview cost (us) for --evaluate-lazy-tree2-policy (default: 0.85)")
+    parser.add_argument(
+        "--probe-live-backend",
+        action="store_true",
+        help="Query the live isolation backend with --inspect-runtime-protocol (default: passive zero-spawn)",
+    )
     args = parser.parse_args(argv)
     raw_target = str(
         args.emit_golden_deployable
@@ -3267,6 +3410,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         or args.evaluate_lazy_tree2_policy
         or args.fit_lazy_tree2_json
         or args.score_richgate_10f_json
+        or args.inspect_checkpoint_rotation
+        or ("inspect_runtime_protocol" if args.inspect_runtime_protocol else None)
         or args.config
         or "cplm_turnkey"
     )
@@ -3351,6 +3496,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                 allowed_root=args.allowed_root,
             )
             printed_result = result
+        elif args.inspect_checkpoint_rotation is not None:
+            if args.allowed_root is None:
+                parser.error("--allowed-root is required with --inspect-checkpoint-rotation")
+            result = inspect_checkpoint_rotation_dir(
+                args.inspect_checkpoint_rotation,
+                allowed_root=args.allowed_root,
+            )
+            printed_result = result
+        elif args.inspect_runtime_protocol:
+            result = inspect_runtime_execution_protocol(
+                probe_live_backend=bool(args.probe_live_backend)
+            )
+            printed_result = result
         else:
             result = build_turnkey_from_config(
                 args.config,
@@ -3370,7 +3528,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         msg = _sanitize_cli_error(exc.strerror or type(exc).__name__)
         print(f"error ({target_label}): {msg}", file=_sys.stderr)
         return 2
-    except (ValueError, OverflowError, RecursionError) as exc:
+    except (ValueError, OverflowError, RecursionError, ExecutionRefused) as exc:
         print(f"error ({target_label}): {_sanitize_cli_error(str(exc))}", file=_sys.stderr)
         return 2
     print(encoded.decode("utf-8"), end="")
