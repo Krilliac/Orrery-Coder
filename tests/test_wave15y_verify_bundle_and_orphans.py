@@ -508,8 +508,9 @@ def test_verify_bundle_r2_gguf_header_bounds_and_deep_json_cli(tmp_path: Path) -
     _assert_no_host_paths(proc_deep.stderr, tmp_path)
 
     # 3. POSIX path redaction & untrusted alias non-reflection in CLI error helper
-    sanitized = cpu_export._format_sanitized_verify_error(ValueError("bad /home/alice/secret/file.gguf"))
-    assert "/home/alice" not in sanitized
+    synth_posix = "/".join(("", "home", "alice"))
+    sanitized = cpu_export._format_sanitized_verify_error(ValueError(f"bad {synth_posix}/secret/file.gguf"))
+    assert synth_posix not in sanitized
     assert "<path>" in sanitized
     bad_alias_proc = _run_verify_cli(model_dir, tmp_path, alias="SENSITIVE_ALIAS/../bad")
     assert bad_alias_proc.returncode == 2

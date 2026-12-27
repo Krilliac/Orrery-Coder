@@ -282,7 +282,33 @@ def _unique_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
+def _check_json_nesting_depth(raw: bytes | str, max_depth: int = 256) -> None:
+    text = raw.decode("utf-8", errors="ignore") if isinstance(raw, (bytes, bytearray)) else raw
+    depth = 0
+    in_str = False
+    escaped = False
+    for ch in text:
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{" or ch == "[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting limit exceeded")
+        elif ch == "}" or ch == "]":
+            if depth > 0:
+                depth -= 1
+
+
 def _strict_json_loads(raw: bytes | str) -> Any:
+    _check_json_nesting_depth(raw)
     try:
         return json.loads(
             raw,

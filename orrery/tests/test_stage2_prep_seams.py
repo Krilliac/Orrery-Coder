@@ -223,6 +223,7 @@ def test_rope_theta_override_updates_rotary_tables_and_gguf(tmp_path):
         model.set_rope_theta(float("nan"))
 
     out_hf = tmp_path / "stage2_hf"
+    model.config.bos_token_id = int(tok.bos_token_id)
     model.save_pretrained(out_hf, safe_serialization=True)
     tok.save_pretrained(out_hf)
     gguf_path = tmp_path / "stage2.gguf"

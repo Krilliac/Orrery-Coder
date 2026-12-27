@@ -754,7 +754,7 @@ def test_bounded_json_reader_and_sidecar_export_hardening(tmp_path: Path) -> Non
     bad_f.write_text('["not", "a", "dict"]', encoding="utf-8")
 
     assert read_json_file_bounded(ok_f, max_bytes=1024, allowed_root=allowed) == {"a": 1}
-    with pytest.raises(ValueError, match="outside allowed root"):
+    with pytest.raises(ValueError, match=r"outside allowed root|resolves outside"):
         read_json_file_bounded(out_f, max_bytes=1024, allowed_root=allowed)
     with pytest.raises(ValueError, match="exceeds max_bytes"):
         read_json_file_bounded(ok_f, max_bytes=2, allowed_root=allowed)

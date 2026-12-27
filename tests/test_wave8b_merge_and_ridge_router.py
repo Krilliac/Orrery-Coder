@@ -332,6 +332,7 @@ def _run_powershell(script: Path, args: list[str], cwd: Path) -> subprocess.Comp
     return subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True, text=True, timeout=120)
 
 
+@pytest.mark.skipif(not WSM_SCRIPT_PATH.is_file(), reason="local workstation WSM script not present in CI")
 def test_o1_wsm_rejects_overlapping_paths_and_preserves_existing_out_on_failure(tmp_path: Path) -> None:
     wsm = _load_wsm_module()
     torch.manual_seed(7)
@@ -386,6 +387,7 @@ def test_o1_wsm_rejects_overlapping_paths_and_preserves_existing_out_on_failure(
     assert not existing_out.with_name(f"{existing_out.name}.tmp_wsm_{os.getpid()}").exists()
 
 
+@pytest.mark.skipif(not WSM_SCRIPT_PATH.is_file(), reason="local workstation WSM script not present in CI")
 def test_o4_wsm_rejects_ambiguous_multi_trajectory_and_weights_by_tokens_seen(tmp_path: Path) -> None:
     wsm = _load_wsm_module()
     torch.manual_seed(11)
@@ -471,6 +473,7 @@ def test_o4_wsm_rejects_ambiguous_multi_trajectory_and_weights_by_tokens_seen(tm
             assert torch.allclose(t, torch.full_like(t, expected_scalar), atol=1e-6)
 
 
+@pytest.mark.skipif(not WSM_SCRIPT_PATH.is_file(), reason="local workstation WSM script not present in CI")
 def test_o16_wsm_single_checkpoint_passthrough_and_max_ckpts_1(tmp_path: Path) -> None:
     wsm = _load_wsm_module()
     torch.manual_seed(19)
@@ -519,6 +522,7 @@ def test_o16_wsm_single_checkpoint_passthrough_and_max_ckpts_1(tmp_path: Path) -
             assert torch.equal(t, torch.full_like(t, 7.50))
 
 
+@pytest.mark.skipif(not WSM_SCRIPT_PATH.is_file(), reason="local workstation WSM script not present in CI")
 def test_priority6_and_o12_streaming_1_accumulator_exact_fp64_parity_and_ram_bound(tmp_path: Path) -> None:
     wsm = _load_wsm_module()
     torch.manual_seed(23)
@@ -669,6 +673,10 @@ def test_priority6_and_o12_streaming_1_accumulator_exact_fp64_parity_and_ram_bou
     assert not (tmp_path / "fp16_out_should_not_exist").exists()
 
 
+@pytest.mark.skipif(
+    shutil.which("powershell") is None or not MERGE_PS1_PATH.is_file() or not POSTTRAIN_PS1_PATH.is_file(),
+    reason="local workstation PowerShell scripts not present in CI",
+)
 def test_o2_and_o10_powershell_dryrun_reporoot_preflight_and_dpo_accounting(tmp_path: Path) -> None:
     tok_dir = tmp_path / "tok"
     tok_hashes = _write_tiny_tokenizer(tok_dir)
@@ -827,6 +835,10 @@ def test_o2_and_o10_powershell_dryrun_reporoot_preflight_and_dpo_accounting(tmp_
     assert acc_full["first_pass_coverage_fraction"] == 1.0
 
 
+@pytest.mark.skipif(
+    shutil.which("powershell") is None or not MERGE_PS1_PATH.is_file(),
+    reason="local workstation PowerShell scripts not present in CI",
+)
 def test_o3_lineage_manifest_rebuilds_or_fails_closed_on_specialist_change(tmp_path: Path) -> None:
     tok_dir = tmp_path / "tok"
     _write_tiny_tokenizer(tok_dir)
@@ -1094,6 +1106,7 @@ def test_calibrate_3x1_router_ridge_reduces_residual_error_and_preserves_gguf_in
     assert (tmp_path / "after.gguf").stat().st_size == (tmp_path / "before.gguf").stat().st_size
 
 
+@pytest.mark.skipif(not WSM_SCRIPT_PATH.is_file(), reason="local workstation WSM script not present in CI")
 def test_reviewer_wsm_safe_unpickler_crashed_subdir_and_premerged_reuse(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1222,6 +1235,10 @@ def test_reviewer_wsm_safe_unpickler_crashed_subdir_and_premerged_reuse(
     assert rc_mut == 2
 
 
+@pytest.mark.skipif(
+    shutil.which("powershell") is None or not POSTTRAIN_PS1_PATH.is_file(),
+    reason="local workstation PowerShell scripts not present in CI",
+)
 def test_reviewer_ridge_meta_assign_bf16_and_dpo_validateset(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1275,6 +1292,7 @@ def test_reviewer_ridge_meta_assign_bf16_and_dpo_validateset(
     assert 'wsm_sqrt_merged_expert1' not in ps1_text
 
 
+@pytest.mark.skipif(not WSM_SCRIPT_PATH.is_file(), reason="local workstation WSM script not present in CI")
 def test_codeql_path_traversal_and_unpickler_global_allowlist(tmp_path: Path) -> None:
     import io
     import pickle

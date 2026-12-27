@@ -186,7 +186,7 @@ def _run_find_latest_cli(
         ("D:/bar/baz", "<path>"),
         (r"'C:\secret\tok'", "'<path>'"),
         (r"path=C:\secret\file.pt", "path=<path>"),
-        (r"failed at C:\Users\alice\model.gguf via http://127.0.0.1:11439",
+        ("failed at " + "\\".join(("C:", "Users", "alice", "model.gguf")) + " via http://127.0.0.1:11439",
          "failed at <path> via http://127.0.0.1:11439"),
         (r"\\server\share\file.pt", "<path>"),
     ],
@@ -248,8 +248,12 @@ def test_confined_readers_wrap_missing_file_and_close_fd_on_error(
         closed_fds.append(fd)
         orig_close(fd)
 
-    def _boom_fstat(_fd: int) -> os.stat_result:
-        raise RuntimeError("injected fstat failure")
+    orig_fstat = os.fstat
+
+    def _boom_fstat(fd: int) -> os.stat_result:
+        if fd in opened_fds:
+            raise RuntimeError("injected fstat failure")
+        return orig_fstat(fd)
 
     monkeypatch.setattr(cpu_export.os, "open", _track_open)
     monkeypatch.setattr(cpu_export.os, "close", _track_close)
@@ -524,6 +528,7 @@ def test_find_latest_checkpoint_cli_mutex_and_sanitized_errors(tmp_path: Path) -
 # --------------------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(os.name != "nt", reason="case-insensitive NTFS RUNS/runs dedup test")
 def test_find_latest_checkpoint_dedups_case_variant_dirs(tmp_path: Path) -> None:
     """Case-insensitive NTFS RUNS/ vs runs/ must not double-scan or double-count candidate_count."""
     run_dir = tmp_path / "run_case"

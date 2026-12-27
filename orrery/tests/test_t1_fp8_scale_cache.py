@@ -55,7 +55,14 @@ def test_cross_ga_32_microbatches_single_miss_and_bit_exact_scale(recipe: str, m
 
     assert compute_calls == 1
     stats = lp.get_ocp_fp8_weight_scale_cache_stats(mod)
-    assert stats == {"hits": 31, "misses": 1, "invalidations": 0, "modules": 1}
+    assert stats == {
+        "hits": 31,
+        "misses": 1,
+        "invalidations": 0,
+        "modules": 1,
+        "scale_checked_layers": 0,
+        "scale_mismatch_layers": 0,
+    }
 
     # All 32 microbatches receive the exact same cached scale tensor object.
     assert all(s is scales[0] for s in scales)
@@ -104,6 +111,8 @@ def test_inplace_weight_mutation_and_generation_bump_invalidates_stale_scale(rec
         "misses": 2,
         "invalidations": 0,
         "modules": 2,
+        "scale_checked_layers": 0,
+        "scale_mismatch_layers": 0,
     }
 
     # Simulate in-place optimizer.step() / DiLoCo pull / checkpoint load mutating weights in place.
@@ -138,6 +147,8 @@ def test_inplace_weight_mutation_and_generation_bump_invalidates_stale_scale(rec
         "misses": 4,
         "invalidations": 4,
         "modules": 2,
+        "scale_checked_layers": 0,
+        "scale_mismatch_layers": 0,
     }
 
 
@@ -234,6 +245,8 @@ def test_forward_backward_end_to_end_gradient_parity_across_4_microbatches(recip
         "misses": 0,
         "invalidations": 0,
         "modules": 1,
+        "scale_checked_layers": 0,
+        "scale_mismatch_layers": 0,
     }
 
     # Run cached across the same 4 microbatches (accumulating gradients).
@@ -257,6 +270,8 @@ def test_forward_backward_end_to_end_gradient_parity_across_4_microbatches(recip
         "misses": 1,
         "invalidations": 0,
         "modules": 1,
+        "scale_checked_layers": 0,
+        "scale_mismatch_layers": 0,
     }
 
     # Exact bit-for-bit forward & gradient parity (dx, dw, db) vs cache_weight_scales=False.

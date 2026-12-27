@@ -959,7 +959,7 @@ def test_daybreak_8_export_gguf_rejects_weight_map_path_traversal_and_escaping_s
             json.dumps({"metadata": {}, "weight_map": {"model.norm.weight": "escaped.safetensors"}}),
             encoding="utf-8",
         )
-        with pytest.raises(ValueError, match="outside checkpoint root"):
+        with pytest.raises(ValueError, match=r"outside checkpoint root|Refusing symlink/reparse shard"):
             _CheckpointTensorStore(ckpt_dir)
         esc_link.unlink()
 

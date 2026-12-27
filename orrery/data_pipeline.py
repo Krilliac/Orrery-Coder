@@ -2198,7 +2198,10 @@ def sidecar_specs_from_ast_report(
     immutable specs own canonical paths and digests only, with no retained handles or thread
     affinity. Keep the dataset stable after constructing these path-only specs.
     """
-    report_path = Path(report_path)
+    raw_rp = os.fspath(report_path)
+    if raw_rp[:8].upper() == "\\\\?\\UNC\\" or raw_rp[:4] in ("\\\\?\\", "\\\\.\\") or raw_rp.startswith(("\\\\", "//")):
+        raise ValueError("AST report path must use local paths")
+    report_path = Path(raw_rp)
     if report_root is not None:
         raw_root = os.fspath(report_root)
         if raw_root[:8].upper() == "\\\\?\\UNC\\" or raw_root.removeprefix("\\\\?\\").startswith(("\\\\", "//")):
@@ -2258,7 +2261,9 @@ def sidecar_specs_from_ast_report(
         stream, canonical_path = _open_ast_report_file(path, root)
         with stream:
             if verify and hashlib.file_digest(stream, "sha256").hexdigest() != digest:
-                raise ValueError(f"{report_path}: sidecar {filename!r} sha256 differs from the report")
+                raise ValueError(
+                    f"{report_path}: manifest pins sidecar {filename!r} whose sha256 differs from the report"
+                )
         paths.append(canonical_path)
         digests.append(digest)
     return {name: SidecarSpec(paths, sha256=digests, fill_inserted=0, fill_pad=0, verified=bool(verify))}

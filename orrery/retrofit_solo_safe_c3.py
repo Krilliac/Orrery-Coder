@@ -9,6 +9,7 @@ inline `realpath` containment, cap JSON/header sizes at 4 MiB, copy source shard
 from __future__ import annotations
 
 import argparse
+import contextvars
 import hashlib
 import json
 import math
@@ -68,8 +69,11 @@ _WR_APPEND_FLAGS = (
 )
 
 
+_FORBID_MMAP_ACTIVE = contextvars.ContextVar("_FORBID_MMAP_ACTIVE", default=False)
+
+
 def forbid_mmap(event: str, _args: Any) -> None:
-    if event == "mmap.__new__":
+    if event == "mmap.__new__" and _FORBID_MMAP_ACTIVE.get():
         raise RuntimeError("mmap disabled")
 
 
@@ -896,6 +900,14 @@ def main(argv: list[str] | None = None) -> int:
         sys.addaudithook(forbid_mmap)
     except RuntimeError:
         pass
+    guard_tok = _FORBID_MMAP_ACTIVE.set(True)
+    try:
+        return _main_impl(argv)
+    finally:
+        _FORBID_MMAP_ACTIVE.reset(guard_tok)
+
+
+def _main_impl(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--src", type=Path, required=True, help="Merged ordinary HF 3x1 directory")
     parser.add_argument("--dst", type=Path, default=None, help="Fresh output directory (required for convert)")

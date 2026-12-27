@@ -11645,7 +11645,7 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
 
     @torch.no_grad()
     def apply_post_optimizer_moe_router_maintenance(
-        self, *, frozen_prefixes: dict[int, int] | None = None
+        self, *, frozen_prefixes: dict[int, int] | None = None, _sync_mode: str = "diag"
     ) -> dict[str, Any]:
         """Post-optimizer aux-loss-free router bias update delegating to ``FlexOlmoMoEFFN.update_router_bias_``.
 
@@ -11739,7 +11739,7 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         updated_layers = 0
         min_bias: float | None = None
         max_bias: float | None = None
-        if summary_rows:
+        if summary_rows and _sync_mode == "diag":
             batch_vals = torch.stack(summary_rows, dim=0).detach().cpu().tolist()
             for upd_f, b_min, b_max in batch_vals:
                 if upd_f > 0.5:
@@ -11748,6 +11748,8 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                         min_bias = b_min if min_bias is None else min(min_bias, b_min)
                     if math.isfinite(b_max):
                         max_bias = b_max if max_bias is None else max(max_bias, b_max)
+        elif summary_rows and _sync_mode == "count":
+            updated_layers = int(torch.stack(summary_rows, dim=0)[:, 0].gt(0.5).sum().item())
         # Clear accumulated stats on disabled/frozen MoE blocks at the same accepted-step boundary.
         active_ids = {id(m) for m in mods}
         for m in self.modules():
@@ -11764,7 +11766,10 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         self, *, return_count: bool = True, frozen_prefixes: dict[int, int] | None = None
     ) -> int:
         """Vectorized aux-loss-free `exp_probs_b` update across all MoE blocks (DDP-safe)."""
-        diag = self.apply_post_optimizer_moe_router_maintenance(frozen_prefixes=frozen_prefixes)
+        diag = self.apply_post_optimizer_moe_router_maintenance(
+            frozen_prefixes=frozen_prefixes,
+            _sync_mode=("count" if return_count else "none"),
+        )
         return int(diag["updated_layers"]) if return_count else 0
 
     def parameter_summary(self) -> dict[str, int]:

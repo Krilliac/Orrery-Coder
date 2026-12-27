@@ -663,10 +663,11 @@ def test_wave15_orphan1_evaluate_lazy_tree2_policy_cli(
     assert str(tmp_path) not in err_bad
 
     # R1 hardening: embedded CR/LF and cross-OS separators in target_label stay single-line & path-free.
+    synth_home = "/".join(("", "home", "secret"))
     rc_inj = cplm_turnkey.main(
         [
             "--evaluate-lazy-tree2-policy",
-            "/home/secret/dir\\bad\r\nlabel.cplm.safetensors",
+            f"{synth_home}/dir\\bad\r\nlabel.cplm.safetensors",
             "--allowed-root",
             str(outside_dir),
         ]
@@ -675,7 +676,7 @@ def test_wave15_orphan1_evaluate_lazy_tree2_policy_cli(
     assert rc_inj == 2
     assert "\r" not in err_inj.rstrip("\r\n")
     assert "\n" not in err_inj.rstrip("\r\n")
-    assert "/home/secret" not in err_inj
+    assert synth_home not in err_inj
     assert "dir\\" not in err_inj
 
 

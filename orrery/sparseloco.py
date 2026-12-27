@@ -1838,7 +1838,7 @@ class AsymmetricDiLoCoCoordinator:
         ):
             raise RuntimeError("Cannot refresh DiLoCo anchor weights while transport is running")
         ckpt_id = checkpoint_id if isinstance(checkpoint_id, str) and checkpoint_id.strip() else "unspecified"
-        cur = canonical_state_dict(model)
+        cur = {k: v for k, v in canonical_state_dict(model).items() if k not in self.aliases}
         expected_keys = set(self.weights.keys())
         actual_keys = set(cur.keys())
         missing = sorted(expected_keys - actual_keys)

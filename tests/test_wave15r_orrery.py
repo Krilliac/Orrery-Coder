@@ -300,6 +300,7 @@ def _make_deployable_lazy_companion(
 # Section 1 — Case-Normalized Windows Root Confinement & Sidecar Receipt Check
 # ===========================================================================
 
+@pytest.mark.skipif(os.name != "nt", reason="case-insensitive NTFS confinement test")
 @pytest.mark.parametrize("w2_format", ("pq2_0", "q4_0"))
 def test_case_variant_windows_confinement_bundle_and_w2_repack(
     tmp_path: Path, w2_format: str
