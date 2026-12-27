@@ -1889,6 +1889,20 @@ class AsymmetricDiLoCoCoordinator:
             v = cur[k]
             self.weights[k].copy_(v.detach().float().cpu() if v.is_floating_point() else v.detach().cpu())
 
+    def resume_coordinator_anchor(
+        self,
+        model: torch.nn.Module,
+        *,
+        checkpoint_id: str | None = None,
+        global_tokens_seen: int | None = None,
+    ) -> dict[str, Any]:
+        """Stopped-transport checkpoint-resume entry point refreshing anchor weights (and optional position)."""
+        receipt = self.refresh_anchor_on_resume(model, checkpoint_id=checkpoint_id)
+        if global_tokens_seen is not None:
+            receipt["previous_global_tokens_seen"] = self.reset_global_position(global_tokens_seen)
+            receipt["global_tokens_seen"] = int(self.global_tokens_seen)
+        return receipt
+
     def start_transport(
         self,
         host: str,

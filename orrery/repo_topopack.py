@@ -1766,13 +1766,24 @@ def order_repo_files(
     return [[(units[u][0], unit_texts[u]) for u in row] for row in windows]
 
 
+def _sanitize_cli_error(msg: str) -> str:
+    """Scrub raw host paths from CLI stderr ValueError messages."""
+    flat = " ".join(str(msg).splitlines())
+    return re.sub(
+        r"[A-Za-z]:[\\/][^\s'\"`,;)]*|/(?:home|users|tmp|var|etc|mnt|opt)/[^\s'\"`,;)]*",
+        "<path>",
+        flat,
+        flags=re.IGNORECASE,
+    )
+
+
 def _assert_no_symlink_or_reparse_chain(
     raw_path: Path, *, label: str, allowed_root: str | Path | None = None
 ) -> None:
     """Reject symlinks and Windows reparse points on `raw_path` and its ancestors before `realpath()`."""
     raw_str = str(raw_path)
     if "\x00" in raw_str:
-        raise ValueError(f"Unsafe NUL byte in {label}: {raw_path!r}")
+        raise ValueError(f"Unsafe NUL byte in {label}")
     reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
     seen: set[str] = set()
 
@@ -1785,11 +1796,11 @@ def _assert_no_symlink_or_reparse_chain(
         except FileNotFoundError:
             return
         except OSError as exc:
-            raise ValueError(f"Cannot inspect {label} path component {cand}: {exc}") from exc
+            raise ValueError(f"Cannot inspect {label} path component: {exc.strerror or type(exc).__name__}") from exc
         if stat.S_ISLNK(st.st_mode):
-            raise ValueError(f"Refusing symlink in {label} path component: {cand}")
+            raise ValueError(f"Refusing symlink in {label} path component")
         if int(getattr(st, "st_file_attributes", 0) or 0) & reparse_flag:
-            raise ValueError(f"Refusing reparse point in {label} path component: {cand}")
+            raise ValueError(f"Refusing reparse point in {label} path component")
 
     if allowed_root is not None:
         root_real = os.path.realpath(str(allowed_root))
@@ -1801,7 +1812,7 @@ def _assert_no_symlink_or_reparse_chain(
         if (cand_abs != root_real and not cand_abs.startswith(root_pfx)) or (
             cand_nc != root_nc and not cand_nc.startswith(root_pfx_nc)
         ):
-            raise ValueError(f"{label} escapes allowed_root: {raw_path}")
+            raise ValueError(f"{label} escapes allowed_root")
         _visit(root_real)
         rel = os.path.relpath(cand_abs, root_real)
         if rel not in ("", "."):
@@ -1810,19 +1821,19 @@ def _assert_no_symlink_or_reparse_chain(
                 if part in ("", "."):
                     continue
                 if part == "..":
-                    raise ValueError(f"{label} escapes allowed_root: {raw_path}")
+                    raise ValueError(f"{label} escapes allowed_root")
                 cur_s = os.path.join(cur_s, part)
                 cur_abs = os.path.abspath(cur_s)
                 if (cur_abs != root_real and not cur_abs.startswith(root_pfx)) or (
                     os.path.normcase(cur_abs) != root_nc and not os.path.normcase(cur_abs).startswith(root_pfx_nc)
                 ):
-                    raise ValueError(f"{label} escapes allowed_root: {raw_path}")
+                    raise ValueError(f"{label} escapes allowed_root")
                 if os.path.lexists(cur_abs):
                     st_cur = os.lstat(cur_abs)
                     if stat.S_ISLNK(st_cur.st_mode):
-                        raise ValueError(f"Refusing symlink in {label} path component: {cur_abs}")
+                        raise ValueError(f"Refusing symlink in {label} path component")
                     if int(getattr(st_cur, "st_file_attributes", 0) or 0) & reparse_flag:
-                        raise ValueError(f"Refusing reparse point in {label} path component: {cur_abs}")
+                        raise ValueError(f"Refusing reparse point in {label} path component")
         return
 
     candidates: list[str] = []
@@ -1963,8 +1974,260 @@ def format_repo_topopack_summary_text(summary: Mapping[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _atomic_write_bytes_confined(
+    dest_path: Path | str,
+    payload: bytes,
+    *,
+    allowed_root: Path | str,
+    label: str,
+) -> str:
+    """Atomically write ``payload`` inside ``allowed_root`` without following symlinks/reparse points."""
+    import tempfile
+
+    _assert_no_symlink_or_reparse_chain(Path(allowed_root), label="allowed_root")
+    root_real = os.path.realpath(str(allowed_root))
+    if not os.path.isdir(root_real):
+        raise ValueError("allowed_root must be an existing directory")
+    root_pfx = root_real if root_real.endswith(os.sep) else root_real + os.sep
+    root_nc = os.path.normcase(root_real)
+    root_pfx_nc = os.path.normcase(root_pfx)
+    _assert_no_symlink_or_reparse_chain(Path(dest_path), label=label, allowed_root=root_real)
+    out_real = os.path.realpath(os.path.abspath(str(dest_path)))
+    if not out_real.startswith(root_pfx) or not os.path.normcase(out_real).startswith(root_pfx_nc):
+        raise ValueError(f"{label} escapes allowed_root")
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    if os.path.lexists(out_real):
+        st_out = os.lstat(out_real)
+        if stat.S_ISLNK(st_out.st_mode) or (int(getattr(st_out, "st_file_attributes", 0) or 0) & reparse_flag):
+            raise ValueError(f"Refusing symlink/reparse {label}")
+        if not stat.S_ISREG(st_out.st_mode):
+            raise ValueError(f"{label} must be a regular file")
+    out_parent_real = os.path.realpath(os.path.dirname(out_real))
+    out_parent_nc = os.path.normcase(out_parent_real)
+    if (out_parent_real != root_real and not out_parent_real.startswith(root_pfx)) or (
+        out_parent_nc != root_nc and not out_parent_nc.startswith(root_pfx_nc)
+    ):
+        raise ValueError(f"{label} parent escapes allowed_root")
+    os.makedirs(out_parent_real, exist_ok=True)
+    tmp_real: str | None = None
+    tmp_confined = False
+    tfd = -1
+    try:
+        tfd, tmp_path = tempfile.mkstemp(prefix=".topopack_", suffix=".tmp", dir=out_parent_real)
+        st_tfd = os.fstat(tfd)
+        if not stat.S_ISREG(st_tfd.st_mode):
+            raise ValueError(f"Temp {label} is not a regular file")
+        tmp_real = os.path.realpath(tmp_path)
+        if not tmp_real.startswith(root_pfx) or not os.path.normcase(tmp_real).startswith(root_pfx_nc):
+            raise ValueError(f"Temp {label} escapes allowed_root")
+        tmp_confined = True
+        with os.fdopen(tfd, "wb") as tfh:
+            tfd = -1
+            tfh.write(payload)
+            tfh.flush()
+            os.fsync(tfh.fileno())
+        st_tmp = os.lstat(tmp_real)
+        if (
+            not stat.S_ISREG(st_tmp.st_mode)
+            or stat.S_ISLNK(st_tmp.st_mode)
+            or (int(getattr(st_tmp, "st_file_attributes", 0) or 0) & reparse_flag)
+        ):
+            raise ValueError(f"Temp {label} is not a regular file")
+        if os.path.lexists(out_real):
+            st_dst = os.lstat(out_real)
+            if (
+                not stat.S_ISREG(st_dst.st_mode)
+                or stat.S_ISLNK(st_dst.st_mode)
+                or (int(getattr(st_dst, "st_file_attributes", 0) or 0) & reparse_flag)
+            ):
+                raise ValueError(f"Refusing non-regular or symlink/reparse {label}")
+        os.replace(tmp_real, out_real)
+        tmp_confined = False
+        return out_real
+    finally:
+        if tfd >= 0:
+            os.close(tfd)
+        if tmp_confined and tmp_real is not None and os.path.lexists(tmp_real):
+            try:
+                st_clean = os.lstat(tmp_real)
+                if (
+                    stat.S_ISREG(st_clean.st_mode)
+                    and not stat.S_ISLNK(st_clean.st_mode)
+                    and not (int(getattr(st_clean, "st_file_attributes", 0) or 0) & reparse_flag)
+                ):
+                    os.unlink(tmp_real)
+            except OSError:
+                pass
+
+
+def build_repo_topopack_from_dir(
+    input_dir: Path | str,
+    manifest_out: Path | str,
+    packed_tokens_out: Path | str,
+    *,
+    allowed_root: Path | str,
+    repo_name: str | None = None,
+    file_sep_id: int = 15,
+    capacity: int = 8192,
+    chunk_target: int = 3900,
+    reserve: int | None = None,
+    passes: int = 2,
+    radius: int = 8,
+    order_policy: str = "causal_v1",
+    max_files: int = 10_000,
+    max_file_bytes: int = 8_000_000,
+    max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES,
+) -> dict[str, Any]:
+    """Confined zero-mmap directory scanner wrapping ``build_repo_topopack_manifest`` + atomic artifact emit."""
+    import json
+    from array import array
+
+    _assert_no_symlink_or_reparse_chain(Path(allowed_root), label="allowed_root")
+    root_real = os.path.realpath(str(allowed_root))
+    if not os.path.isdir(root_real):
+        raise ValueError("allowed_root must be an existing directory")
+    root_pfx = root_real if root_real.endswith(os.sep) else root_real + os.sep
+    root_nc = os.path.normcase(root_real)
+    root_pfx_nc = os.path.normcase(root_pfx)
+
+    _assert_no_symlink_or_reparse_chain(Path(input_dir), label="input_dir", allowed_root=root_real)
+    in_real = os.path.realpath(os.path.abspath(str(input_dir)))
+    if (in_real != root_real and not in_real.startswith(root_pfx)) or (
+        os.path.normcase(in_real) != root_nc and not os.path.normcase(in_real).startswith(root_pfx_nc)
+    ):
+        raise ValueError("input_dir escapes allowed_root")
+    if not os.path.isdir(in_real):
+        raise FileNotFoundError("input_dir does not exist or is not a directory")
+    in_pfx = in_real if in_real.endswith(os.sep) else in_real + os.sep
+    in_pfx_nc = os.path.normcase(in_pfx)
+
+    max_files_i = _integer(max_files, "max_files", minimum=1)
+    max_bytes_i = _integer(max_file_bytes, "max_file_bytes", minimum=1)
+    max_total_bytes_i = _integer(max_total_bytes, "max_total_bytes", minimum=1)
+    is_junction = getattr(os.path, "isjunction", lambda _p: False)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    rd_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+
+    files: list[tuple[str, str]] = []
+    total_bytes = 0
+    for directory, subdirs, names in os.walk(in_real, followlinks=False):
+        kept_subdirs: list[str] = []
+        for d in sorted(subdirs):
+            if d in {".git", "__pycache__", "node_modules", ".pytest_cache"}:
+                continue
+            full_d_abs = os.path.abspath(os.path.join(directory, d))
+            if not full_d_abs.startswith(in_pfx) or not os.path.normcase(full_d_abs).startswith(in_pfx_nc):
+                continue
+            try:
+                st_d = os.lstat(full_d_abs)
+            except OSError:
+                continue
+            if (
+                os.path.islink(full_d_abs)
+                or is_junction(full_d_abs)
+                or stat.S_ISLNK(st_d.st_mode)
+                or (int(getattr(st_d, "st_file_attributes", 0) or 0) & reparse_flag)
+            ):
+                continue
+            kept_subdirs.append(d)
+        subdirs[:] = kept_subdirs
+        for name in sorted(names):
+            full_f_abs = os.path.abspath(os.path.join(directory, name))
+            if not full_f_abs.startswith(in_pfx) or not os.path.normcase(full_f_abs).startswith(in_pfx_nc):
+                continue
+            try:
+                st_f = os.lstat(full_f_abs)
+            except OSError:
+                continue
+            if (
+                os.path.islink(full_f_abs)
+                or is_junction(full_f_abs)
+                or stat.S_ISLNK(st_f.st_mode)
+                or (int(getattr(st_f, "st_file_attributes", 0) or 0) & reparse_flag)
+                or not stat.S_ISREG(st_f.st_mode)
+            ):
+                continue
+            if os.path.splitext(name)[1].lower() not in LANGUAGE:
+                continue
+            if len(files) >= max_files_i:
+                raise ValueError(f"input_dir exceeds max_files limit ({max_files_i})")
+            resolved_f = os.path.realpath(full_f_abs)
+            if not resolved_f.startswith(in_pfx) or not os.path.normcase(resolved_f).startswith(in_pfx_nc):
+                raise ValueError("source file escapes input_dir")
+            st_res = os.lstat(resolved_f)
+            if (
+                stat.S_ISLNK(st_res.st_mode)
+                or (int(getattr(st_res, "st_file_attributes", 0) or 0) & reparse_flag)
+                or not stat.S_ISREG(st_res.st_mode)
+            ):
+                raise ValueError("source path is not a regular file")
+            rfd = os.open(resolved_f, rd_flags)
+            try:
+                st_open = os.fstat(rfd)
+                if not stat.S_ISREG(st_open.st_mode) or (st_open.st_dev, st_open.st_ino, st_open.st_size) != (
+                    st_res.st_dev, st_res.st_ino, st_res.st_size
+                ):
+                    raise ValueError("source path changed during open")
+                if int(st_open.st_size) > max_bytes_i:
+                    raise ValueError(f"source file exceeds max_file_bytes limit ({max_bytes_i})")
+                if total_bytes + int(st_open.st_size) > max_total_bytes_i:
+                    raise ValueError(f"input_dir exceeds max_total_bytes limit ({max_total_bytes_i})")
+                read_limit = min(max_bytes_i, max_total_bytes_i - total_bytes)
+                with os.fdopen(rfd, "rb", closefd=False) as fh:
+                    raw = fh.read(read_limit + 1)
+            finally:
+                os.close(rfd)
+            if len(raw) > max_bytes_i or total_bytes + len(raw) > max_total_bytes_i:
+                raise ValueError("source file exceeded scan byte budget during read")
+            total_bytes += len(raw)
+            rel = _validate_rel_posix_path(os.path.relpath(resolved_f, in_real).replace(os.sep, "/"))
+            files.append((rel, raw.decode("utf-8", errors="replace")))
+
+    if not files:
+        raise ValueError("no supported source files found under input_dir")
+
+    eff_name = repo_name or os.path.basename(in_real) or "repo"
+    packed_tokens, manifest = build_repo_topopack_manifest(
+        files,
+        repo_name=eff_name,
+        file_sep_id=file_sep_id,
+        capacity=capacity,
+        chunk_target=chunk_target,
+        reserve=reserve,
+        passes=passes,
+        radius=radius,
+        order_policy=order_policy,
+    )
+    enc = manifest["token_encoding"]
+    arr = array("H" if enc == "u16le" else "I", (int(t) for t in packed_tokens))
+    if sys.byteorder != "little":
+        arr.byteswap()
+    tok_bytes = arr.tobytes()
+    man_bytes = (json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+
+    tok_real = _atomic_write_bytes_confined(packed_tokens_out, tok_bytes, allowed_root=root_real, label="packed_tokens_out")
+    man_real = _atomic_write_bytes_confined(manifest_out, man_bytes, allowed_root=root_real, label="manifest_out")
+    summary = summarize_repo_topopack_run(manifest=manifest, order_policy=order_policy)
+    return {
+        "schema": manifest["schema"],
+        "repo_name": eff_name,
+        "order_policy": order_policy,
+        "file_count": len(files),
+        "spans": len(manifest["spans"]),
+        "split_count": manifest["split_count"],
+        "boundary_count": manifest["boundary_count"],
+        "token_encoding": enc,
+        "packed_token_count": manifest["packed_token_count"],
+        "packed_stream_sha256": manifest["packed_stream_sha256"],
+        "manifest_sha256": manifest["manifest_sha256"],
+        "manifest_basename": os.path.basename(man_real),
+        "packed_tokens_basename": os.path.basename(tok_real),
+        "summary": summary,
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    """Confined CLI exposing `extract_repo_arcs`, `evaluate_packing`, and `--verify-manifest`."""
+    """Confined CLI exposing `extract_repo_arcs`, `evaluate_packing`, `--build-manifest`, and `--verify-manifest`."""
     import argparse
     import json
     import tempfile
@@ -1973,6 +2236,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Extract causal repo dependency arcs and evaluate topological packing.")
     parser.add_argument("--repo-root", type=Path, default=None, help="Repository root directory to scan")
     parser.add_argument("--allowed-root", type=Path, required=True, help="Allowed root directory for path confinement")
+    parser.add_argument("--build-manifest", type=Path, default=None, help="Output orrery_repo_topopack_manifest_v1 JSON path")
+    parser.add_argument("--packed-tokens-out", type=Path, default=None, help="Output packed u16le/u32le token stream path")
+    parser.add_argument("--input-dir", type=Path, default=None, help="Input repository directory for --build-manifest")
+    parser.add_argument("--file-sep-id", type=int, default=15, help="Separator token ID for --build-manifest")
     parser.add_argument("--verify-manifest", type=Path, default=None, help="Verify an orrery_repo_topopack_manifest_v1 JSON file")
     parser.add_argument("--packed-tokens", type=Path, default=None, help="Packed u16le/u32le token stream paired with --verify-manifest")
     parser.add_argument("--repo-name", default=None, help="Optional repo label for scan metadata")
@@ -2004,98 +2271,148 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--max-file-bytes", type=int, default=8_000_000)
     parser.add_argument("--max-total-bytes", type=int, default=DEFAULT_MAX_TOTAL_BYTES)
     args = parser.parse_args(argv)
-    _integer(args.max_total_bytes, "--max-total-bytes", minimum=1)
+    try:
+        _integer(args.max_total_bytes, "--max-total-bytes", minimum=1)
+    except ValueError as exc:
+        raise ValueError(_sanitize_cli_error(str(exc))) from None
 
-    _assert_no_symlink_or_reparse_chain(args.allowed_root, label="allowed_root")
-    root_real = os.path.realpath(str(args.allowed_root))
-    root_pfx = root_real if root_real.endswith(os.sep) else root_real + os.sep
-    root_nc = os.path.normcase(root_real)
-    root_pfx_nc = os.path.normcase(root_pfx)
+    try:
+        _assert_no_symlink_or_reparse_chain(args.allowed_root, label="allowed_root")
+        root_real = os.path.realpath(str(args.allowed_root))
+        root_pfx = root_real if root_real.endswith(os.sep) else root_real + os.sep
+        root_nc = os.path.normcase(root_real)
+        root_pfx_nc = os.path.normcase(root_pfx)
+    except OSError as exc:
+        msg = exc.strerror or type(exc).__name__
+        print(f"error (allowed_root): {msg}", file=sys.stderr)
+        return 2
+    except ValueError as exc:
+        print(f"error (allowed_root): {_sanitize_cli_error(str(exc))}", file=sys.stderr)
+        return 2
+
+    if args.build_manifest is not None:
+        if args.packed_tokens_out is None or args.input_dir is None:
+            parser.error("--packed-tokens-out and --input-dir are required with --build-manifest")
+        try:
+            built = build_repo_topopack_from_dir(
+                args.input_dir,
+                args.build_manifest,
+                args.packed_tokens_out,
+                allowed_root=root_real,
+                repo_name=args.repo_name,
+                file_sep_id=args.file_sep_id,
+                capacity=args.capacity,
+                chunk_target=args.chunk_target,
+                passes=args.passes,
+                radius=args.radius,
+                order_policy=args.order_policy,
+                max_files=args.max_files,
+                max_file_bytes=args.max_file_bytes,
+                max_total_bytes=args.max_total_bytes,
+            )
+        except OSError as exc:
+            msg = exc.strerror or type(exc).__name__
+            print(f"error ({os.path.basename(str(args.build_manifest))}): {msg}", file=sys.stderr)
+            return 2
+        except ValueError as exc:
+            print(f"error ({os.path.basename(str(args.build_manifest))}): {_sanitize_cli_error(str(exc))}", file=sys.stderr)
+            return 2
+        if args.summary_format == "text":
+            print(format_repo_topopack_summary_text(built["summary"]), end="")
+        else:
+            print(json.dumps(built, indent=2, sort_keys=True))
+        return 0
 
     if args.verify_manifest is not None:
         if args.packed_tokens is None:
             parser.error("--packed-tokens is required with --verify-manifest")
-        _assert_no_symlink_or_reparse_chain(args.verify_manifest, label="verify_manifest", allowed_root=root_real)
-        _assert_no_symlink_or_reparse_chain(args.packed_tokens, label="packed_tokens", allowed_root=root_real)
-        man_real = os.path.realpath(str(args.verify_manifest))
-        tok_real = os.path.realpath(str(args.packed_tokens))
-        if not man_real.startswith(root_pfx) or not os.path.normcase(man_real).startswith(root_pfx_nc):
-            raise ValueError(f"verify_manifest escapes allowed_root: {args.verify_manifest}")
-        if not tok_real.startswith(root_pfx) or not os.path.normcase(tok_real).startswith(root_pfx_nc):
-            raise ValueError(f"packed_tokens escapes allowed_root: {args.packed_tokens}")
-        rd_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
-        st_m_before = os.lstat(man_real)
-        if stat.S_ISLNK(st_m_before.st_mode) or (int(getattr(st_m_before, "st_file_attributes", 0) or 0) & reparse_flag):
-            raise ValueError("Refusing symlink/reparse verify_manifest")
-        if not stat.S_ISREG(st_m_before.st_mode):
-            raise ValueError("verify_manifest must be a regular file")
-        man_fd = os.open(man_real, rd_flags)
         try:
-            st_m = os.fstat(man_fd)
-            if (
-                not stat.S_ISREG(st_m.st_mode)
-                or int(st_m.st_size) > 16 * 1024 * 1024
-                or (st_m.st_dev, st_m.st_ino, st_m.st_size)
-                != (st_m_before.st_dev, st_m_before.st_ino, st_m_before.st_size)
-            ):
-                raise ValueError("verify_manifest must be a regular file <= 16 MiB")
-            with os.fdopen(man_fd, "rb", closefd=False) as mfh:
-                man_bytes = mfh.read(int(st_m.st_size) + 1)
-            if len(man_bytes) != int(st_m.st_size):
-                raise ValueError("verify_manifest size changed during read")
-        finally:
-            os.close(man_fd)
-        def _reject_dup_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-            out: dict[str, Any] = {}
-            for k, v in pairs:
-                if k in out:
-                    raise ValueError(f"Duplicate JSON key: {k!r}")
-                out[k] = v
-            return out
+            _assert_no_symlink_or_reparse_chain(args.verify_manifest, label="verify_manifest", allowed_root=root_real)
+            _assert_no_symlink_or_reparse_chain(args.packed_tokens, label="packed_tokens", allowed_root=root_real)
+            man_real = os.path.realpath(str(args.verify_manifest))
+            tok_real = os.path.realpath(str(args.packed_tokens))
+            if not man_real.startswith(root_pfx) or not os.path.normcase(man_real).startswith(root_pfx_nc):
+                raise ValueError("verify_manifest escapes allowed_root")
+            if not tok_real.startswith(root_pfx) or not os.path.normcase(tok_real).startswith(root_pfx_nc):
+                raise ValueError("packed_tokens escapes allowed_root")
+            rd_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+            st_m_before = os.lstat(man_real)
+            if stat.S_ISLNK(st_m_before.st_mode) or (int(getattr(st_m_before, "st_file_attributes", 0) or 0) & reparse_flag):
+                raise ValueError("Refusing symlink/reparse verify_manifest")
+            if not stat.S_ISREG(st_m_before.st_mode):
+                raise ValueError("verify_manifest must be a regular file")
+            man_fd = os.open(man_real, rd_flags)
+            try:
+                st_m = os.fstat(man_fd)
+                if (
+                    not stat.S_ISREG(st_m.st_mode)
+                    or int(st_m.st_size) > 16 * 1024 * 1024
+                    or (st_m.st_dev, st_m.st_ino, st_m.st_size)
+                    != (st_m_before.st_dev, st_m_before.st_ino, st_m_before.st_size)
+                ):
+                    raise ValueError("verify_manifest must be a regular file <= 16 MiB")
+                with os.fdopen(man_fd, "rb", closefd=False) as mfh:
+                    man_bytes = mfh.read(int(st_m.st_size) + 1)
+                if len(man_bytes) != int(st_m.st_size):
+                    raise ValueError("verify_manifest size changed during read")
+            finally:
+                os.close(man_fd)
 
-        try:
-            manifest = json.loads(
-                man_bytes.decode("utf-8"),
-                object_pairs_hook=_reject_dup_json_pairs,
-                parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"Non-finite JSON constant: {c}")),
-            )
-        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
-            raise ValueError(f"Malformed verify_manifest JSON: {exc}") from exc
-        st_t_before = os.lstat(tok_real)
-        if stat.S_ISLNK(st_t_before.st_mode) or (int(getattr(st_t_before, "st_file_attributes", 0) or 0) & reparse_flag):
-            raise ValueError("Refusing symlink/reparse packed_tokens")
-        if not stat.S_ISREG(st_t_before.st_mode):
-            raise ValueError("packed_tokens must be a regular file")
-        tok_fd = os.open(tok_real, rd_flags)
-        try:
-            st_t = os.fstat(tok_fd)
-            if (
-                not stat.S_ISREG(st_t.st_mode)
-                or int(st_t.st_size) > 64 * 1024 * 1024
-                or (st_t.st_dev, st_t.st_ino, st_t.st_size)
-                != (st_t_before.st_dev, st_t_before.st_ino, st_t_before.st_size)
-            ):
-                raise ValueError("packed_tokens must be a regular file <= 64 MiB")
-            with os.fdopen(tok_fd, "rb", closefd=False) as tfh:
-                tok_bytes = tfh.read(int(st_t.st_size) + 1)
-            if len(tok_bytes) != int(st_t.st_size):
-                raise ValueError("packed_tokens size changed during read")
-        finally:
-            os.close(tok_fd)
-        enc = manifest.get("token_encoding", "u16le") if isinstance(manifest, dict) else "u16le"
-        if enc not in ("u16le", "u32le"):
-            raise ValueError(f"Unsupported token_encoding: {enc!r}")
-        width = 2 if enc == "u16le" else 4
-        if len(tok_bytes) % width != 0:
-            raise ValueError(f"packed_tokens byte length {len(tok_bytes)} not divisible by {width}")
-        arr = array("H" if enc == "u16le" else "I")
-        arr.frombytes(tok_bytes)
-        if sys.byteorder != "little":
-            arr.byteswap()
-        verified = verify_repo_topopack_manifest(manifest, list(arr))
-        verified["manifest_sha256"] = manifest["manifest_sha256"]
-        verified["order_policy"] = args.order_policy
+            def _reject_dup_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+                out: dict[str, Any] = {}
+                for k, v in pairs:
+                    if k in out:
+                        raise ValueError(f"Duplicate JSON key: {k!r}")
+                    out[k] = v
+                return out
+
+            try:
+                manifest = json.loads(
+                    man_bytes.decode("utf-8"),
+                    object_pairs_hook=_reject_dup_json_pairs,
+                    parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"Non-finite JSON constant: {c}")),
+                )
+            except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+                raise ValueError("Malformed verify_manifest JSON") from exc
+            st_t_before = os.lstat(tok_real)
+            if stat.S_ISLNK(st_t_before.st_mode) or (int(getattr(st_t_before, "st_file_attributes", 0) or 0) & reparse_flag):
+                raise ValueError("Refusing symlink/reparse packed_tokens")
+            if not stat.S_ISREG(st_t_before.st_mode):
+                raise ValueError("packed_tokens must be a regular file")
+            tok_fd = os.open(tok_real, rd_flags)
+            try:
+                st_t = os.fstat(tok_fd)
+                if (
+                    not stat.S_ISREG(st_t.st_mode)
+                    or int(st_t.st_size) > 64 * 1024 * 1024
+                    or (st_t.st_dev, st_t.st_ino, st_t.st_size)
+                    != (st_t_before.st_dev, st_t_before.st_ino, st_t_before.st_size)
+                ):
+                    raise ValueError("packed_tokens must be a regular file <= 64 MiB")
+                with os.fdopen(tok_fd, "rb", closefd=False) as tfh:
+                    tok_bytes = tfh.read(int(st_t.st_size) + 1)
+                if len(tok_bytes) != int(st_t.st_size):
+                    raise ValueError("packed_tokens size changed during read")
+            finally:
+                os.close(tok_fd)
+            enc = manifest.get("token_encoding", "u16le") if isinstance(manifest, dict) else "u16le"
+            if enc not in ("u16le", "u32le"):
+                raise ValueError(f"Unsupported token_encoding: {enc!r}")
+            width = 2 if enc == "u16le" else 4
+            if len(tok_bytes) % width != 0:
+                raise ValueError(f"packed_tokens byte length {len(tok_bytes)} not divisible by {width}")
+            arr = array("H" if enc == "u16le" else "I")
+            arr.frombytes(tok_bytes)
+            if sys.byteorder != "little":
+                arr.byteswap()
+            verified = verify_repo_topopack_manifest(manifest, list(arr))
+            verified["manifest_sha256"] = manifest["manifest_sha256"]
+            verified["order_policy"] = args.order_policy
+        except OSError as exc:
+            raise ValueError(f"{os.path.basename(str(args.verify_manifest))}: {exc.strerror or type(exc).__name__}") from None
+        except ValueError as exc:
+            raise ValueError(_sanitize_cli_error(str(exc))) from None
         if args.summary_format == "text":
             print(format_repo_topopack_summary_text(summarize_repo_topopack_run(manifest=manifest, order_policy=args.order_policy)), end="")
         else:
@@ -2105,137 +2422,167 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.repo_root is None:
         parser.error("--repo-root is required unless --verify-manifest is specified")
 
-    _assert_no_symlink_or_reparse_chain(args.repo_root, label="repo_root", allowed_root=root_real)
-    repo_real = os.path.realpath(str(args.repo_root))
-    if (
-        (repo_real != root_real and not repo_real.startswith(root_pfx))
-        or (
-            os.path.normcase(repo_real) != root_nc
-            and not os.path.normcase(repo_real).startswith(root_pfx_nc)
-        )
-    ):
-        raise ValueError(f"repo_root escapes allowed_root: {args.repo_root}")
-
-    scanned = extract_repo_arcs(
-        Path(repo_real),
-        repo_name=args.repo_name,
-        capacity=args.capacity,
-        chunk_target=args.chunk_target,
-        max_file_bytes=args.max_file_bytes,
-        max_files=args.max_files,
-        max_total_bytes=args.max_total_bytes,
-    )
-    info = scanned["info"]
-    arcs = scanned["arcs"]
-    report: dict[str, Any] = {
-        "schema": "orrery-repo-topopack-report-v1",
-        "repo_name": args.repo_name or os.path.basename(repo_real) or "repo",
-        "repo_root": repo_real,
-        "order_policy": args.order_policy,
-        "unit_count": len(scanned["units"]),
-        "arc_count": len(arcs),
-        "import_count": len(scanned["imports"]),
-        "info": info,
-    }
-    if args.emit_arcs:
-        report["units"] = [
-            {"id": idx, "path": u[0], "part": u[1], "tokens": scanned["sizes"][idx]}
-            for idx, u in enumerate(scanned["units"])
-        ]
-        report["arcs"] = [
-            {
-                "source": e.source,
-                "target": e.target,
-                "weight": float(e.weight),
-                "feature": _json_safe_feature(e.feature),
-            }
-            for e in arcs
-        ]
-    if args.evaluate_packing:
-        rows = pack_repo(
-            scanned["sizes"],
-            arcs,
-            capacity=args.capacity,
-            reserve=int(info["reserved_per_window"]),
-            passes=args.passes,
-            radius=args.radius,
-        )
-        if args.order_policy == "cohesive_causal_v2":
-            rows = cohesive_windows_v2(scanned, rows)
-        elif args.order_policy == "language_aware":
-            rows = language_aware_windows(scanned, rows)
-        metrics = evaluate_packing(
-            rows,
-            scanned["sizes"],
-            arcs,
-            scanned["occurrences"],
-            scanned["imports"],
-            info,
-            include_next_fit_baseline=bool(args.include_next_fit_baseline),
-        )
-        total_weight = math.fsum(e.weight for e in arcs)
-        forward_ratio = round(metrics["forward_weight"] / total_weight, 6) if total_weight > 0 else 0.0
-        cross_chunk_recall = (
-            round(metrics["causal_references"] / metrics["references"], 6)
-            if metrics["references"] > 0
-            else 0.0
-        )
-        metrics["total_arc_weight"] = total_weight
-        metrics["forward_dep_ratio"] = forward_ratio
-        metrics["cross_chunk_arc_recall"] = cross_chunk_recall
-        report["packing"] = metrics
-        if "next_fit_baseline" in metrics:
-            report["next_fit_baseline"] = metrics["next_fit_baseline"]
-        summary = summarize_repo_topopack_run(
-            report,
-            order_policy=args.order_policy,
-            rows=rows,
-            units=scanned["units"],
-            next_fit_baseline=metrics.get("next_fit_baseline"),
-        )
-        report["summary"] = summary
-        report["cohesive_ts_windows"] = summary["cohesive_ts_windows"]
-        report["causal_default_windows"] = summary["causal_default_windows"]
-
-    if args.report_json is not None:
-        _assert_no_symlink_or_reparse_chain(args.report_json, label="report_json", allowed_root=root_real)
-        out_real = os.path.realpath(str(args.report_json))
+    try:
+        _assert_no_symlink_or_reparse_chain(args.repo_root, label="repo_root", allowed_root=root_real)
+        repo_real = os.path.realpath(str(args.repo_root))
         if (
-            (out_real != root_real and not out_real.startswith(root_pfx))
-            or not os.path.normcase(out_real).startswith(root_pfx_nc)
+            (repo_real != root_real and not repo_real.startswith(root_pfx))
+            or (
+                os.path.normcase(repo_real) != root_nc
+                and not os.path.normcase(repo_real).startswith(root_pfx_nc)
+            )
         ):
-            raise ValueError(f"report_json escapes allowed_root: {args.report_json}")
-        out_parent_real = os.path.realpath(os.path.dirname(out_real))
-        out_parent_nc = os.path.normcase(out_parent_real)
-        if (out_parent_real != root_real and not out_parent_real.startswith(root_pfx)) or (
-            out_parent_nc != root_nc and not out_parent_nc.startswith(root_pfx_nc)
-        ):
-            raise ValueError(f"report_json parent escapes allowed_root: {args.report_json}")
-        os.makedirs(out_parent_real, exist_ok=True)
-        validated_tmp_real: str | None = None
-        tfd = -1
-        try:
-            tfd, tmp_path = tempfile.mkstemp(prefix=".topopack_", suffix=".tmp", dir=out_parent_real)
-            tmp_real = os.path.realpath(tmp_path)
-            if not tmp_real.startswith(root_pfx) or not os.path.normcase(tmp_real).startswith(root_pfx_nc):
-                raise ValueError("Temp report path escapes allowed_root")
-            validated_tmp_real = tmp_real
-            fd_to_wrap = tfd
-            with os.fdopen(fd_to_wrap, "w", encoding="utf-8", newline="\n") as tfh:
-                tfd = -1
-                tfh.write(json.dumps(report, indent=2, sort_keys=True) + "\n")
-                tfh.flush()
-                os.fsync(tfh.fileno())
-            os.replace(validated_tmp_real, out_real)
-            validated_tmp_real = None
-        finally:
-            if tfd >= 0:
-                os.close(tfd)
-            if validated_tmp_real is not None and os.path.exists(validated_tmp_real):
-                try:
-                    os.unlink(validated_tmp_real)
-                except OSError:
-                    pass
+            raise ValueError("repo_root escapes allowed_root")
+
+        scanned = extract_repo_arcs(
+            Path(repo_real),
+            repo_name=args.repo_name,
+            capacity=args.capacity,
+            chunk_target=args.chunk_target,
+            max_file_bytes=args.max_file_bytes,
+            max_files=args.max_files,
+            max_total_bytes=args.max_total_bytes,
+        )
+        info = scanned["info"]
+        arcs = scanned["arcs"]
+        report: dict[str, Any] = {
+            "schema": "orrery-repo-topopack-report-v1",
+            "repo_name": args.repo_name or os.path.basename(repo_real) or "repo",
+            "repo_root": repo_real,
+            "order_policy": args.order_policy,
+            "unit_count": len(scanned["units"]),
+            "arc_count": len(arcs),
+            "import_count": len(scanned["imports"]),
+            "info": info,
+        }
+        if args.emit_arcs:
+            report["units"] = [
+                {"id": idx, "path": u[0], "part": u[1], "tokens": scanned["sizes"][idx]}
+                for idx, u in enumerate(scanned["units"])
+            ]
+            report["arcs"] = [
+                {
+                    "source": e.source,
+                    "target": e.target,
+                    "weight": float(e.weight),
+                    "feature": _json_safe_feature(e.feature),
+                }
+                for e in arcs
+            ]
+        if args.evaluate_packing:
+            rows = pack_repo(
+                scanned["sizes"],
+                arcs,
+                capacity=args.capacity,
+                reserve=int(info["reserved_per_window"]),
+                passes=args.passes,
+                radius=args.radius,
+            )
+            if args.order_policy == "cohesive_causal_v2":
+                rows = cohesive_windows_v2(scanned, rows)
+            elif args.order_policy == "language_aware":
+                rows = language_aware_windows(scanned, rows)
+            metrics = evaluate_packing(
+                rows,
+                scanned["sizes"],
+                arcs,
+                scanned["occurrences"],
+                scanned["imports"],
+                info,
+                include_next_fit_baseline=bool(args.include_next_fit_baseline),
+            )
+            total_weight = math.fsum(e.weight for e in arcs)
+            forward_ratio = round(metrics["forward_weight"] / total_weight, 6) if total_weight > 0 else 0.0
+            cross_chunk_recall = (
+                round(metrics["causal_references"] / metrics["references"], 6)
+                if metrics["references"] > 0
+                else 0.0
+            )
+            metrics["total_arc_weight"] = total_weight
+            metrics["forward_dep_ratio"] = forward_ratio
+            metrics["cross_chunk_arc_recall"] = cross_chunk_recall
+            report["packing"] = metrics
+            if "next_fit_baseline" in metrics:
+                report["next_fit_baseline"] = metrics["next_fit_baseline"]
+            summary = summarize_repo_topopack_run(
+                report,
+                order_policy=args.order_policy,
+                rows=rows,
+                units=scanned["units"],
+                next_fit_baseline=metrics.get("next_fit_baseline"),
+            )
+            report["summary"] = summary
+            report["cohesive_ts_windows"] = summary["cohesive_ts_windows"]
+            report["causal_default_windows"] = summary["causal_default_windows"]
+
+        if args.report_json is not None:
+            reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+            _assert_no_symlink_or_reparse_chain(args.report_json, label="report_json", allowed_root=root_real)
+            out_real = os.path.realpath(str(args.report_json))
+            if (
+                (out_real != root_real and not out_real.startswith(root_pfx))
+                or not os.path.normcase(out_real).startswith(root_pfx_nc)
+            ):
+                raise ValueError("report_json escapes allowed_root")
+            out_parent_real = os.path.realpath(os.path.dirname(out_real))
+            out_parent_nc = os.path.normcase(out_parent_real)
+            if (out_parent_real != root_real and not out_parent_real.startswith(root_pfx)) or (
+                out_parent_nc != root_nc and not out_parent_nc.startswith(root_pfx_nc)
+            ):
+                raise ValueError("report_json parent escapes allowed_root")
+            os.makedirs(out_parent_real, exist_ok=True)
+            tmp_real: str | None = None
+            tmp_confined = False
+            tfd = -1
+            try:
+                tfd, tmp_path = tempfile.mkstemp(prefix=".topopack_", suffix=".tmp", dir=out_parent_real)
+                st_tfd = os.fstat(tfd)
+                if not stat.S_ISREG(st_tfd.st_mode):
+                    raise ValueError("Temp report file is not a regular file")
+                tmp_real = os.path.realpath(tmp_path)
+                if not tmp_real.startswith(root_pfx) or not os.path.normcase(tmp_real).startswith(root_pfx_nc):
+                    raise ValueError("Temp report path escapes allowed_root")
+                tmp_confined = True
+                with os.fdopen(tfd, "w", encoding="utf-8", newline="\n") as tfh:
+                    tfd = -1
+                    tfh.write(json.dumps(report, indent=2, sort_keys=True) + "\n")
+                    tfh.flush()
+                    os.fsync(tfh.fileno())
+                st_tmp = os.lstat(tmp_real)
+                if (
+                    not stat.S_ISREG(st_tmp.st_mode)
+                    or stat.S_ISLNK(st_tmp.st_mode)
+                    or (int(getattr(st_tmp, "st_file_attributes", 0) or 0) & reparse_flag)
+                ):
+                    raise ValueError("Temp report file is not a regular file")
+                if os.path.lexists(out_real):
+                    st_dst = os.lstat(out_real)
+                    if (
+                        not stat.S_ISREG(st_dst.st_mode)
+                        or stat.S_ISLNK(st_dst.st_mode)
+                        or (int(getattr(st_dst, "st_file_attributes", 0) or 0) & reparse_flag)
+                    ):
+                        raise ValueError("Refusing non-regular or symlink/reparse report_json")
+                os.replace(tmp_real, out_real)
+                tmp_confined = False
+            finally:
+                if tfd >= 0:
+                    os.close(tfd)
+                if tmp_confined and tmp_real is not None and os.path.lexists(tmp_real):
+                    try:
+                        st_clean = os.lstat(tmp_real)
+                        if (
+                            stat.S_ISREG(st_clean.st_mode)
+                            and not stat.S_ISLNK(st_clean.st_mode)
+                            and not (int(getattr(st_clean, "st_file_attributes", 0) or 0) & reparse_flag)
+                        ):
+                            os.unlink(tmp_real)
+                    except OSError:
+                        pass
+    except OSError as exc:
+        raise ValueError(f"{os.path.basename(str(args.repo_root))}: {exc.strerror or type(exc).__name__}") from None
+    except ValueError as exc:
+        raise ValueError(_sanitize_cli_error(str(exc))) from None
 
     if args.summary_format == "text":
         sum_obj = report.get("summary") or summarize_repo_topopack_run(report, order_policy=args.order_policy)

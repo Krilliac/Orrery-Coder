@@ -832,6 +832,268 @@ def episode_to_training_row(ep: FailureRepairEpisode) -> dict[str, Any]:
     }
 
 
+def summarize_consolidated_episodes(
+    episodes: list[FailureRepairEpisode],
+    *,
+    is_contaminated_fn: Callable[[str], bool] | None = None,
+) -> dict[str, Any]:
+    """Audit episodes through ``validate_episode`` + ``extract_diff_paths`` (fail-closed, never executes)."""
+    accepted = 0
+    rejected = 0
+    patch_repair_count = 0
+    plain_repair_count = 0
+    total_diff_targets = 0
+    reasons: dict[str, int] = {}
+    records: list[dict[str, Any]] = []
+
+    for ep in episodes:
+        diff_paths: set[str] | None = None
+        diff_err: str | None = None
+        bad_line = ep.metadata.get("_malformed_line") if isinstance(ep.metadata, dict) else None
+        if bad_line:
+            ok, reason = False, f"malformed_episode_line:{bad_line}"
+            is_patch = False
+            target_list: list[str] = []
+        elif not isinstance(ep.repaired_attempt, str):
+            ok, reason = False, "bad_repaired_attempt_type"
+            is_patch = False
+            target_list = []
+        else:
+            try:
+                diff_paths = extract_diff_paths(ep.repaired_attempt)
+            except UnparseablePatch:
+                diff_err = "unparseable_patch"
+            except PathRejected as exc:
+                diff_err = exc.reason
+
+            if diff_err is not None:
+                ok, reason = False, diff_err
+                is_patch = True
+                target_list = []
+            else:
+                is_patch = diff_paths is not None
+                target_list = sorted(diff_paths) if diff_paths is not None else []
+                try:
+                    ok, reason = validate_episode(ep, is_contaminated_fn=is_contaminated_fn)
+                except Exception as exc:  # noqa: BLE001 - fail closed per episode
+                    ok, reason = False, f"validator_exception:{type(exc).__name__}"
+
+        if is_patch:
+            patch_repair_count += 1
+        else:
+            plain_repair_count += 1
+        total_diff_targets += len(target_list)
+        if ok:
+            accepted += 1
+        else:
+            rejected += 1
+            reasons[reason] = reasons.get(reason, 0) + 1
+
+        records.append({
+            "episode_id": ep.episode_id,
+            "failure_class": ep.failure_class,
+            "ok": ok,
+            "reason": reason,
+            "is_patch_repair": is_patch,
+            "diff_target_count": len(target_list),
+            "diff_targets": target_list,
+        })
+
+    return {
+        "schema": "orrery_episode_audit_summary_v1",
+        "total": len(episodes),
+        "accepted": accepted,
+        "rejected": rejected,
+        "patch_repair_count": patch_repair_count,
+        "plain_repair_count": plain_repair_count,
+        "total_diff_targets": total_diff_targets,
+        "rejection_reasons": reasons,
+        "episodes": records,
+    }
+
+
+def _load_episodes_jsonl_confined(path: Path | str, *, allowed_root: Path | str) -> list[FailureRepairEpisode]:
+    """Read an episodes JSONL strictly confined to ``allowed_root`` without symlinks or ``mmap``."""
+    import os
+    import stat
+
+    reparse_flag = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400))
+    rd_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    raw_root = str(allowed_root)
+    raw_path = str(path)
+    if "\x00" in raw_root or "\x00" in raw_path:
+        raise ValueError("NUL byte in path")
+    if ".." in Path(raw_root).parts or ".." in Path(raw_path).parts:
+        raise ValueError("Parent traversal '..' not allowed")
+    root_cand = Path(os.path.abspath(raw_root))
+    for comp in (*reversed(root_cand.parents), root_cand):
+        comp_s = str(comp)
+        if os.path.lexists(comp_s):
+            st_c = os.lstat(comp_s)
+            if stat.S_ISLNK(st_c.st_mode) or (int(getattr(st_c, "st_file_attributes", 0) or 0) & reparse_flag):
+                raise ValueError("Refusing symlink/reparse in allowed_root")
+    root_real = os.path.realpath(str(root_cand))
+    if not os.path.isdir(root_real):
+        raise ValueError("allowed_root must be an existing directory")
+    root_pfx = root_real if root_real.endswith(os.sep) else (root_real + os.sep)
+    root_nc = os.path.normcase(root_real)
+    root_pfx_nc = os.path.normcase(root_pfx)
+
+    cand_abs = os.path.abspath(raw_path)
+    cand_nc = os.path.normcase(cand_abs)
+    if (cand_abs != root_real and not cand_abs.startswith(root_pfx)) or (
+        cand_nc != root_nc and not cand_nc.startswith(root_pfx_nc)
+    ):
+        raise ValueError("episodes path escapes allowed_root")
+    rel = os.path.relpath(cand_abs, root_real)
+    if rel not in ("", "."):
+        cur = root_real
+        for part in Path(rel).parts:
+            if part == "..":
+                raise ValueError("episodes path escapes allowed_root")
+            if part in ("", "."):
+                continue
+            cur = os.path.join(cur, part)
+            cur_abs = os.path.abspath(cur)
+            if (cur_abs != root_real and not cur_abs.startswith(root_pfx)) or (
+                os.path.normcase(cur_abs) != root_nc and not os.path.normcase(cur_abs).startswith(root_pfx_nc)
+            ):
+                raise ValueError("episodes path escapes allowed_root")
+            if os.path.lexists(cur_abs):
+                st_cur = os.lstat(cur_abs)
+                if stat.S_ISLNK(st_cur.st_mode) or (int(getattr(st_cur, "st_file_attributes", 0) or 0) & reparse_flag):
+                    raise ValueError("Refusing symlink/reparse in episodes path")
+    target_real = os.path.realpath(cand_abs)
+    if not target_real.startswith(root_pfx) or not os.path.normcase(target_real).startswith(root_pfx_nc):
+        raise ValueError("episodes path resolves outside allowed_root")
+    st_before = os.lstat(target_real)
+    if stat.S_ISLNK(st_before.st_mode) or (int(getattr(st_before, "st_file_attributes", 0) or 0) & reparse_flag):
+        raise ValueError("Refusing symlink/reparse episodes path")
+    if not stat.S_ISREG(st_before.st_mode):
+        raise ValueError("episodes path must be a regular file")
+    fd = os.open(target_real, rd_flags)
+    try:
+        st_open = os.fstat(fd)
+        if not stat.S_ISREG(st_open.st_mode) or (st_open.st_dev, st_open.st_ino, st_open.st_size) != (
+            st_before.st_dev, st_before.st_ino, st_before.st_size
+        ):
+            raise ValueError("episodes path changed during open")
+        size = int(st_open.st_size)
+        if size > 64 * 1024 * 1024:
+            raise ValueError("episodes JSONL exceeds 64 MiB cap")
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            raw = fh.read(size + 1)
+        if len(raw) != size:
+            raise ValueError("episodes JSONL size changed during read")
+    finally:
+        os.close(fd)
+
+    episodes: list[FailureRepairEpisode] = []
+    for lineno, line in enumerate(raw.decode("utf-8", errors="replace").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            episodes.append(FailureRepairEpisode(
+                episode_id=f"line-{lineno}",
+                failure_class="malformed",
+                prompt="",
+                failed_attempt="",
+                error_signal="",
+                delta_diagnosis="",
+                repaired_attempt="",
+                verification=VerificationReceipt(command="", exit_code=1, tests_executed=0, tests_failed=0),
+                metadata={"_malformed_line": f"invalid_json_line_{lineno}"},
+            ))
+            continue
+        if not isinstance(obj, dict) or not isinstance(obj.get("verification"), dict):
+            episodes.append(FailureRepairEpisode(
+                episode_id=f"line-{lineno}",
+                failure_class="malformed",
+                prompt="",
+                failed_attempt="",
+                error_signal="",
+                delta_diagnosis="",
+                repaired_attempt="",
+                verification=VerificationReceipt(command="", exit_code=1, tests_executed=0, tests_failed=0),
+                metadata={"_malformed_line": f"invalid_schema_line_{lineno}"},
+            ))
+            continue
+        vobj = obj["verification"]
+        bad_field: str | None = None
+        for req_str_key in ("prompt", "failed_attempt", "error_signal", "repaired_attempt"):
+            if req_str_key in obj and not isinstance(obj[req_str_key], str):
+                bad_field = f"non_string_{req_str_key}_line_{lineno}"
+                break
+        if bad_field is not None:
+            episodes.append(FailureRepairEpisode(
+                episode_id=str(obj.get("episode_id", f"line-{lineno}")),
+                failure_class="malformed",
+                prompt="",
+                failed_attempt="",
+                error_signal="",
+                delta_diagnosis="",
+                repaired_attempt="",
+                verification=VerificationReceipt(command="", exit_code=1, tests_executed=0, tests_failed=0),
+                metadata={"_malformed_line": bad_field},
+            ))
+            continue
+        ver = VerificationReceipt(
+            command=vobj.get("command", ""),
+            exit_code=vobj.get("exit_code", 1),
+            tests_executed=vobj.get("tests_executed", 0),
+            tests_failed=vobj.get("tests_failed", 0),
+            stdout_summary=vobj.get("stdout_summary", ""),
+            test_files_after=vobj.get("test_files_after", {}),
+        )
+        episodes.append(FailureRepairEpisode(
+            episode_id=str(obj.get("episode_id", f"line-{lineno}")),
+            failure_class=str(obj.get("failure_class", "unknown")),
+            prompt=obj.get("prompt", ""),
+            failed_attempt=obj.get("failed_attempt", ""),
+            error_signal=obj.get("error_signal", ""),
+            delta_diagnosis=obj.get("delta_diagnosis", "") if isinstance(obj.get("delta_diagnosis", ""), str) else "",
+            repaired_attempt=obj.get("repaired_attempt", ""),
+            verification=ver,
+            parent_checkpoint=str(obj.get("parent_checkpoint", "unknown")),
+            metadata=obj.get("metadata", {}) if isinstance(obj.get("metadata"), dict) else {},
+            task_test_command=obj.get("task_test_command", ""),
+            task_test_files=obj.get("task_test_files", {}),
+            task_test_sources=obj.get("task_test_sources", {}),
+            task_editable_paths=obj.get("task_editable_paths", []),
+            repaired_files_after=obj.get("repaired_files_after", {}),
+        ))
+    return episodes
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Confined CLI exposing ``--audit-episodes`` using ``extract_diff_paths`` and ``validate_episode``."""
+    import argparse
+    import os
+    import sys
+
+    parser = argparse.ArgumentParser(description="Audit and consolidate verified failure->repair episodes.")
+    parser.add_argument("--audit-episodes", type=Path, required=True, help="Path to episodes JSONL file")
+    parser.add_argument("--allowed-root", type=Path, required=True, help="Root confinement directory")
+    args = parser.parse_args(argv)
+    try:
+        episodes = _load_episodes_jsonl_confined(args.audit_episodes, allowed_root=args.allowed_root)
+        summary = summarize_consolidated_episodes(episodes)
+    except OSError as exc:
+        msg = exc.strerror or type(exc).__name__
+        print(f"error ({os.path.basename(str(args.audit_episodes))}): {msg}", file=sys.stderr)
+        return 2
+    except ValueError as exc:
+        raw_msg = " ".join(str(exc).splitlines())
+        # Avoid echoing untrusted host paths or raw patch paths in CLI stderr.
+        msg = re.sub(r"[A-Za-z]:[\\/][^\s'\"`,;)]*|/(?:home|users|tmp|var|etc|mnt|opt)/[^\s'\"`,;)]*", "<path>", raw_msg, flags=re.IGNORECASE)
+        print(f"error ({os.path.basename(str(args.audit_episodes))}): {msg}", file=sys.stderr)
+        return 2
+    print(json.dumps(summary, indent=2, sort_keys=True, allow_nan=False))
+    return 0
+
+
 def consolidate_episodes(
     episodes: list[FailureRepairEpisode],
     *,
@@ -886,8 +1148,18 @@ def consolidate_episodes(
                 continue
 
             try:
+                diff_paths = extract_diff_paths(ep.repaired_attempt)
+                is_patch_repair = diff_paths is not None
+                diff_target_count = len(diff_paths) if diff_paths is not None else 0
                 ok, reason = validate_episode(ep, is_contaminated_fn=is_contaminated_fn)
+            except UnparseablePatch:
+                is_patch_repair, diff_target_count = True, 0
+                ok, reason = False, "unparseable_patch"
+            except PathRejected as exc:
+                is_patch_repair, diff_target_count = True, 0
+                ok, reason = False, exc.reason
             except Exception as exc:  # noqa: BLE001 - one malformed episode must never abort the batch (fail closed)
+                is_patch_repair, diff_target_count = False, 0
                 ok, reason = False, f"validator_exception:{type(exc).__name__}"
             if not ok:
                 rejected += 1
@@ -901,6 +1173,8 @@ def consolidate_episodes(
                             "content_sha256": csha,
                             "status": "rejected",
                             "reason": reason,
+                            "is_patch_repair": is_patch_repair,
+                            "diff_target_count": diff_target_count,
                             "parent_checkpoint": ep.parent_checkpoint,
                         },
                         separators=(",", ":"),
@@ -922,6 +1196,8 @@ def consolidate_episodes(
                         "content_sha256": csha,
                         "status": "accepted",
                         "reason": "ok",
+                        "is_patch_repair": is_patch_repair,
+                        "diff_target_count": diff_target_count,
                         "parent_checkpoint": ep.parent_checkpoint,
                         "verification": asdict(ep.verification),
                     },
@@ -938,3 +1214,7 @@ def consolidate_episodes(
         "out_jsonl": str(out_jsonl),
         "ledger_path": str(ledger_path),
     }
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

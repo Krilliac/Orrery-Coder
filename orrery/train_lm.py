@@ -4285,6 +4285,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Keep narrow GQA k_proj/v_proj (<1024 dim, below FP8 roofline ridge point) in BF16 under --ocp-fp8-linear",
     )
     parser.add_argument(
+        "--fp8-verify-weight-scales",
+        action="store_true",
+        help="Opt-in outer post-resume / periodic FP8 weight-scale cache verification & maintenance (outside compiled forward paths)",
+    )
+    parser.add_argument(
         "--fp8-decay-to-bf16-frac",
         type=float,
         default=0.0,
@@ -5183,6 +5188,24 @@ def snoo_opts_from_args(args: argparse.Namespace) -> dict[str, Any]:
 
 
 _SNOO_OPT_DEFAULTS: dict[str, Any] = snoo_opts_from_args(argparse.Namespace())
+
+
+def run_ocp_fp8_cache_maintenance(
+    model: nn.Module,
+    *,
+    force: bool = False,
+    verify_weight_scales: bool = True,
+    invalidate_on_mismatch: bool = True,
+) -> dict[str, int]:
+    """Opt-in outer post-resume / periodic FP8 weight-scale cache maintenance helper (outside torch.compile)."""
+    from orrery.lowprec_training import maintain_ocp_fp8_weight_scale_cache
+
+    return maintain_ocp_fp8_weight_scale_cache(
+        model,
+        force=force,
+        verify_weight_scales=verify_weight_scales,
+        invalidate_on_mismatch=invalidate_on_mismatch,
+    )
 
 
 def lowprec_opts_from_args(args: argparse.Namespace) -> dict[str, Any]:
@@ -7523,7 +7546,8 @@ def _main_body(
     cache_w_scales = False
     cache_fp8_w = False
     ocp_fp8_cache_telemetry_state: dict[str, Any] = {}
-    ocp_fp8_should_decay = ocp_fp8_should_decay_tokens = set_ocp_fp8_enabled = bump_ocp_fp8_weight_generation = refresh_ocp_fp8_weight_scales = get_ocp_fp8_weight_scale_cache_stats = None
+    ocp_fp8_should_decay = ocp_fp8_should_decay_tokens = set_ocp_fp8_enabled = bump_ocp_fp8_weight_generation = refresh_ocp_fp8_weight_scales = get_ocp_fp8_weight_scale_cache_stats = maintain_ocp_fp8_weight_scale_cache = None
+    fp8_verify_weight_scales_enabled = bool(getattr(args, "fp8_verify_weight_scales", False))
     sr_bf16_report: dict[str, Any] | None = None
 
     fp8_converted = 0
@@ -7535,6 +7559,7 @@ def _main_body(
             convert_to_ocp_fp8_linear,
             get_ocp_fp8_weight_scale_cache_stats,
             is_rocm_rdna4_device,
+            maintain_ocp_fp8_weight_scale_cache,
             ocp_fp8_should_decay,
             ocp_fp8_should_decay_tokens,
             refresh_ocp_fp8_weight_scales,
@@ -7633,6 +7658,13 @@ def _main_body(
             bump_ocp_fp8_weight_generation(model, trainable_only=trainable_only)
         if refresh_ocp_fp8_weight_scales is not None and (cache_w_scales_active or cache_fp8_w_active) and ocp_fp8_currently_enabled:
             refresh_ocp_fp8_weight_scales(model)
+        if fp8_verify_weight_scales_enabled and maintain_ocp_fp8_weight_scale_cache is not None and ocp_fp8_currently_enabled:
+            run_ocp_fp8_cache_maintenance(
+                model,
+                force=False,
+                verify_weight_scales=True,
+                invalidate_on_mismatch=True,
+            )
 
     _sync_ocp_fp8_weight_scales(bump=False)
     fp8_active = (fp8_converted > 0) or (ocp_fp8_converted > 0)
@@ -8662,6 +8694,12 @@ def _main_body(
                         f"(global_tokens={diloco_coord.global_tokens_seen:,}, {n_toggled} modules switched)",
                         flush=True,
                     )
+                if (resume_file is not None or args.resume is not None) and not (
+                    isinstance(saved_coord_state, Mapping)
+                    and isinstance(saved_coord_state.get("round_anchor"), Mapping)
+                ):
+                    ckpt_label = str(resume_file) if resume_file is not None else str(args.resume)
+                    diloco_coord.resume_coordinator_anchor(model, checkpoint_id=os.path.basename(ckpt_label))
                 bound_host, bound_port = diloco_coord.start_transport(
                     args.diloco_host,
                     int(args.diloco_port),

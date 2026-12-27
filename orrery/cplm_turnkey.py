@@ -129,20 +129,33 @@ def _f32_exact(value: float) -> float:
     return out if out != 0.0 else 0.0
 
 
+def _sanitize_cli_error(msg: str) -> str:
+    """Scrub raw host paths from CLI stderr ValueError messages."""
+    import re as _re
+
+    flat = " ".join(str(msg).splitlines())
+    return _re.sub(
+        r"[A-Za-z]:[\\/][^\s'\"`,;)]*|/(?:home|users|tmp|var|etc|mnt|opt)/[^\s'\"`,;)]*",
+        "<path>",
+        flat,
+        flags=_re.IGNORECASE,
+    )
+
+
 def _resolve_root_dir(allowed_root: Path | str, *, label: str = "allowed_root") -> tuple[str, str, str, str]:
     raw_root = str(allowed_root)
     if "\x00" in raw_root:
-        raise ValueError(f"NUL byte in {label}: {allowed_root!r}")
+        raise ValueError(f"NUL byte in {label}")
     cand = Path(os.path.abspath(raw_root))
     for comp in (*reversed(cand.parents), cand):
         comp_s = str(comp)
         if os.path.lexists(comp_s):
             st_c = os.lstat(comp_s)
             if stat.S_ISLNK(st_c.st_mode) or (int(getattr(st_c, "st_file_attributes", 0) or 0) & _REPARSE_FLAG):
-                raise ValueError(f"Refusing symlink/reparse in {label}: {comp_s}")
+                raise ValueError(f"Refusing symlink/reparse in {label}")
     root_real = os.path.realpath(str(cand))
     if not os.path.isdir(root_real):
-        raise ValueError(f"{label} must be an existing directory: {allowed_root}")
+        raise ValueError(f"{label} must be an existing directory")
     root_pfx = root_real if root_real.endswith(os.sep) else (root_real + os.sep)
     return root_real, root_pfx, os.path.normcase(root_real), os.path.normcase(root_pfx)
 
@@ -150,31 +163,31 @@ def _resolve_root_dir(allowed_root: Path | str, *, label: str = "allowed_root") 
 def _confine_path(path: Path | str, *, allowed_root: Path | str | None, label: str, allow_missing: bool = False) -> str:
     p = Path(path)
     if "\x00" in str(p):
-        raise ValueError(f"NUL byte in {label}: {p!r}")
+        raise ValueError(f"NUL byte in {label}")
     if allowed_root is not None:
         root_real, root_pfx, root_nc, root_pfx_nc = _resolve_root_dir(allowed_root, label="allowed_root")
         cand_abs = os.path.abspath(str(p))
         cand_abs_nc = os.path.normcase(cand_abs)
         if cand_abs_nc != root_nc and not cand_abs_nc.startswith(root_pfx_nc):
-            raise ValueError(f"{label} escapes allowed_root {root_real}: {p}")
+            raise ValueError(f"{label} escapes allowed_root")
         _assert_no_symlink_or_reparse_chain(p, label=label, allowed_root=root_real)
         cand_real = os.path.realpath(cand_abs)
         if (
             (cand_real != root_real and not cand_real.startswith(root_pfx))
             or (os.path.normcase(cand_real) != root_nc and not os.path.normcase(cand_real).startswith(root_pfx_nc))
         ):
-            raise ValueError(f"{label} resolves outside allowed_root {root_real}: {p}")
+            raise ValueError(f"{label} resolves outside allowed_root")
     else:
         _assert_no_symlink_or_reparse_chain(p, label=label)
         cand_real = os.path.realpath(str(p))
     if not allow_missing and not os.path.lexists(cand_real):
-        raise FileNotFoundError(f"Missing {label}: {p}")
+        raise FileNotFoundError(f"Missing {label}")
     if os.path.lexists(cand_real):
         st_l = os.lstat(cand_real)
         if stat.S_ISLNK(st_l.st_mode) or (int(getattr(st_l, "st_file_attributes", 0) or 0) & _REPARSE_FLAG):
-            raise ValueError(f"Refusing symlink/reparse {label}: {p}")
+            raise ValueError(f"Refusing symlink/reparse {label}")
         if not stat.S_ISREG(st_l.st_mode):
-            raise ValueError(f"{label} must be a regular file: {p}")
+            raise ValueError(f"{label} must be a regular file")
     return cand_real
 
 
@@ -188,43 +201,43 @@ def _open_bounded_fd(
 ) -> Iterator[tuple[int, int]]:
     p = Path(path)
     if "\x00" in str(p):
-        raise ValueError(f"NUL byte in {label}: {p!r}")
+        raise ValueError(f"NUL byte in {label}")
     eff_root = allowed_root if allowed_root is not None else os.path.dirname(os.path.realpath(str(p)))
     root_real, root_pfx, root_nc, root_pfx_nc = _resolve_root_dir(eff_root, label="allowed_root")
     cand_abs = os.path.abspath(str(p))
     cand_abs_nc = os.path.normcase(cand_abs)
     if cand_abs_nc != root_nc and not cand_abs_nc.startswith(root_pfx_nc):
-        raise ValueError(f"{label} escapes allowed_root {root_real}: {p}")
+        raise ValueError(f"{label} escapes allowed_root")
     _assert_no_symlink_or_reparse_chain(p, label=label, allowed_root=root_real)
     resolved = os.path.realpath(cand_abs)
     if (
         (resolved != root_real and not resolved.startswith(root_pfx))
         or (os.path.normcase(resolved) != root_nc and not os.path.normcase(resolved).startswith(root_pfx_nc))
     ):
-        raise ValueError(f"{label} resolves outside allowed_root {root_real}: {p}")
+        raise ValueError(f"{label} resolves outside allowed_root")
     if not os.path.lexists(resolved):
-        raise FileNotFoundError(f"Missing {label}: {p}")
+        raise FileNotFoundError(f"Missing {label}")
     st_before = os.lstat(resolved)
     if stat.S_ISLNK(st_before.st_mode) or (int(getattr(st_before, "st_file_attributes", 0) or 0) & _REPARSE_FLAG):
-        raise ValueError(f"Refusing symlink/reparse {label}: {p}")
+        raise ValueError(f"Refusing symlink/reparse {label}")
     if not stat.S_ISREG(st_before.st_mode):
-        raise ValueError(f"{label} must be a regular file: {p}")
+        raise ValueError(f"{label} must be a regular file")
     fd = os.open(resolved, _READ_FLAGS)
     try:
         st_open = os.fstat(fd)
         if not stat.S_ISREG(st_open.st_mode) or (st_open.st_dev, st_open.st_ino, st_open.st_size) != (
             st_before.st_dev, st_before.st_ino, st_before.st_size
         ):
-            raise ValueError(f"{label} changed during open: {path}")
+            raise ValueError(f"{label} changed during open")
         size = int(st_open.st_size)
         if not (0 < size <= cap_bytes):
-            raise ValueError(f"{label} size {size} out of bounds (1..{cap_bytes}): {path}")
+            raise ValueError(f"{label} size {size} out of bounds (1..{cap_bytes})")
         yield fd, size
         st_after = os.fstat(fd)
         if (st_after.st_dev, st_after.st_ino, st_after.st_size) != (
             st_open.st_dev, st_open.st_ino, st_open.st_size
         ):
-            raise ValueError(f"{label} changed during read: {path}")
+            raise ValueError(f"{label} changed during read")
     finally:
         os.close(fd)
 
@@ -296,35 +309,48 @@ def _atomic_write_confined(
 ) -> Any:
     p = Path(dest_path)
     if "\x00" in str(p):
-        raise ValueError(f"NUL byte in {label}: {p!r}")
+        raise ValueError(f"NUL byte in {label}")
     eff_root = allowed_root if allowed_root is not None else os.path.dirname(os.path.realpath(str(p)))
     root_real, root_pfx, root_nc, root_pfx_nc = _resolve_root_dir(eff_root, label="allowed_root")
     dest_abs = os.path.abspath(str(p))
     dest_abs_nc = os.path.normcase(dest_abs)
     if dest_abs_nc != root_nc and not dest_abs_nc.startswith(root_pfx_nc):
-        raise ValueError(f"{label} escapes allowed_root {root_real}: {p}")
+        raise ValueError(f"{label} escapes allowed_root")
     _assert_no_symlink_or_reparse_chain(p, label=label, allowed_root=root_real)
     dest_real = os.path.realpath(dest_abs)
     if (
         (dest_real != root_real and not dest_real.startswith(root_pfx))
         or (os.path.normcase(dest_real) != root_nc and not os.path.normcase(dest_real).startswith(root_pfx_nc))
     ):
-        raise ValueError(f"{label} resolves outside allowed_root {root_real}: {p}")
+        raise ValueError(f"{label} resolves outside allowed_root")
     if os.path.lexists(dest_real):
         st_d = os.lstat(dest_real)
         if stat.S_ISLNK(st_d.st_mode) or (int(getattr(st_d, "st_file_attributes", 0) or 0) & _REPARSE_FLAG):
-            raise ValueError(f"Refusing symlink/reparse {label}: {p}")
+            raise ValueError(f"Refusing symlink/reparse {label}")
         if not stat.S_ISREG(st_d.st_mode):
-            raise ValueError(f"{label} must be a regular file: {p}")
+            raise ValueError(f"{label} must be a regular file")
     parent_dir = os.path.realpath(os.path.dirname(dest_real))
     if (
         (parent_dir != root_real and not parent_dir.startswith(root_pfx))
         or (os.path.normcase(parent_dir) != root_nc and not os.path.normcase(parent_dir).startswith(root_pfx_nc))
     ):
-        raise ValueError(f"{label} parent directory escapes allowed_root {root_real}: {parent_dir}")
+        raise ValueError(f"{label} parent directory escapes allowed_root")
     os.makedirs(parent_dir, exist_ok=True)
     tfd, tmp_path = tempfile.mkstemp(prefix=".cplm-turnkey-", suffix=".tmp", dir=parent_dir)
+    tmp_real = os.path.realpath(tmp_path)
+    tmp_confined = False
     try:
+        st_tfd = os.fstat(tfd)
+        if not stat.S_ISREG(st_tfd.st_mode):
+            os.close(tfd)
+            raise ValueError(f"Staged temp {label} is not a regular file")
+        if (
+            not tmp_real.startswith(root_pfx)
+            or not os.path.normcase(tmp_real).startswith(root_pfx_nc)
+        ):
+            os.close(tfd)
+            raise ValueError(f"Staged temp file escapes allowed_root")
+        tmp_confined = True
         try:
             for part in parts:
                 mv = memoryview(part)
@@ -336,24 +362,40 @@ def _atomic_write_confined(
             os.fsync(tfd)
         finally:
             os.close(tfd)
-        tmp_real = os.path.realpath(tmp_path)
-        if (
-            not tmp_real.startswith(root_pfx)
-            or not os.path.normcase(tmp_real).startswith(root_pfx_nc)
-        ):
-            raise ValueError(f"Staged temp file escapes allowed_root {root_real}: {tmp_real}")
         res = before_replace(Path(tmp_real)) if before_replace is not None else None
+        st_tmp = os.lstat(tmp_real)
+        if (
+            not stat.S_ISREG(st_tmp.st_mode)
+            or stat.S_ISLNK(st_tmp.st_mode)
+            or (int(getattr(st_tmp, "st_file_attributes", 0) or 0) & _REPARSE_FLAG)
+        ):
+            raise ValueError(f"Staged temp {label} is not a regular file")
+        if os.path.lexists(dest_real):
+            st_dst = os.lstat(dest_real)
+            if (
+                not stat.S_ISREG(st_dst.st_mode)
+                or stat.S_ISLNK(st_dst.st_mode)
+                or (int(getattr(st_dst, "st_file_attributes", 0) or 0) & _REPARSE_FLAG)
+            ):
+                raise ValueError(f"Refusing non-regular or symlink/reparse {label}")
         if (
             not dest_real.startswith(root_pfx)
             or not os.path.normcase(dest_real).startswith(root_pfx_nc)
         ):
-            raise ValueError(f"{label} resolves outside allowed_root {root_real}: {dest_real}")
+            raise ValueError(f"{label} resolves outside allowed_root")
         os.replace(tmp_real, dest_real)
+        tmp_confined = False
         return res, dest_real
     finally:
-        if os.path.exists(tmp_path):
+        if tmp_confined and os.path.lexists(tmp_real):
             try:
-                os.unlink(tmp_path)
+                st_clean = os.lstat(tmp_real)
+                if (
+                    stat.S_ISREG(st_clean.st_mode)
+                    and not stat.S_ISLNK(st_clean.st_mode)
+                    and not (int(getattr(st_clean, "st_file_attributes", 0) or 0) & _REPARSE_FLAG)
+                ):
+                    os.unlink(tmp_real)
             except OSError:
                 pass
 
@@ -958,12 +1000,152 @@ COMPANION_KIND_KEY = "cplm_companion_kind"
 VALID_COMPANION_MODES = ("archive_only", "deployable")
 
 
+W2_REPACK_BUNDLE_SCHEMA = "orrery_w2_repack_bundle_link_v1"
+W2_REPACK_META_KEY = "orrery_w2_repack_receipt"
+W2_REPACK_SHA_META_KEY = "orrery_w2_repack_sha256"
+W2_REPACK_FORMATS: tuple[str, ...] = ("pq2_0", "q4_0")
+_W2_BUNDLE_KEYS = frozenset({
+    "schema",
+    "format",
+    "blocks",
+    "had32_groups",
+    "wire_bytes",
+    "wire_sha256",
+    "sidecar_basename",
+})
+
+
+def _normalize_w2_format(w2_repack_format: str) -> tuple[str, str]:
+    if not isinstance(w2_repack_format, str):
+        raise ValueError(f"w2_repack_format must be one of {W2_REPACK_FORMATS}, got {type(w2_repack_format).__name__}")
+    fmt = w2_repack_format.strip().lower()
+    if fmt == "pq2_0":
+        return "pq2_0", "pq2"
+    if fmt == "q4_0":
+        return "q4_0", "q4"
+    raise ValueError(f"Unsupported w2_repack_format {w2_repack_format!r}; expected one of {W2_REPACK_FORMATS}")
+
+
+def _emit_w2_repack_sidecar(
+    sidecar_path: Path | str,
+    *,
+    w2_repack_format: str = "pq2_0",
+    w2_repack_input: np.ndarray | Path | str | None = None,
+    allowed_root: Path | str,
+    seed: int = 17,
+) -> tuple[dict[str, Any], str, str, dict[str, Any]]:
+    """Pack calibration weights into a confined W2 Had32 sidecar + receipt and build the bundle-link dict."""
+    from orrery import w2_repack
+
+    fmt, mode_short = _normalize_w2_format(w2_repack_format)
+    if w2_repack_input is None:
+        rng = np.random.default_rng(int(seed))
+        arr = rng.normal(0.0, 0.35, size=(2, w2_repack.W2_PQ2_ELEMENTS)).astype(np.float32)
+    elif isinstance(w2_repack_input, (str, os.PathLike)):
+        raw_npy, _npy_real = w2_repack._read_bounded_confined(
+            w2_repack_input,
+            allowed_root=allowed_root,
+            cap_bytes=MAX_FILE_BYTES,
+            label="W2 input NPY",
+        )
+        arr = w2_repack._load_npy_bounded_f32(raw_npy)
+    else:
+        arr = w2_repack._validate_f32_input(w2_repack_input, label="w2_repack_input")
+
+    sidecar_receipt_path = f"{sidecar_path}.receipt.json"
+    fx_receipt = w2_repack.export_w2_repack_fixture(
+        sidecar_path,
+        arr,
+        mode=mode_short,
+        allowed_root=allowed_root,
+        receipt_json=sidecar_receipt_path,
+    )
+    blocks = int(fx_receipt["blocks"])
+    had32_groups = blocks * 4 if fmt == "pq2_0" else blocks
+    sidecar_basename = os.path.basename(str(fx_receipt["output_bin_name"]))
+    if not sidecar_basename or sidecar_basename in (".", "..") or "/" in sidecar_basename or "\\" in sidecar_basename:
+        raise ValueError("Invalid W2 sidecar basename")
+    bundle_link: dict[str, Any] = {
+        "schema": W2_REPACK_BUNDLE_SCHEMA,
+        "format": fmt,
+        "blocks": blocks,
+        "had32_groups": had32_groups,
+        "wire_bytes": int(fx_receipt["packed_bytes"]),
+        "wire_sha256": str(fx_receipt["packed_sha256"]),
+        "sidecar_basename": sidecar_basename,
+    }
+    link_bytes = _canonical_bytes(bundle_link)
+    link_sha = _sha256_hex(link_bytes)
+    return bundle_link, link_bytes.decode("utf-8"), link_sha, fx_receipt
+
+
+def _verify_w2_repack_bundle_metadata(meta: Mapping[str, str]) -> dict[str, Any] | None:
+    """Validate cross-linked W2 repack receipt metadata strings (fail-closed on orphan/duplicate/tamper)."""
+    from orrery import w2_repack
+
+    has_rec = W2_REPACK_META_KEY in meta
+    has_sha = W2_REPACK_SHA_META_KEY in meta
+    if not has_rec and not has_sha:
+        return None
+    if has_rec != has_sha:
+        missing = W2_REPACK_SHA_META_KEY if has_rec else W2_REPACK_META_KEY
+        present = W2_REPACK_META_KEY if has_rec else W2_REPACK_SHA_META_KEY
+        raise ValueError(f"Orphan W2 repack metadata key {present!r} missing required {missing!r}")
+    raw_rec = meta[W2_REPACK_META_KEY]
+    expected_sha = _check_sha256_hex(meta[W2_REPACK_SHA_META_KEY], label=W2_REPACK_SHA_META_KEY)
+    doc = _strict_json_loads(raw_rec)
+    if not isinstance(doc, dict) or set(doc) != _W2_BUNDLE_KEYS:
+        raise ValueError("Invalid orrery_w2_repack_receipt schema keys")
+    canonical_str = _canonical_bytes(doc).decode("utf-8")
+    if raw_rec != canonical_str:
+        raise ValueError("orrery_w2_repack_receipt must be canonical compact JSON")
+    if _sha256_hex(canonical_str.encode("utf-8")) != expected_sha:
+        raise ValueError("orrery_w2_repack_sha256 mismatch")
+    if doc["schema"] != W2_REPACK_BUNDLE_SCHEMA:
+        raise ValueError(f"Unsupported W2 repack bundle schema: {doc['schema']!r}")
+    fmt = doc["format"]
+    if fmt not in W2_REPACK_FORMATS:
+        raise ValueError(f"Unsupported W2 repack format: {fmt!r}")
+    blocks = doc["blocks"]
+    had32_groups = doc["had32_groups"]
+    wire_bytes = doc["wire_bytes"]
+    if (
+        type(blocks) is not int
+        or blocks < 0
+        or type(had32_groups) is not int
+        or type(wire_bytes) is not int
+    ):
+        raise ValueError("W2 repack blocks, had32_groups, and wire_bytes must be exact integers")
+    expected_groups = blocks * 4 if fmt == "pq2_0" else blocks
+    if had32_groups != expected_groups:
+        raise ValueError(
+            f"W2 repack had32_groups mismatch for {fmt}: got {had32_groups}, expected {expected_groups}"
+        )
+    expected_bytes = blocks * (w2_repack.W2_PQ2_BYTES if fmt == "pq2_0" else w2_repack.W2_Q4_BYTES)
+    if wire_bytes != expected_bytes:
+        raise ValueError(f"W2 repack wire_bytes mismatch: got {wire_bytes}, expected {expected_bytes}")
+    _check_sha256_hex(doc["wire_sha256"], label="wire_sha256")
+    basename = doc["sidecar_basename"]
+    if (
+        not isinstance(basename, str)
+        or not basename
+        or basename in (".", "..")
+        or "\x00" in basename
+        or "/" in basename
+        or "\\" in basename
+        or os.path.basename(basename) != basename
+    ):
+        raise ValueError("W2 repack sidecar_basename must be a safe basename without directory separators")
+    return doc
+
+
 def _verify_companion_receipt_metadata(
     meta: Mapping[str, str],
     *,
     tensors: Mapping[str, tuple[str, tuple[int, ...], bytes | None]] | None = None,
 ) -> None:
     """Enforce canonical TREE2 draft/budget/pregate & richgate digests on persisted metadata."""
+    _verify_w2_repack_bundle_metadata(meta)
     draft_canon_sha: str | None = None
     budget_canon_sha: str | None = None
     lazy_pregate_canon_sha: str | None = None
@@ -1397,6 +1579,10 @@ def build_turnkey_cplm_companion(
     companion_mode: str | None = None,
     require_deployable_head: bool = False,
     write_ocz1_path: Path | str | None = None,
+    w2_repack_sidecar_path: Path | str | None = None,
+    w2_repack_format: str = "pq2_0",
+    w2_repack_input: np.ndarray | Path | str | None = None,
+    w2_repack_seed: int = 17,
     allowed_root: Path | str | None = None,
     vocab_size: int = 32768,
     sep_token_id: int = 15,
@@ -1426,6 +1612,8 @@ def build_turnkey_cplm_companion(
         raise ValueError("lazy_tables require lazy_counts")
     if lazy_tables is None and lazy_counts is not None:
         raise ValueError("counts require lazy tables")
+    if w2_repack_sidecar_path is not None and allowed_root is None:
+        raise ValueError("allowed_root is required when emitting W2 repack sidecar")
 
     tok_sha = _check_sha256_hex(tokenizer_sha256, label="tokenizer_sha256")
     if archive_blob is None:
@@ -1559,7 +1747,86 @@ def build_turnkey_cplm_companion(
     elif lazy_counts is not None:
         raise ValueError("counts require lazy tables")
 
-    parts = serialize_safetensors_parts(tensors, metadata)
+    w2_bundle_link: dict[str, Any] | None = None
+    w2_link_sha: str | None = None
+    w2_cleanup_paths: list[str] = []
+    if w2_repack_sidecar_path is not None:
+        if allowed_root is None:
+            raise ValueError("allowed_root is required when emitting W2 repack sidecar")
+        # Validate base companion header/tensors serialize cleanly BEFORE emitting any sidecar.
+        _ = serialize_safetensors_parts(tensors, metadata)
+        root_real_w2, root_pfx_w2, _root_nc_w2, root_pfx_nc_w2 = _resolve_root_dir(
+            allowed_root, label="allowed_root"
+        )
+        w2_sidecar_rec_path = f"{w2_repack_sidecar_path}.receipt.json"
+        for p_str in (str(w2_repack_sidecar_path), w2_sidecar_rec_path):
+            p_abs = os.path.abspath(p_str)
+            if not p_abs.startswith(root_pfx_w2) or not os.path.normcase(p_abs).startswith(root_pfx_nc_w2):
+                raise ValueError("W2 sidecar path escapes allowed_root")
+            _assert_no_symlink_or_reparse_chain(Path(p_abs), label="w2_sidecar", allowed_root=root_real_w2)
+            p_real = os.path.realpath(p_abs)
+            if not p_real.startswith(root_pfx_w2) or not os.path.normcase(p_real).startswith(root_pfx_nc_w2):
+                raise ValueError("W2 sidecar path resolves outside allowed_root")
+            if not os.path.lexists(p_real):
+                w2_cleanup_paths.append(p_real)
+        try:
+            w2_bundle_link, w2_link_json, w2_link_sha, _w2_fx_receipt = _emit_w2_repack_sidecar(
+                w2_repack_sidecar_path,
+                w2_repack_format=w2_repack_format,
+                w2_repack_input=w2_repack_input,
+                allowed_root=allowed_root,
+                seed=w2_repack_seed,
+            )
+        except Exception:
+            for c_path in w2_cleanup_paths:
+                if (
+                    c_path.startswith(root_pfx_w2)
+                    and os.path.normcase(c_path).startswith(root_pfx_nc_w2)
+                    and os.path.lexists(c_path)
+                ):
+                    try:
+                        st_c = os.lstat(c_path)
+                        if (
+                            stat.S_ISREG(st_c.st_mode)
+                            and not stat.S_ISLNK(st_c.st_mode)
+                            and not (int(getattr(st_c, "st_file_attributes", 0) or 0) & _REPARSE_FLAG)
+                        ):
+                            os.unlink(c_path)
+                    except OSError:
+                        pass
+            raise
+        metadata[W2_REPACK_META_KEY] = w2_link_json
+        metadata[W2_REPACK_SHA_META_KEY] = w2_link_sha
+
+    def _cleanup_new_w2_sidecars() -> None:
+        if not w2_cleanup_paths or allowed_root is None:
+            return
+        try:
+            _rr, r_pfx, _r_nc, r_pfx_nc = _resolve_root_dir(allowed_root, label="allowed_root")
+        except ValueError:
+            return
+        for c_path in w2_cleanup_paths:
+            if (
+                c_path.startswith(r_pfx)
+                and os.path.normcase(c_path).startswith(r_pfx_nc)
+                and os.path.lexists(c_path)
+            ):
+                try:
+                    st_c = os.lstat(c_path)
+                    if (
+                        stat.S_ISREG(st_c.st_mode)
+                        and not stat.S_ISLNK(st_c.st_mode)
+                        and not (int(getattr(st_c, "st_file_attributes", 0) or 0) & _REPARSE_FLAG)
+                    ):
+                        os.unlink(c_path)
+                except OSError:
+                    pass
+
+    try:
+        parts = serialize_safetensors_parts(tensors, metadata)
+    except Exception:
+        _cleanup_new_w2_sidecars()
+        raise
     file_hasher = hashlib.sha256()
     for _chunk in parts:
         file_hasher.update(_chunk)
@@ -1592,16 +1859,24 @@ def build_turnkey_cplm_companion(
                 raise ValueError("Outer orrery_cplm_tree2_lazy_pregate_sha256 disagrees with activation envelope")
         if lazy_tables is not None:
             unpack_lazy_tree2(rd_tensors, rd_meta)
+        if w2_bundle_link is not None:
+            verified_w2 = _verify_w2_repack_bundle_metadata(rd_meta)
+            if verified_w2 != w2_bundle_link or rd_meta.get(W2_REPACK_SHA_META_KEY) != w2_link_sha:
+                raise ValueError("Staged W2 repack bundle link metadata mismatch")
         return rd_sha, rd_size
 
-    (companion_sha, companion_bytes), dest_real = _atomic_write_confined(
-        output_path,
-        parts,
-        allowed_root=allowed_root,
-        before_replace=_verify_staged,
-        label="CPLM turnkey companion",
-    )
-    return {
+    try:
+        (companion_sha, companion_bytes), dest_real = _atomic_write_confined(
+            output_path,
+            parts,
+            allowed_root=allowed_root,
+            before_replace=_verify_staged,
+            label="CPLM turnkey companion",
+        )
+    except Exception:
+        _cleanup_new_w2_sidecars()
+        raise
+    out_doc: dict[str, Any] = {
         "schema": "orrery_cplm_turnkey_result_v1",
         "companion_kind": effective_mode,
         "output_path": dest_real,
@@ -1627,6 +1902,10 @@ def build_turnkey_cplm_companion(
         "activation_envelope_bytes": len(env_json.encode("utf-8")),
         "archive_info": {k: v for k, v in arch_info.items() if not isinstance(v, (bytes, bytearray))},
     }
+    if w2_bundle_link is not None:
+        out_doc["w2_repack_receipt"] = w2_bundle_link
+        out_doc["w2_repack_sha256"] = w2_link_sha
+    return out_doc
 
 
 def _read_u16_token_slice(
@@ -1662,7 +1941,14 @@ def _read_u16_token_slice(
     return list(arr)
 
 
-def build_turnkey_from_config(config_path: Path | str, *, allowed_root: Path | str | None = None) -> dict[str, Any]:
+def build_turnkey_from_config(
+    config_path: Path | str,
+    *,
+    allowed_root: Path | str | None = None,
+    w2_repack_sidecar_path: Path | str | None = None,
+    w2_repack_format: str | None = None,
+    w2_repack_input: np.ndarray | Path | str | None = None,
+) -> dict[str, Any]:
     """Run the turnkey `.cplm.safetensors` pipeline from a Wave-24 lane08 JSON config."""
     caller_root_real, _cr_pfx, _cr_nc, _cr_pfx_nc = _resolve_root_dir(
         allowed_root if allowed_root is not None else os.path.dirname(os.path.realpath(str(config_path))),
@@ -1814,6 +2100,13 @@ def build_turnkey_from_config(config_path: Path | str, *, allowed_root: Path | s
             label="richgate_12f_decl",
         )
         richgate_12f_decl_doc = validate_richgate_12f_decl_receipt(_strict_json_loads(rg12_raw))
+    eff_w2_sidecar = w2_repack_sidecar_path if w2_repack_sidecar_path is not None else cfg.get("w2_repack_sidecar_path")
+    eff_w2_format = (
+        w2_repack_format
+        if w2_repack_format is not None
+        else str(cfg.get("w2_repack_format", "pq2_0"))
+    )
+    eff_w2_input = w2_repack_input if w2_repack_input is not None else cfg.get("w2_repack_input_npy")
     result = build_turnkey_cplm_companion(
         output_path=cfg["output"],
         tokenizer_vocab=vocab,
@@ -1836,11 +2129,34 @@ def build_turnkey_from_config(config_path: Path | str, *, allowed_root: Path | s
         companion_mode=cfg.get("companion_mode"),
         require_deployable_head=bool(cfg.get("require_deployable_head", False)),
         write_ocz1_path=cfg.get("delta_output"),
+        w2_repack_sidecar_path=eff_w2_sidecar,
+        w2_repack_format=eff_w2_format,
+        w2_repack_input=eff_w2_input,
         allowed_root=root,
         vocab_size=vocab_size,
         sep_token_id=sep_id,
         top_k=top_k,
     )
+    if "topopack_build" in cfg and cfg["topopack_build"] is not None:
+        from orrery.repo_topopack import build_repo_topopack_from_dir
+
+        tp_cfg = cfg["topopack_build"]
+        if not isinstance(tp_cfg, Mapping):
+            raise ValueError("config field 'topopack_build' must be a JSON object")
+        for req_k in ("input_dir", "manifest_out", "packed_tokens_out"):
+            if not isinstance(tp_cfg.get(req_k), str) or not tp_cfg[req_k].strip():
+                raise ValueError(f"topopack_build requires non-empty string {req_k!r}")
+        result["topopack_build"] = build_repo_topopack_from_dir(
+            tp_cfg["input_dir"],
+            tp_cfg["manifest_out"],
+            tp_cfg["packed_tokens_out"],
+            allowed_root=root,
+            repo_name=tp_cfg.get("repo_name"),
+            file_sep_id=int(tp_cfg.get("file_sep_id", sep_id)),
+            capacity=int(tp_cfg.get("capacity", 8192)),
+            chunk_target=int(tp_cfg.get("chunk_target", 3900)),
+            order_policy=str(tp_cfg.get("order_policy", "causal_v1")),
+        )
     if "repopack_windows" in cfg and cfg["repopack_windows"] is not None:
         rp_cfg = cfg["repopack_windows"]
         if isinstance(rp_cfg, (str, os.PathLike)):
@@ -1914,6 +2230,9 @@ def build_golden_deployable_cplm_companion(
     use_skip_bigram: bool = True,
     use_rich_lex_gate: bool = True,
     use_subword_morphology: bool = True,
+    w2_repack_sidecar_path: Path | str | None = None,
+    w2_repack_format: str = "pq2_0",
+    w2_repack_input: np.ndarray | Path | str | None = None,
 ) -> dict[str, Any]:
     """Emit a deterministic, zero-mmap golden ``deployable`` ``.cplm.safetensors`` companion.
 
@@ -2120,6 +2439,10 @@ def build_golden_deployable_cplm_companion(
         tree2_lazy_pregate_doc=lazy_pregate_doc,
         companion_mode="deployable",
         require_deployable_head=True,
+        w2_repack_sidecar_path=w2_repack_sidecar_path,
+        w2_repack_format=w2_repack_format,
+        w2_repack_input=w2_repack_input,
+        w2_repack_seed=seed,
         allowed_root=allowed_root,
         vocab_size=vocab_size,
         sep_token_id=sep_token_id,
@@ -2138,6 +2461,7 @@ def verify_deployable_cplm_companion(
     allowed_root: Path | str | None = None,
     expected_sha256: str | None = None,
     require_all_receipts: bool = False,
+    w2_sidecar_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Read-only zero-mmap validator verifying a ``deployable`` ``.cplm.safetensors`` companion."""
     tensors, meta, digest, size = read_safetensors_no_mmap(
@@ -2254,7 +2578,48 @@ def verify_deployable_cplm_companion(
         if missing:
             raise ValueError(f"Deployable companion missing required receipt schema(s): {missing}")
 
-    return {
+    w2_doc = _verify_w2_repack_bundle_metadata(meta)
+    w2_sidecar_verified = False
+    if w2_sidecar_path is not None and w2_doc is None:
+        raise ValueError("w2_sidecar_path provided but companion lacks orrery_w2_repack_receipt metadata")
+    if w2_doc is not None:
+        from orrery import w2_repack
+
+        candidate_sidecar: Path | str | None = w2_sidecar_path
+        if candidate_sidecar is None and allowed_root is not None:
+            root_real, root_pfx, _root_nc, root_pfx_nc = _resolve_root_dir(allowed_root, label="allowed_root")
+            comp_dir = os.path.dirname(os.path.realpath(str(path)))
+            co_cand = os.path.join(comp_dir, w2_doc["sidecar_basename"])
+            co_abs = os.path.abspath(co_cand)
+            if co_abs.startswith(root_pfx) and os.path.normcase(co_abs).startswith(root_pfx_nc):
+                _assert_no_symlink_or_reparse_chain(Path(co_abs), label="W2 repack sidecar", allowed_root=root_real)
+                co_real = os.path.realpath(co_abs)
+                if (
+                    co_real.startswith(root_pfx)
+                    and os.path.normcase(co_real).startswith(root_pfx_nc)
+                    and os.path.lexists(co_real)
+                ):
+                    candidate_sidecar = co_real
+        if candidate_sidecar is not None:
+            w2_raw = _read_verified_bytes(
+                candidate_sidecar,
+                allowed_root=allowed_root,
+                cap_bytes=MAX_FILE_BYTES,
+                label="W2 repack sidecar",
+            )
+            if len(w2_raw) != w2_doc["wire_bytes"]:
+                raise ValueError(
+                    f"W2 repack sidecar byte length mismatch: got {len(w2_raw)}, expected {w2_doc['wire_bytes']}"
+                )
+            if _sha256_hex(w2_raw) != w2_doc["wire_sha256"]:
+                raise ValueError("W2 repack sidecar SHA-256 mismatch")
+            if w2_doc["format"] == "pq2_0":
+                _ = w2_repack.w2_dequant_pq2(w2_raw)
+            else:
+                _ = w2_repack.w2_dequant_q4(w2_raw)
+            w2_sidecar_verified = True
+
+    out_verify: dict[str, Any] = {
         "valid": True,
         "companion_kind": "deployable",
         "companion_sha256": digest,
@@ -2264,10 +2629,16 @@ def verify_deployable_cplm_companion(
         "tensor_count": len(tensors),
         "receipt_schemas": receipt_schemas,
         "cross_repo_rans_v1_vocab_ok": bool(vocab_size == 32768 and meta.get("orrery_cplm_use_skip_bigram") == "1"),
+        "w2_repack_verified": w2_sidecar_verified,
     }
+    if w2_doc is not None:
+        out_verify["w2_repack_receipt"] = w2_doc
+    return out_verify
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    import sys as _sys
+
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     grp = parser.add_mutually_exclusive_group(required=True)
     grp.add_argument("--config", type=Path, help="Turnkey JSON config path")
@@ -2282,39 +2653,64 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--top-k", type=int, default=16)
     parser.add_argument("--expected-sha256", type=str, default=None)
     parser.add_argument("--require-all-receipts", action="store_true")
+    parser.add_argument("--emit-w2-repack-sidecar", type=Path, default=None, help="Optional output path for confined W2 Had32 .w2.bin sidecar")
+    parser.add_argument("--w2-format", choices=("pq2_0", "q4_0"), default=None, help="W2 repack wire format (default: pq2_0, or config w2_repack_format)")
+    parser.add_argument("--w2-input-npy", type=Path, default=None, help="Optional confined float32/float64 .npy calibration weights for W2 repack")
+    parser.add_argument("--w2-sidecar", type=Path, default=None, help="Optional W2 sidecar path to verify against companion receipt")
     args = parser.parse_args(argv)
-    if args.emit_golden_deployable is not None:
-        if args.allowed_root is None:
-            parser.error("--allowed-root is required with --emit-golden-deployable")
-        result = build_golden_deployable_cplm_companion(
-            args.emit_golden_deployable,
-            allowed_root=args.allowed_root,
-            seed=args.seed,
-            dim=args.dim,
-            vocab_size=args.vocab_size,
-            sep_token_id=args.sep_token_id,
-            top_k=args.top_k,
-        )
-        printed_result = dict(result)
-        if "output_path" in printed_result:
-            printed_result["output_path"] = os.path.basename(str(printed_result["output_path"]))
-    elif args.verify_companion is not None:
-        if args.allowed_root is None:
-            parser.error("--allowed-root is required with --verify-companion")
-        result = verify_deployable_cplm_companion(
-            args.verify_companion,
-            allowed_root=args.allowed_root,
-            expected_sha256=args.expected_sha256,
-            require_all_receipts=bool(args.require_all_receipts),
-        )
-        printed_result = result
-    else:
-        result = build_turnkey_from_config(args.config, allowed_root=args.allowed_root)
-        printed_result = result
-    encoded = _canonical_bytes(printed_result) + b"\n"
-    if args.result is not None:
-        res_root = args.allowed_root if args.allowed_root is not None else os.path.dirname(os.path.realpath(str(args.result)))
-        _atomic_write_confined(args.result, [encoded], allowed_root=res_root, label="turnkey result JSON")
+    target_label = os.path.basename(str(args.emit_golden_deployable or args.verify_companion or args.config or "cplm_turnkey"))
+    try:
+        if args.emit_golden_deployable is not None:
+            if args.allowed_root is None:
+                parser.error("--allowed-root is required with --emit-golden-deployable")
+            result = build_golden_deployable_cplm_companion(
+                args.emit_golden_deployable,
+                allowed_root=args.allowed_root,
+                seed=args.seed,
+                dim=args.dim,
+                vocab_size=args.vocab_size,
+                sep_token_id=args.sep_token_id,
+                top_k=args.top_k,
+                w2_repack_sidecar_path=args.emit_w2_repack_sidecar,
+                w2_repack_format=args.w2_format or "pq2_0",
+                w2_repack_input=args.w2_input_npy,
+            )
+            printed_result = dict(result)
+            if "output_path" in printed_result:
+                printed_result["output_path"] = os.path.basename(str(printed_result["output_path"]))
+        elif args.verify_companion is not None:
+            if args.allowed_root is None:
+                parser.error("--allowed-root is required with --verify-companion")
+            result = verify_deployable_cplm_companion(
+                args.verify_companion,
+                allowed_root=args.allowed_root,
+                expected_sha256=args.expected_sha256,
+                require_all_receipts=bool(args.require_all_receipts),
+                w2_sidecar_path=args.w2_sidecar,
+            )
+            printed_result = result
+        else:
+            result = build_turnkey_from_config(
+                args.config,
+                allowed_root=args.allowed_root,
+                w2_repack_sidecar_path=args.emit_w2_repack_sidecar,
+                w2_repack_format=args.w2_format,
+                w2_repack_input=args.w2_input_npy,
+            )
+            printed_result = dict(result)
+            if "output_path" in printed_result:
+                printed_result["output_path"] = os.path.basename(str(printed_result["output_path"]))
+        encoded = _canonical_bytes(printed_result) + b"\n"
+        if args.result is not None:
+            res_root = args.allowed_root if args.allowed_root is not None else os.path.dirname(os.path.realpath(str(args.result)))
+            _atomic_write_confined(args.result, [encoded], allowed_root=res_root, label="turnkey result JSON")
+    except OSError as exc:
+        msg = exc.strerror or type(exc).__name__
+        print(f"error ({target_label}): {msg}", file=_sys.stderr)
+        return 2
+    except ValueError as exc:
+        print(f"error ({target_label}): {_sanitize_cli_error(str(exc))}", file=_sys.stderr)
+        return 2
     print(encoded.decode("utf-8"), end="")
     return 0
 

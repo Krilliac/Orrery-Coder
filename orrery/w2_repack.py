@@ -390,6 +390,10 @@ def _atomic_write_confined(dest: Path | str, payload: bytes, *, allowed_root: Pa
     tmp_real = os.path.realpath(tmp_path)
     tmp_confined = False
     try:
+        st_tfd = os.fstat(tfd)
+        if not stat.S_ISREG(st_tfd.st_mode):
+            os.close(tfd)
+            raise ValueError("temporary file is not a regular file")
         if not tmp_real.startswith(root_pfx) or not os.path.normcase(tmp_real).startswith(root_pfx_nc):
             os.close(tfd)
             raise ValueError(f"temp {label} escapes allowed_root")
@@ -398,13 +402,26 @@ def _atomic_write_confined(dest: Path | str, payload: bytes, *, allowed_root: Pa
             fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
+        st_tmp = os.lstat(tmp_real)
+        if stat.S_ISLNK(st_tmp.st_mode) or (int(getattr(st_tmp, "st_file_attributes", 0) or 0) & _REPARSE_FLAG) or not stat.S_ISREG(st_tmp.st_mode):
+            raise ValueError(f"temp {label} is not a regular file")
+        if os.path.lexists(dest_real):
+            st_dst = os.lstat(dest_real)
+            if stat.S_ISLNK(st_dst.st_mode) or (int(getattr(st_dst, "st_file_attributes", 0) or 0) & _REPARSE_FLAG) or not stat.S_ISREG(st_dst.st_mode):
+                raise ValueError(f"{label} target is not a regular file")
         os.replace(tmp_real, dest_real)
         tmp_confined = False
         return dest_real
     finally:
-        if tmp_confined and os.path.exists(tmp_real):
+        if tmp_confined and os.path.lexists(tmp_real):
             try:
-                os.unlink(tmp_real)
+                st_clean = os.lstat(tmp_real)
+                if (
+                    stat.S_ISREG(st_clean.st_mode)
+                    and not stat.S_ISLNK(st_clean.st_mode)
+                    and not (int(getattr(st_clean, "st_file_attributes", 0) or 0) & _REPARSE_FLAG)
+                ):
+                    os.unlink(tmp_real)
             except OSError:
                 pass
 
