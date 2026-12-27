@@ -89,7 +89,7 @@ def get_ns_small_block_fp32_dim() -> int:
 
 
 def _ns_use_small_block_fp32(G: torch.Tensor, small_block_fp32_dim: int | None = None) -> bool:
-    eff_dim = _NS_SMALL_BLOCK_FP32_DIM if small_block_fp32_dim is None else int(small_block_fp32_dim)
+    eff_dim = get_ns_small_block_fp32_dim() if small_block_fp32_dim is None else int(small_block_fp32_dim)
     return eff_dim > 0 and min(int(G.size(-2)), int(G.size(-1))) <= eff_dim
 
 

@@ -60,11 +60,17 @@ def main():
     p.add_argument("--stream-no-mmap", action="store_true")
     p.add_argument("--cpu-playground-q4q8", action="store_true")
     p.add_argument("--no-configure-chat", action="store_true")
+    p.add_argument("--write-sonder-model-dir", type=Path, default=None)
+    p.add_argument("--sonder-model-alias", type=str, default="orrery")
+    p.add_argument("--sonder-context-length", type=int, default=16384)
     args = p.parse_args()
 
     state_path = args.state
     tokenizer_path = args.tokenizer
     out_path = args.out
+
+    if args.write_sonder_model_dir is not None and not args.cpu_playground_q4q8:
+        p.error("--write-sonder-model-dir requires --cpu-playground-q4q8")
 
     if args.cpu_playground_q4q8:
         if args.allowed_root is None:
@@ -76,6 +82,9 @@ def main():
             allowed_root=args.allowed_root,
             configure_chat=not args.no_configure_chat,
             role="chat" if not args.no_configure_chat else "auto",
+            sonder_model_dir=args.write_sonder_model_dir,
+            sonder_model_alias=args.sonder_model_alias,
+            sonder_context_length=args.sonder_context_length,
         )
         print(json.dumps(receipt))
         return
@@ -147,6 +156,7 @@ def main():
         manifest_sha256 = state["manifest_sha256"]
 
     model = model.unwrap_compiled()
+    inf_status = model.set_inference_mode("standard", reason="export_training_core")
     if model.config.tie_word_embeddings and model.get_input_embeddings().weight is not model.get_output_embeddings().weight:
         raise RuntimeError("Reloaded model did not retain its tied output head")
     if not all(torch.isfinite(t.detach()).all().item() for t in model.parameters()):
@@ -158,6 +168,7 @@ def main():
         tokenizer_sha256=fingerprint,
         data_manifest_sha256=manifest_sha256,
         parameters=sum(t.numel() for t in model.parameters()),
+        fast_inference_enabled=bool(inf_status.get("fast_inference_enabled", False)),
     )
     if model.config.has_delta_pillars:
         receipt["pkm_dead_slot_summary"] = model.pkm_dead_slot_summary()

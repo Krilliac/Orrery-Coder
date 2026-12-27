@@ -1291,6 +1291,15 @@ def export_orrery_to_gguf(
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     if cfg.get("model_type") != "orrery":
         raise ValueError(f"Expected model_type='orrery', got {cfg.get('model_type')!r}")
+    if ckpt_dir.is_dir() and cfg.get("document_start") is None:
+        from types import SimpleNamespace
+
+        from orrery.document_prompts import restore_release_document_start
+
+        cfg_ns = SimpleNamespace(model_type=cfg.get("model_type"), document_start=None)
+        restore_release_document_start(cfg_ns, str(ckpt_dir), local_files_only=True)
+        if cfg_ns.document_start is not None:
+            cfg["document_start"] = cfg_ns.document_start
 
     # Fail-closed compatibility validation (shared with export_hf_qwen3)
     softcap = check_exportable_config(
@@ -1384,6 +1393,14 @@ def export_orrery_to_gguf(
         writer.add_bool("orrery.loop_cond_folded", loop_cond_folded)
         if source_step is not None:
             writer.add_int32("orrery.training.source_step", int(source_step))
+        ds = cfg.get("document_start")
+        if isinstance(ds, dict):
+            ds_kind = ds.get("kind")
+            if isinstance(ds_kind, str) and ds_kind:
+                writer.add_string("orrery.document_start.kind", ds_kind)
+            ds_id = ds.get("id")
+            if isinstance(ds_id, int) and not isinstance(ds_id, bool):
+                writer.add_int32("orrery.document_start.id", ds_id)
 
         # --- Architecture hyperparameters ---
         writer.add_uint32(f"{arch}.context_length", max_pos)

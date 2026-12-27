@@ -9,6 +9,7 @@ import json
 import os
 import pathlib
 import pickle
+import re
 import secrets
 import stat
 import sys
@@ -39,11 +40,24 @@ from orrery.path_confinement import (
     reanchor_under_root,
     resolve_root_dir,
 )
-from orrery.posttrain_code import configure_chat_tokenizer
+from orrery.posttrain_code import configure_chat_tokenizer, prompt_token_ids
 
 _STREAM_CHUNK_BYTES = 1 << 20
+_COPY_CHUNK_BYTES = 4 * 1024 * 1024
 _MAX_DATA_PKL_BYTES = 64 * 1024 * 1024
 _MAX_CONFIG_BYTES = 1 << 20
+_SONDER_ALIAS_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+_FORBIDDEN_ALIAS_SUFFIXES = (".gguf", ".json", ".toml")
+_WINDOWS_RESERVED_DEVICE_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
 
 _NO_MMAP_LOCK = threading.Lock()
 _NO_MMAP_HOOK_INSTALLED = False
@@ -107,6 +121,26 @@ def _validate_nonneg_int(val: Any, *, label: str) -> int:
     if isinstance(val, bool) or not isinstance(val, int) or val < 0:
         raise ValueError(f"Invalid {label}: expected non-negative int, got {val!r}")
     return val
+
+
+def _validate_bounded_int(val: Any, *, label: str, min_val: int, max_val: int) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or not (min_val <= val <= max_val):
+        raise ValueError(f"Invalid {label}: expected int in [{min_val}, {max_val}], got {val!r}")
+    return val
+
+
+def _validate_sonder_model_alias(alias: str) -> str:
+    if not isinstance(alias, str) or not alias or "\x00" in alias:
+        raise ValueError(f"Invalid sonder model alias: {alias!r}")
+    if "/" in alias or "\\" in alias or ".." in alias or alias.startswith(".") or alias.endswith("."):
+        raise ValueError(f"Invalid sonder model alias: {alias!r}")
+    if not _SONDER_ALIAS_RE.fullmatch(alias):
+        raise ValueError(f"Invalid sonder model alias: {alias!r}")
+    if alias.split(".", 1)[0].upper() in _WINDOWS_RESERVED_DEVICE_NAMES:
+        raise ValueError(f"Invalid sonder model alias (reserved device name): {alias!r}")
+    if alias.lower().endswith(_FORBIDDEN_ALIAS_SUFFIXES):
+        raise ValueError(f"Invalid sonder model alias suffix: {alias!r}")
+    return alias
 
 
 def _validate_storage_key(raw_key: Any) -> str:
@@ -430,15 +464,14 @@ class StreamingPtZipStore:
         self._refs.clear()
 
 
-def _write_json_atomic_confined(target_path: str, payload: dict[str, Any], *, root_pfx: str) -> None:
+def _write_bytes_atomic_confined(target_path: str, data: bytes, *, root_pfx: str, label: str) -> None:
     if not target_path.startswith(root_pfx):
-        raise ValueError("Receipt path escapes allowed_root")
+        raise ValueError(f"{label} escapes allowed_root")
     target = Path(target_path)
     nonce = f"{os.getpid()}-{secrets.token_hex(4)}"
     tmp_str = os.path.abspath(str(target.with_name(f"{target.name}.{nonce}.tmp")))
     if not tmp_str.startswith(root_pfx):
-        raise ValueError("Receipt temp path escapes allowed_root")
-    data = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+        raise ValueError(f"{label} temp path escapes allowed_root")
     flags = (
         os.O_CREAT
         | os.O_EXCL
@@ -447,25 +480,286 @@ def _write_json_atomic_confined(target_path: str, payload: dict[str, Any], *, ro
         | getattr(os, "O_NOFOLLOW", 0)
     )
     fd = os.open(tmp_str, flags, 0o600)
+    created_tmp = True
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise ValueError("Receipt temp target is not a regular file")
-        with os.fdopen(fd, "wb") as fh:
-            fd = -1
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-    finally:
-        if fd >= 0:
-            os.close(fd)
-    try:
-        os.replace(tmp_str, target_path)
-    except BaseException:
         try:
-            os.unlink(tmp_str)
-        except OSError:
-            pass
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError(f"{label} temp target is not a regular file")
+            with os.fdopen(fd, "wb") as fh:
+                fd = -1
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        os.replace(tmp_str, target_path)
+        created_tmp = False
+    except BaseException:
+        if created_tmp:
+            try:
+                os.unlink(tmp_str)
+            except OSError:
+                pass
         raise
+
+
+def _write_json_atomic_confined(target_path: str, payload: dict[str, Any], *, root_pfx: str) -> None:
+    if not target_path.startswith(root_pfx):
+        raise ValueError("Receipt path escapes allowed_root")
+    data = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+    _write_bytes_atomic_confined(target_path, data, root_pfx=root_pfx, label="JSON artifact")
+
+
+def _stage_file_hardlink_or_copy_confined(
+    src_path: str,
+    dst_path: str,
+    tmp_name: str,
+    *,
+    root_pfx: str,
+    label: str,
+) -> bool:
+    if not src_path.startswith(root_pfx):
+        raise ValueError(f"{label} source escapes allowed_root")
+    if not dst_path.startswith(root_pfx):
+        raise ValueError(f"{label} destination escapes allowed_root")
+    tmp_str = os.path.abspath(os.path.join(os.path.dirname(dst_path), tmp_name))
+    if not tmp_str.startswith(root_pfx):
+        raise ValueError(f"{label} temp path escapes allowed_root")
+    st_src = os.lstat(src_path)
+    if stat.S_ISLNK(st_src.st_mode) or (int(getattr(st_src, "st_file_attributes", 0) or 0) & REPARSE_FLAG):
+        raise ValueError(f"Refusing symlink/reparse in {label} source")
+    if not stat.S_ISREG(st_src.st_mode):
+        raise ValueError(f"{label} source must be a regular file")
+    linked = False
+    created_tmp = False
+    try:
+        try:
+            os.link(src_path, tmp_str)
+            linked = True
+            created_tmp = True
+        except OSError:
+            rd_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            wr_flags = (
+                os.O_CREAT
+                | os.O_EXCL
+                | os.O_WRONLY
+                | getattr(os, "O_BINARY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+            )
+            rfd = os.open(src_path, rd_flags)
+            try:
+                wfd = os.open(tmp_str, wr_flags, 0o600)
+                created_tmp = True
+                try:
+                    if not stat.S_ISREG(os.fstat(wfd).st_mode):
+                        raise ValueError(f"{label} temp target is not a regular file")
+                    with os.fdopen(rfd, "rb") as rf:
+                        rfd = -1
+                        with os.fdopen(wfd, "wb") as wf:
+                            wfd = -1
+                            while True:
+                                chunk = rf.read(_COPY_CHUNK_BYTES)
+                                if not chunk:
+                                    break
+                                wf.write(chunk)
+                            wf.flush()
+                            os.fsync(wf.fileno())
+                finally:
+                    if wfd >= 0:
+                        os.close(wfd)
+            finally:
+                if rfd >= 0:
+                    os.close(rfd)
+        os.replace(tmp_str, dst_path)
+        created_tmp = False
+    except BaseException:
+        if created_tmp:
+            try:
+                os.unlink(tmp_str)
+            except OSError:
+                pass
+        raise
+    return linked
+
+
+def _render_sonder_cpu_toml(*, infer_port: int, runtime_port: int) -> str:
+    return (
+        "schema_version = 1\n"
+        'profile = "workstation-local"\n'
+        "\n"
+        "[server]\n"
+        'host = "127.0.0.1"\n'
+        f"port = {runtime_port}\n"
+        "\n"
+        "[inference]\n"
+        f'url = "http://127.0.0.1:{infer_port}"\n'
+        "allow_remote = false\n"
+        "\n"
+        "[ollama]\n"
+        "allow_remote = false\n"
+        "workers = []\n"
+        "\n"
+        "[features]\n"
+        "cloud = false\n"
+        "npu = false\n"
+        "expose_reasoning = true\n"
+    )
+
+
+def stage_sonder_model_dir_bundle(
+    gguf_path: Path | str,
+    model_dir: Path | str,
+    *,
+    allowed_root: Path | str,
+    alias: str = "orrery",
+    step: int = 0,
+    tokens_seen: int = 0,
+    run_id: str = "",
+    tokenizer_sha256: str = "",
+    context_length: int = 16384,
+    sonder_num_ctx: int | None = None,
+    infer_port: int = 11439,
+    runtime_port: int = 11435,
+) -> dict[str, Any]:
+    """Atomically stage a zero-mmap Sonder-Inference ``--model-dir`` bundle and portable TOML config."""
+    safe_alias = _validate_sonder_model_alias(alias)
+    step_i = _validate_nonneg_int(step, label="step")
+    tokens_i = _validate_nonneg_int(tokens_seen, label="tokens_seen")
+    ctx_i = _validate_bounded_int(context_length, label="context_length", min_val=1024, max_val=262144)
+    eff_num_ctx = min(8192, ctx_i) if sonder_num_ctx is None else sonder_num_ctx
+    num_ctx_i = _validate_bounded_int(eff_num_ctx, label="sonder_num_ctx", min_val=512, max_val=ctx_i)
+    infer_port_i = _validate_bounded_int(infer_port, label="infer_port", min_val=1, max_val=65535)
+    runtime_port_i = _validate_bounded_int(runtime_port, label="runtime_port", min_val=1, max_val=65535)
+
+    root_real, root_pfx, root_nc, root_pfx_nc = resolve_root_dir(allowed_root, label="allowed_root")
+
+    assert_no_symlink_or_reparse_chain(gguf_path, label="gguf_path", allowed_root=root_real)
+    resolved_gguf = reanchor_under_root(
+        gguf_path, root_real, root_pfx, root_nc, root_pfx_nc, label="gguf_path"
+    )
+    if not resolved_gguf.startswith(root_pfx):
+        raise ValueError("gguf_path escapes allowed_root")
+
+    assert_no_symlink_or_reparse_chain(model_dir, label="model_dir", allowed_root=root_real)
+    resolved_model_dir = reanchor_under_root(
+        model_dir, root_real, root_pfx, root_nc, root_pfx_nc, label="model_dir"
+    )
+    if not resolved_model_dir.startswith(root_pfx):
+        raise ValueError("model_dir escapes allowed_root")
+    model_dir_parent = os.path.dirname(resolved_model_dir)
+    if model_dir_parent != root_real and not model_dir_parent.startswith(root_pfx):
+        raise ValueError("model_dir parent escapes allowed_root")
+
+    st_in = os.lstat(resolved_gguf)
+    if stat.S_ISLNK(st_in.st_mode) or (int(getattr(st_in, "st_file_attributes", 0) or 0) & REPARSE_FLAG):
+        raise ValueError("Refusing symlink/reparse in gguf_path")
+    if not stat.S_ISREG(st_in.st_mode):
+        raise ValueError("gguf_path must be a regular file")
+
+    gguf_target = os.path.abspath(os.path.join(resolved_model_dir, f"{safe_alias}.gguf"))
+    alias_target = os.path.abspath(os.path.join(resolved_model_dir, safe_alias))
+    manifest_target = os.path.abspath(os.path.join(resolved_model_dir, f"{safe_alias}.sonder_bundle.json"))
+    toml_target = os.path.abspath(os.path.join(resolved_model_dir, f"sonder_cpu_{safe_alias}.toml"))
+    if not gguf_target.startswith(root_pfx):
+        raise ValueError("Bundle GGUF target escapes allowed_root")
+    if not alias_target.startswith(root_pfx):
+        raise ValueError("Bundle alias target escapes allowed_root")
+    if not manifest_target.startswith(root_pfx):
+        raise ValueError("Bundle manifest target escapes allowed_root")
+    if not toml_target.startswith(root_pfx):
+        raise ValueError("Bundle TOML target escapes allowed_root")
+
+    with ScopedNoMmapGuard():
+        os.makedirs(resolved_model_dir, exist_ok=True)
+        assert_no_symlink_or_reparse_chain(resolved_model_dir, label="model_dir", allowed_root=root_real)
+        for lbl, tgt in (
+            ("gguf_target", gguf_target),
+            ("alias_target", alias_target),
+            ("manifest_target", manifest_target),
+            ("toml_target", toml_target),
+        ):
+            assert_no_symlink_or_reparse_chain(tgt, label=lbl, allowed_root=root_real)
+
+        nonce = f"{os.getpid()}.{secrets.token_hex(4)}"
+        if os.path.normcase(resolved_gguf) != os.path.normcase(gguf_target):
+            _stage_file_hardlink_or_copy_confined(
+                resolved_gguf,
+                gguf_target,
+                f".{safe_alias}.gguf.tmp.{nonce}",
+                root_pfx=root_pfx,
+                label="bundle_gguf",
+            )
+
+        _stage_file_hardlink_or_copy_confined(
+            gguf_target,
+            alias_target,
+            f".{safe_alias}.alias.tmp.{nonce}",
+            root_pfx=root_pfx,
+            label="bundle_alias",
+        )
+
+        st_gguf = os.stat(gguf_target)
+        st_alias = os.stat(alias_target)
+        hardlinked = bool(
+            st_alias.st_dev == st_gguf.st_dev
+            and st_alias.st_ino == st_gguf.st_ino
+            and st_alias.st_ino != 0
+        )
+
+        hdr = read_gguf_header(Path(alias_target))
+        if hdr["version"] != 3 or int(hdr["tensor_count"]) <= 0:
+            raise RuntimeError(
+                f"Bundle GGUF verification failed: version={hdr['version']!r}, tensor_count={hdr['tensor_count']!r}"
+            )
+
+        bundle_info: dict[str, Any] = {
+            "schema": "orrery_sonder_model_bundle_v1",
+            "alias": safe_alias,
+            "gguf_filename": f"{safe_alias}.gguf",
+            "step": step_i,
+            "tokens_seen": tokens_i,
+            "run_id": str(run_id or ""),
+            "tokenizer_sha256": str(tokenizer_sha256 or ""),
+            "file_size_bytes": int(st_alias.st_size),
+            "tensor_count": int(hdr["tensor_count"]),
+            "recommended_context_length": ctx_i,
+            "recommended_sonder_num_ctx": num_ctx_i,
+            "hardlinked": hardlinked,
+            "sonder_infer_args": [
+                "serve",
+                "--backend",
+                "llamacpp",
+                "--device",
+                "cpu",
+                "--gpu-layers",
+                "0",
+                "--no-mmap",
+                "--context-length",
+                str(ctx_i),
+                "--enable-fused-q4-cpu-moe-swiglu",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(infer_port_i),
+                "--model",
+                safe_alias,
+            ],
+            "sonder_runtime_env": {
+                "SONDER_MODEL_BACKEND": "sonder-inference",
+                "SONDER_INFERENCE_BASE_URL": f"http://127.0.0.1:{infer_port_i}",
+                "SONDER_INFERENCE_MODEL": safe_alias,
+            },
+        }
+        _write_json_atomic_confined(manifest_target, bundle_info, root_pfx=root_pfx)
+        toml_text = _render_sonder_cpu_toml(infer_port=infer_port_i, runtime_port=runtime_port_i)
+        _write_bytes_atomic_confined(
+            toml_target,
+            toml_text.encode("utf-8"),
+            root_pfx=root_pfx,
+            label="bundle_toml",
+        )
+        return bundle_info
 
 
 def _read_confined_config(config_path: str, *, root_pfx: str) -> dict[str, Any]:
@@ -500,6 +794,9 @@ def export_checkpoint_to_cpu_gguf(
     base_config_path: Path | str | None = None,
     role: str = "chat",
     model_name: str | None = None,
+    sonder_model_dir: Path | str | None = None,
+    sonder_model_alias: str = "orrery",
+    sonder_context_length: int = 16384,
 ) -> dict[str, Any]:
     """Export a PyTorch ``.pt`` checkpoint directly to a mixed Q4_0/Q8_0 CPU GGUF with zero mmap."""
     root_real, root_pfx, root_nc, root_pfx_nc = resolve_root_dir(allowed_root, label="allowed_root")
@@ -542,6 +839,24 @@ def export_checkpoint_to_cpu_gguf(
         raise ValueError("receipt_path escapes allowed_root")
     assert_no_symlink_or_reparse_chain(receipt_path, label="receipt_path", allowed_root=root_real)
 
+    resolved_sonder_dir: str | None = None
+    safe_sonder_alias = "orrery"
+    sonder_ctx_i = 16384
+    if sonder_model_dir is not None:
+        safe_sonder_alias = _validate_sonder_model_alias(sonder_model_alias)
+        sonder_ctx_i = _validate_bounded_int(
+            sonder_context_length, label="sonder_context_length", min_val=1024, max_val=262144
+        )
+        assert_no_symlink_or_reparse_chain(sonder_model_dir, label="sonder_model_dir", allowed_root=root_real)
+        resolved_sonder_dir = reanchor_under_root(
+            sonder_model_dir, root_real, root_pfx, root_nc, root_pfx_nc, label="sonder_model_dir"
+        )
+        if not resolved_sonder_dir.startswith(root_pfx):
+            raise ValueError("sonder_model_dir escapes allowed_root")
+        sonder_parent = os.path.dirname(resolved_sonder_dir)
+        if sonder_parent != root_real and not sonder_parent.startswith(root_pfx):
+            raise ValueError("sonder_model_dir parent escapes allowed_root")
+
     if not os.path.isfile(resolved_state):
         raise FileNotFoundError(f"Checkpoint state file not found: {Path(resolved_state).name}")
     if not os.path.isdir(resolved_tok_dir):
@@ -575,10 +890,15 @@ def export_checkpoint_to_cpu_gguf(
             config = OrreryConfig(**config).to_dict()
 
         tok = PreTrainedTokenizerFast.from_pretrained(resolved_tok_dir, local_files_only=True)
+        chat_smoke_count: int | None = None
         if configure_chat:
             configure_chat_tokenizer(tok, True)
             if tok.bos_token_id is None or tok.eos_token_id is None:
                 raise ValueError("Configured chat tokenizer must define bos_token_id and eos_token_id")
+            smoke_ids = prompt_token_ids(tok, "ping")
+            if not smoke_ids:
+                raise RuntimeError("Configured chat tokenizer produced empty prompt_token_ids for smoke prompt")
+            chat_smoke_count = len(smoke_ids)
             config["bos_token_id"] = int(tok.bos_token_id)
             config["eos_token_id"] = int(tok.eos_token_id)
             ds = config.get("document_start")
@@ -655,6 +975,22 @@ def export_checkpoint_to_cpu_gguf(
             "f32_tensor_count": f32_count,
             "header_verified": True,
         }
+        if chat_smoke_count is not None:
+            receipt["chat_template_smoke_token_count"] = int(chat_smoke_count)
+        if resolved_sonder_dir is not None:
+            bundle_info = stage_sonder_model_dir_bundle(
+                Path(resolved_out_gguf),
+                Path(resolved_sonder_dir),
+                allowed_root=Path(root_real),
+                alias=safe_sonder_alias,
+                step=int(pt_store.step),
+                tokens_seen=int(pt_store.tokens_seen),
+                run_id=pt_store.run_id,
+                tokenizer_sha256=tok_sha,
+                context_length=sonder_ctx_i,
+                sonder_num_ctx=min(8192, sonder_ctx_i),
+            )
+            receipt["sonder_bundle"] = bundle_info
         _write_json_atomic_confined(receipt_path, receipt, root_pfx=root_pfx)
         return receipt
 
@@ -670,6 +1006,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--role", choices=["auto", "chat", "base"], default="chat")
     p.add_argument("--name", type=str, default=None)
     p.add_argument("--no-configure-chat", action="store_true")
+    p.add_argument("--write-sonder-model-dir", type=Path, default=None)
+    p.add_argument("--sonder-model-alias", type=str, default="orrery")
+    p.add_argument("--sonder-context-length", type=int, default=16384)
     args = p.parse_args(argv)
     receipt = export_checkpoint_to_cpu_gguf(
         args.state,
@@ -680,6 +1019,9 @@ def main(argv: list[str] | None = None) -> int:
         base_config_path=args.base_config,
         role=args.role,
         model_name=args.name,
+        sonder_model_dir=args.write_sonder_model_dir,
+        sonder_model_alias=args.sonder_model_alias,
+        sonder_context_length=args.sonder_context_length,
     )
     print(json.dumps(receipt))
     return 0
