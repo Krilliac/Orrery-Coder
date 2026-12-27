@@ -121,9 +121,9 @@ def test_interrupted_clock_sealing_never_claims_complete_and_adopts_without_over
     common=setup(tmp_path)
     install_clock(monkeypatch)
     out=tmp_path/'run';original=sft.export_model
-    def interrupt(model,tokenizer,directory,metadata):
+    def interrupt(model,tokenizer,directory,metadata,**kwargs):
         if directory.name=='best':raise RuntimeError('authored interruption before clock best export')
-        return original(model,tokenizer,directory,metadata)
+        return original(model,tokenizer,directory,metadata,**kwargs)
     monkeypatch.setattr(sft,'export_model',interrupt)
     with pytest.raises(RuntimeError,match='authored interruption'):
         sft.main(common+['--out',str(out),'--max-train-seconds','1.5'])

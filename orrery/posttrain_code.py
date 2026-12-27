@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
-import inspect
 import json
 import math
 import os
@@ -1245,15 +1244,6 @@ def build_parser():
     return p
 
 
-def _export_model_with_receipts(export_fn, *args, lexical_receipt_sources=(), **kwargs):
-    params = inspect.signature(export_fn).parameters
-    if "lexical_receipt_sources" in params or any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-    ):
-        return export_fn(*args, lexical_receipt_sources=lexical_receipt_sources, **kwargs)
-    return export_fn(*args, **kwargs)
-
-
 def main(argv=None):
     args = build_parser().parse_args(argv)
     for name in ("steps", "batch_size", "grad_accum", "max_length", "max_records", "eval_every", "save_every", "log_every"):
@@ -1893,14 +1883,7 @@ def main(argv=None):
     else:
         if promoted_dtypes:
             restore_param_dtypes(raw, promoted_dtypes)
-        _export_model_with_receipts(
-            export_model,
-            raw,
-            tokenizer,
-            export_root / "last",
-            metadata,
-            lexical_receipt_sources=(args.out, args.model),
-        )
+        export_model(raw, tokenizer, export_root / "last", metadata, lexical_receipt_sources=(args.out, args.model))
     if sparse_tuning:
         if promoted_dtypes:
             promote_trainable_to_fp32(raw)
@@ -1913,14 +1896,7 @@ def main(argv=None):
     else:
         if promoted_dtypes:
             restore_param_dtypes(raw, promoted_dtypes)
-        _export_model_with_receipts(
-            export_model,
-            raw,
-            tokenizer,
-            export_root / "best",
-            metadata,
-            lexical_receipt_sources=(args.out, args.model),
-        )
+        export_model(raw, tokenizer, export_root / "best", metadata, lexical_receipt_sources=(args.out, args.model))
     if clock_reporting:
         clock_result = {"step": step,"current_step": step,"planned_steps": args.steps,
                             "export_root": str(export_root.resolve()),"stopped_by_clock": stopped_by_clock,

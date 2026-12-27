@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import inspect
 import json
 import math
 import random
@@ -687,15 +686,6 @@ def build_parser():
     return p
 
 
-def _export_model_with_receipts(export_fn, *args, lexical_receipt_sources=(), **kwargs):
-    params = inspect.signature(export_fn).parameters
-    if "lexical_receipt_sources" in params or any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-    ):
-        return export_fn(*args, lexical_receipt_sources=lexical_receipt_sources, **kwargs)
-    return export_fn(*args, **kwargs)
-
-
 def main(argv=None):
     args = build_parser().parse_args(argv)
     for key in ("steps", "batch_size", "grad_accum", "max_length", "max_records", "max_pairs_per_prompt", "max_validation_examples", "head_chunk_size", "eval_every", "save_every", "log_every"):
@@ -1290,9 +1280,7 @@ def main(argv=None):
         restore_param_dtypes(policy, promoted_dtypes)
     if args.fused_projections:
         policy.unfuse_projections()
-    _export_model_with_receipts(
-        export_model, policy, tokenizer, args.out / "last", metadata, lexical_receipt_sources=(args.out, args.model)
-    )
+    export_model(policy, tokenizer, args.out / "last", metadata, lexical_receipt_sources=(args.out, args.model))
     if args.fused_projections:
         policy.fuse_projections()
     if sparse_tuning:
@@ -1306,9 +1294,7 @@ def main(argv=None):
         load_router_pi_integrals(policy, best_pi_integrals)
     if args.fused_projections:
         policy.unfuse_projections()
-    _export_model_with_receipts(
-        export_model, policy, tokenizer, args.out / "best", metadata, lexical_receipt_sources=(args.out, args.model)
-    )
+    export_model(policy, tokenizer, args.out / "best", metadata, lexical_receipt_sources=(args.out, args.model))
     log({"event": "complete", "step": step, "best_step": best_step, "export": str(args.out / "best")})
     return metadata
 

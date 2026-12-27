@@ -60,11 +60,11 @@ def test_final_resume_adopts_matching_last_and_rejects_tampering(tmp_path,monkey
     out=tmp_path/"run"
     original=module.export_model
     calls=[]
-    def interrupt(model,tokenizer,directory,metadata):
+    def interrupt(model,tokenizer,directory,metadata,**kwargs):
         calls.append(directory.name)
         if directory.name=="best":
             raise RuntimeError("simulated interruption before best export")
-        return original(model,tokenizer,directory,metadata)
+        return original(model,tokenizer,directory,metadata,**kwargs)
     monkeypatch.setattr(module,"export_model",interrupt)
     with pytest.raises(RuntimeError,match="simulated interruption"):
         module.main(common+["--out",str(out)])
