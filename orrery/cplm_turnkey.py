@@ -2462,6 +2462,7 @@ def verify_deployable_cplm_companion(
     expected_sha256: str | None = None,
     require_all_receipts: bool = False,
     w2_sidecar_path: Path | str | None = None,
+    require_w2_bundle: bool = False,
 ) -> dict[str, Any]:
     """Read-only zero-mmap validator verifying a ``deployable`` ``.cplm.safetensors`` companion."""
     tensors, meta, digest, size = read_safetensors_no_mmap(
@@ -2580,11 +2581,20 @@ def verify_deployable_cplm_companion(
 
     w2_doc = _verify_w2_repack_bundle_metadata(meta)
     w2_sidecar_verified = False
+    if require_w2_bundle and w2_doc is None:
+        raise ValueError(
+            "W2 bundle verification failed: companion missing orrery_w2_repack_receipt / orrery_w2_repack_sha256 metadata"
+        )
     if w2_sidecar_path is not None and w2_doc is None:
         raise ValueError("w2_sidecar_path provided but companion lacks orrery_w2_repack_receipt metadata")
     if w2_doc is not None:
         from orrery import w2_repack
 
+        expected_groups = w2_doc["blocks"] * 4 if w2_doc["format"] == "pq2_0" else w2_doc["blocks"]
+        if w2_doc["had32_groups"] != expected_groups:
+            raise ValueError(
+                f"W2 repack had32_groups mismatch for {w2_doc['format']}: got {w2_doc['had32_groups']}, expected {expected_groups}"
+            )
         candidate_sidecar: Path | str | None = w2_sidecar_path
         if candidate_sidecar is None and allowed_root is not None:
             root_real, root_pfx, _root_nc, root_pfx_nc = _resolve_root_dir(allowed_root, label="allowed_root")
@@ -2600,6 +2610,8 @@ def verify_deployable_cplm_companion(
                     and os.path.lexists(co_real)
                 ):
                     candidate_sidecar = co_real
+        if require_w2_bundle and candidate_sidecar is None:
+            raise ValueError("Required W2 repack sidecar file missing inside allowed_root")
         if candidate_sidecar is not None:
             w2_raw = _read_verified_bytes(
                 candidate_sidecar,
@@ -2619,6 +2631,19 @@ def verify_deployable_cplm_companion(
                 _ = w2_repack.w2_dequant_q4(w2_raw)
             w2_sidecar_verified = True
 
+    w2_bundle_info: dict[str, Any] | None = None
+    if w2_doc is not None:
+        w2_bundle_info = {
+            "w2_bundle_verified": bool(w2_sidecar_verified),
+            "w2_format": w2_doc["format"],
+            "w2_blocks": w2_doc["blocks"],
+            "w2_had32_groups": w2_doc["had32_groups"],
+            "w2_wire_bytes": w2_doc["wire_bytes"],
+            "w2_wire_sha256": w2_doc["wire_sha256"],
+            "w2_receipt_sha256": meta[W2_REPACK_SHA_META_KEY],
+            "w2_sidecar_basename": w2_doc["sidecar_basename"],
+        }
+
     out_verify: dict[str, Any] = {
         "valid": True,
         "companion_kind": "deployable",
@@ -2630,10 +2655,103 @@ def verify_deployable_cplm_companion(
         "receipt_schemas": receipt_schemas,
         "cross_repo_rans_v1_vocab_ok": bool(vocab_size == 32768 and meta.get("orrery_cplm_use_skip_bigram") == "1"),
         "w2_repack_verified": w2_sidecar_verified,
+        "w2_bundle_verified": bool(w2_sidecar_verified),
     }
     if w2_doc is not None:
         out_verify["w2_repack_receipt"] = w2_doc
+        out_verify["w2_bundle"] = w2_bundle_info
     return out_verify
+
+
+W2_CPLM_GOLDEN_BUNDLE_SCHEMA = "orrery_w2_cplm_golden_bundle_v1"
+
+
+def emit_and_verify_golden_w2_cplm_bundle(
+    output_dir: Path | str,
+    *,
+    allowed_root: Path | str,
+    w2_repack_format: str = "pq2_0",
+    blocks: int = 16,
+    seed: int = 17,
+) -> dict[str, Any]:
+    """Emit and strictly verify a deterministic golden cross-linked W2 + CPLM bundle (zero raw paths)."""
+    from orrery import w2_repack
+
+    fmt, _mode_short = _normalize_w2_format(w2_repack_format)
+    if isinstance(blocks, bool) or type(blocks) is not int or not (1 <= blocks <= 1024):
+        raise ValueError(f"blocks must be an integer in [1, 1024], got {blocks!r}")
+    if isinstance(seed, bool) or type(seed) is not int:
+        raise ValueError(f"seed must be an integer, got {seed!r}")
+
+    raw_out = str(output_dir)
+    if "\x00" in raw_out:
+        raise ValueError("NUL byte in output_dir")
+    if ".." in Path(raw_out).parts:
+        raise ValueError("Parent traversal '..' not allowed in output_dir")
+    root_real, root_pfx, root_nc, root_pfx_nc = _resolve_root_dir(allowed_root, label="allowed_root")
+    out_abs = os.path.abspath(raw_out)
+    out_abs_nc = os.path.normcase(out_abs)
+    if out_abs != root_real or out_abs_nc != root_nc:
+        if not out_abs.startswith(root_pfx) or not out_abs_nc.startswith(root_pfx_nc):
+            raise ValueError("output_dir escapes allowed_root")
+    _assert_no_symlink_or_reparse_chain(Path(out_abs), label="output_dir", allowed_root=root_real)
+    out_real = os.path.realpath(out_abs)
+    out_real_nc = os.path.normcase(out_real)
+    if out_real != root_real or out_real_nc != root_nc:
+        if not out_real.startswith(root_pfx) or not out_real_nc.startswith(root_pfx_nc):
+            raise ValueError("output_dir resolves outside allowed_root")
+        os.makedirs(out_real, exist_ok=True)
+        st_dir = os.lstat(out_real)
+        if stat.S_ISLNK(st_dir.st_mode) or (int(getattr(st_dir, "st_file_attributes", 0) or 0) & _REPARSE_FLAG):
+            raise ValueError("Refusing symlink/reparse output_dir")
+        if not stat.S_ISDIR(st_dir.st_mode):
+            raise ValueError("output_dir must be a directory")
+
+    elems_per_block = w2_repack.W2_PQ2_ELEMENTS if fmt == "pq2_0" else w2_repack.W2_Q4_ELEMENTS
+    rng = np.random.default_rng(int(seed))
+    calib = rng.normal(0.0, 0.35, size=(blocks, elems_per_block)).astype(np.float32)
+
+    companion_path = Path(out_real) / f"golden_{fmt}.cplm.safetensors"
+    sidecar_path = Path(out_real) / f"golden_{fmt}.w2.bin"
+    build_golden_deployable_cplm_companion(
+        companion_path,
+        allowed_root=root_real,
+        seed=int(seed),
+        dim=64,
+        vocab_size=32768,
+        sep_token_id=15,
+        top_k=16,
+        w2_repack_sidecar_path=sidecar_path,
+        w2_repack_format=fmt,
+        w2_repack_input=calib,
+    )
+    ver = verify_deployable_cplm_companion(
+        companion_path,
+        allowed_root=root_real,
+        w2_sidecar_path=sidecar_path,
+        require_all_receipts=True,
+        require_w2_bundle=True,
+    )
+    w2_b = ver["w2_bundle"]
+    return {
+        "schema": W2_CPLM_GOLDEN_BUNDLE_SCHEMA,
+        "verified": True,
+        "seed": int(seed),
+        "companion_basename": companion_path.name,
+        "companion_bytes": ver["companion_bytes"],
+        "companion_sha256": ver["companion_sha256"],
+        "w2_sidecar_basename": w2_b["w2_sidecar_basename"],
+        "w2_sidecar_receipt_basename": f"{sidecar_path.name}.receipt.json",
+        "w2_format": w2_b["w2_format"],
+        "w2_blocks": w2_b["w2_blocks"],
+        "w2_had32_groups": w2_b["w2_had32_groups"],
+        "w2_wire_bytes": w2_b["w2_wire_bytes"],
+        "w2_wire_sha256": w2_b["w2_wire_sha256"],
+        "w2_receipt_sha256": w2_b["w2_receipt_sha256"],
+        "receipt_schemas": ver["receipt_schemas"],
+        "vocab_size": ver["vocab_size"],
+        "cross_repo_rans_v1_vocab_ok": ver["cross_repo_rans_v1_vocab_ok"],
+    }
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -2644,6 +2762,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     grp.add_argument("--config", type=Path, help="Turnkey JSON config path")
     grp.add_argument("--emit-golden-deployable", type=Path, help="Emit a deterministic golden deployable .cplm.safetensors")
     grp.add_argument("--verify-companion", type=Path, help="Verify a deployable .cplm.safetensors companion (zero mmap)")
+    grp.add_argument("--verify-w2-bundle", type=Path, help="Strictly verify a cross-linked W2+CPLM bundle (zero mmap)")
+    grp.add_argument("--emit-golden-w2-bundle", type=Path, help="Emit and verify a deterministic golden W2+CPLM bundle")
     parser.add_argument("--result", type=Path, default=None, help="Optional JSON result output path")
     parser.add_argument("--allowed-root", type=Path, default=None, help="Root confinement directory")
     parser.add_argument("--seed", type=int, default=17)
@@ -2655,10 +2775,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--require-all-receipts", action="store_true")
     parser.add_argument("--emit-w2-repack-sidecar", type=Path, default=None, help="Optional output path for confined W2 Had32 .w2.bin sidecar")
     parser.add_argument("--w2-format", choices=("pq2_0", "q4_0"), default=None, help="W2 repack wire format (default: pq2_0, or config w2_repack_format)")
+    parser.add_argument("--w2-blocks", type=int, default=16, help="Block count for --emit-golden-w2-bundle (default: 16)")
     parser.add_argument("--w2-input-npy", type=Path, default=None, help="Optional confined float32/float64 .npy calibration weights for W2 repack")
     parser.add_argument("--w2-sidecar", type=Path, default=None, help="Optional W2 sidecar path to verify against companion receipt")
     args = parser.parse_args(argv)
-    target_label = os.path.basename(str(args.emit_golden_deployable or args.verify_companion or args.config or "cplm_turnkey"))
+    target_label = os.path.basename(
+        str(
+            args.emit_golden_deployable
+            or args.emit_golden_w2_bundle
+            or args.verify_w2_bundle
+            or args.verify_companion
+            or args.config
+            or "cplm_turnkey"
+        )
+    )
     try:
         if args.emit_golden_deployable is not None:
             if args.allowed_root is None:
@@ -2678,6 +2808,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             printed_result = dict(result)
             if "output_path" in printed_result:
                 printed_result["output_path"] = os.path.basename(str(printed_result["output_path"]))
+        elif args.emit_golden_w2_bundle is not None:
+            if args.allowed_root is None:
+                parser.error("--allowed-root is required with --emit-golden-w2-bundle")
+            result = emit_and_verify_golden_w2_cplm_bundle(
+                args.emit_golden_w2_bundle,
+                allowed_root=args.allowed_root,
+                w2_repack_format=args.w2_format or "pq2_0",
+                blocks=args.w2_blocks,
+                seed=args.seed,
+            )
+            printed_result = result
+        elif args.verify_w2_bundle is not None:
+            if args.allowed_root is None:
+                parser.error("--allowed-root is required with --verify-w2-bundle")
+            result = verify_deployable_cplm_companion(
+                args.verify_w2_bundle,
+                allowed_root=args.allowed_root,
+                expected_sha256=args.expected_sha256,
+                require_all_receipts=bool(args.require_all_receipts),
+                w2_sidecar_path=args.w2_sidecar,
+                require_w2_bundle=True,
+            )
+            printed_result = result
         elif args.verify_companion is not None:
             if args.allowed_root is None:
                 parser.error("--allowed-root is required with --verify-companion")

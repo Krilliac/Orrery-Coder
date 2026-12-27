@@ -362,6 +362,34 @@ class SpanDeltaHead(_dc.DeltaOutputHead):
         end_idx = e_logits.argmax(dim=-1)  # [B, T_q]
         return {"span_prob": gate_prob, "start_idx": start_idx, "end_idx": end_idx}
 
+    @torch.no_grad()
+    def evaluate_proposals(
+        self,
+        h_q_norm: torch.Tensor,
+        h_ctx_norm: torch.Tensor,
+        kv_mask: torch.Tensor,
+        q_abs_positions: torch.Tensor,
+        *,
+        enable_span_proposals: bool = False,
+        target_start_idx: torch.Tensor | None = None,
+        target_end_idx: torch.Tensor | None = None,
+        target_gate: torch.Tensor | None = None,
+        gate_threshold: float = 0.5,
+    ) -> dict[str, Any]:
+        """Evaluate opt-in causal span proposals via ``evaluate_span_delta_proposals``."""
+        return evaluate_span_delta_proposals(
+            self,
+            h_q_norm,
+            h_ctx_norm,
+            kv_mask,
+            q_abs_positions,
+            enable_span_proposals=enable_span_proposals,
+            target_start_idx=target_start_idx,
+            target_end_idx=target_end_idx,
+            target_gate=target_gate,
+            gate_threshold=gate_threshold,
+        )
+
     def compute_span_supervision_loss(
         self,
         h_norm: torch.Tensor,

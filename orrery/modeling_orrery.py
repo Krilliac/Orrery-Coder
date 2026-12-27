@@ -12794,7 +12794,41 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
             "drained_inflight": drained_initial,
         }
 
+    def set_inference_mode(
+        self,
+        mode: str,
+        *,
+        reason: str = "mode_switch",
+        timeout: float | None = 30.0,
+    ) -> dict[str, Any]:
+        """Switch inference mode between ``'standard'`` (draining via ``request_standard_inference``) and ``'fast'``."""
+        if not isinstance(mode, str):
+            raise ValueError(f"mode must be 'standard' or 'fast', got {type(mode).__name__}")
+        norm = mode.strip().lower()
+        if norm == "standard":
+            return self.request_standard_inference(reason=reason, timeout=timeout)
+        if norm == "fast":
+            _lock, cond = self._get_fast_inference_sync()
+            with cond:
+                if getattr(self, "_fast_inference_draining", False):
+                    raise RuntimeError("Fast inference is currently draining")
+                if getattr(self, "_fast_inference_engine", None) is not None:
+                    weight_repr, quant_dtype = self._weight_representation_status()
+                    return {
+                        "fast_inference_enabled": True,
+                        "already_enabled": True,
+                        "weight_representation": weight_repr,
+                        "quant_dtype": quant_dtype,
+                        "reason": reason.strip() if isinstance(reason, str) and reason.strip() else "mode_switch",
+                    }
+            return self.enable_fast_inference()
+        raise ValueError(f"Unsupported inference mode {mode!r}; expected 'standard' or 'fast'")
+
     def generate(self, *args, **kwargs):
+        force_standard = bool(kwargs.pop("force_standard_inference", False))
+        if force_standard:
+            self.request_standard_inference(reason="generate_force_standard", timeout=30.0)
+            return super().generate(*args, **kwargs)
         lock, cond = self._get_fast_inference_sync()
         engine = None
         entered_fast = False

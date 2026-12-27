@@ -22,10 +22,18 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 EVAL_TRAJECTORY_SCHEMA = "orrery_eval_trajectory_v1"
+EVAL_COMPARISON_SCHEMA = "orrery_eval_trajectory_comparison_v1"
 MAX_DICT_PAYLOAD_CHARS = 65_536
 MAX_LINE_CHARS = 131_072
 MAX_LOG_BYTES = 256 * 1024 * 1024
 MAX_REJECTED_REASONS = 32
+MAX_COMPARE_RUNS = 16
+ANNEAL_STATUSES = (
+    "insufficient_evals",
+    "hold_constant_lr",
+    "approaching_anneal_window",
+    "ready_for_cosine_anneal",
+)
 
 _REPARSE_FLAG = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400))
 _READ_FLAGS = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
@@ -404,7 +412,9 @@ def analyze_eval_trajectory_lines(
         first_pt = pts[0]
         last_pt = pts[-1]
         prev_pt = pts[-2] if len(pts) >= 2 else None
+        prev2_pt = pts[-3] if len(pts) >= 3 else None
         d_prev = (last_pt["val_bpb"] - prev_pt["val_bpb"]) if prev_pt is not None else None
+        last_two_gain = (prev2_pt["val_bpb"] - last_pt["val_bpb"]) if prev2_pt is not None else None
         d_init = last_pt["val_bpb"] - first_pt["val_bpb"]
         vel_1k = (
             (d_prev / (last_pt["step"] - prev_pt["step"])) * 1000.0
@@ -420,6 +430,7 @@ def analyze_eval_trajectory_lines(
             "best_bpb": _round_or_none(best_pt["val_bpb"]),
             "best_step": best_pt["step"],
             "delta_prev_bpb": _round_or_none(d_prev),
+            "last_two_intervals_bpb_gain": _round_or_none(last_two_gain),
             "delta_initial_bpb": _round_or_none(d_init),
             "velocity_bpb_per_1k_steps": _round_or_none(vel_1k),
             "at_all_time_low": at_atl,
@@ -533,36 +544,490 @@ def format_eval_trajectory_text(report: Mapping[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _validate_run_label(label: Any) -> str:
+    """Validate a clean ASCII run label in linear time (zero regex)."""
+    if not isinstance(label, str) or not (1 <= len(label) <= 64):
+        raise ValueError("Run label must be a string of length 1..64")
+    for ch in label:
+        if not (ch.isascii() and (ch.isalnum() or ch in "_.-")):
+            raise ValueError("Run label must match ASCII [A-Za-z0-9_.-]+")
+    return label
+
+
+def _parse_compare_log_spec(spec: str) -> tuple[str, Path]:
+    """Parse ``<label>=<path>`` using linear ``str.partition('=')`` (zero regex)."""
+    if not isinstance(spec, str):
+        raise ValueError("compare-log entry must be a string")
+    label, sep, raw_path = spec.partition("=")
+    if sep != "=" or not raw_path:
+        raise ValueError("compare-log must be formatted as <label>=<path>")
+    clean_label = _validate_run_label(label)
+    if "\x00" in raw_path:
+        raise ValueError("NUL byte in compare-log path")
+    return clean_label, Path(raw_path)
+
+
+def _count_delta_sign_flips(eval_points: Sequence[Mapping[str, Any]]) -> int:
+    flips = 0
+    prev_sign = 0
+    for pt in eval_points:
+        d = _finite_float_or_none(pt.get("delta_bpb_prev"))
+        if d is None or d == 0.0:
+            continue
+        cur_sign = 1 if d > 0.0 else -1
+        if prev_sign != 0 and cur_sign != prev_sign:
+            flips += 1
+        prev_sign = cur_sign
+    return flips
+
+
+def compare_eval_trajectories(
+    runs: Mapping[str, Mapping[str, Any]],
+    *,
+    target_tokens: int = 2_000_000_000,
+    plateau_abs_bpb_per_100m: float = 0.0005,
+    min_evals_for_anneal: int = 3,
+) -> dict[str, Any]:
+    """Compare 1..16 Orrery eval trajectory reports and advise cosine-anneal readiness (zero regex/mmap)."""
+    if not isinstance(runs, Mapping) or not (1 <= len(runs) <= MAX_COMPARE_RUNS):
+        raise ValueError(f"runs must be a mapping containing 1..{MAX_COMPARE_RUNS} entries")
+    if isinstance(target_tokens, bool) or not isinstance(target_tokens, int) or target_tokens <= 0:
+        raise ValueError("target_tokens must be a positive integer")
+    plat_100m = _finite_float_or_none(plateau_abs_bpb_per_100m)
+    if plat_100m is None or plat_100m < 0.0:
+        raise ValueError("plateau_abs_bpb_per_100m must be a finite non-negative number")
+    if isinstance(min_evals_for_anneal, bool) or not isinstance(min_evals_for_anneal, int) or min_evals_for_anneal < 1:
+        raise ValueError("min_evals_for_anneal must be a positive integer")
+
+    run_summaries: dict[str, dict[str, Any]] = {}
+    family_across_runs: dict[str, dict[str, dict[str, Any]]] = {}
+
+    for raw_label, report in runs.items():
+        label = _validate_run_label(raw_label)
+        if label in run_summaries:
+            raise ValueError("Duplicate run label after validation")
+        if not isinstance(report, Mapping) or report.get("schema") != EVAL_TRAJECTORY_SCHEMA:
+            raise ValueError(f"Run {label!r} does not match schema {EVAL_TRAJECTORY_SCHEMA!r}")
+        raw_pts = report.get("eval_points")
+        if not isinstance(raw_pts, Sequence) or isinstance(raw_pts, (str, bytes)):
+            raise ValueError(f"Run {label!r} missing valid eval_points list")
+
+        valid_bpb_pts: list[tuple[int, float, Mapping[str, Any]]] = []
+        for pt in raw_pts:
+            if not isinstance(pt, Mapping):
+                continue
+            step_v = _strict_int_or_none(pt.get("step"))
+            bpb_v = _finite_float_or_none(pt.get("val_bpb"))
+            if step_v is not None and bpb_v is not None:
+                valid_bpb_pts.append((step_v, bpb_v, pt))
+
+        eval_count_raw = _strict_int_or_none(report.get("eval_count"))
+        eval_count = eval_count_raw if eval_count_raw is not None else len(raw_pts)
+        tps = _strict_int_or_none(report.get("tokens_per_step"))
+
+        latest_pt: Mapping[str, Any] | None = raw_pts[-1] if raw_pts and isinstance(raw_pts[-1], Mapping) else None
+        latest_eval_step = _strict_int_or_none(latest_pt.get("step")) if latest_pt is not None else None
+        latest_val_bpb = _finite_float_or_none(latest_pt.get("val_bpb")) if latest_pt is not None else None
+        latest_val_ppl = _finite_float_or_none(latest_pt.get("val_ppl")) if latest_pt is not None else None
+        est_tok = _strict_int_or_none(latest_pt.get("estimated_tokens")) if latest_pt is not None else None
+        if est_tok is None:
+            est_tok = _strict_int_or_none(report.get("latest_tokens"))
+        pct_target = round(100.0 * float(est_tok) / float(target_tokens), 4) if est_tok is not None else None
+
+        best_val_bpb: float | None = None
+        best_eval_step: int | None = None
+        if valid_bpb_pts:
+            best_step_pair, best_bpb_val, _ = min(valid_bpb_pts, key=lambda x: (x[1], x[0]))
+            best_eval_step = best_step_pair
+            best_val_bpb = best_bpb_val
+
+        recent_bpb_per_100m = _finite_float_or_none(report.get("overall_bpb_per_100m_tokens"))
+        recent_bpb_per_1k = _finite_float_or_none(report.get("overall_bpb_per_1k_steps"))
+        sign_flips = _count_delta_sign_flips(raw_pts)
+
+        # Convert 100M-token plateau threshold to 1k-step threshold using tokens_per_step when available.
+        plateau_abs_bpb_per_1k = (
+            plat_100m * (float(tps) * 1000.0) / 100_000_000.0
+            if (tps is not None and tps > 0)
+            else plat_100m
+        )
+
+        fams_raw = report.get("families")
+        fam_map = fams_raw if isinstance(fams_raw, Mapping) else {}
+        fam_statuses: dict[str, str] = {}
+        improving_atl_count = 0
+        plateaued_count = 0
+        bouncing_count = 0
+        families_at_atl = 0
+
+        for fname in sorted(fam_map):
+            finfo = fam_map[fname]
+            if not isinstance(fname, str) or not isinstance(finfo, Mapping):
+                continue
+            f_latest = _finite_float_or_none(finfo.get("latest_bpb"))
+            f_best = _finite_float_or_none(finfo.get("best_bpb"))
+            f_vel = _finite_float_or_none(finfo.get("velocity_bpb_per_1k_steps"))
+            f_gain2 = _finite_float_or_none(finfo.get("last_two_intervals_bpb_gain"))
+            f_at_atl = bool(finfo.get("at_all_time_low")) if f_latest is None or f_best is None else bool(f_latest <= f_best + 1e-12)
+            f_ecount = _strict_int_or_none(finfo.get("eval_count")) or 0
+            if f_at_atl:
+                families_at_atl += 1
+
+            if f_latest is not None and f_best is not None and f_latest > f_best + 1e-6:
+                f_status = "bouncing"
+                bouncing_count += 1
+            elif (f_vel is not None and abs(f_vel) <= plateau_abs_bpb_per_1k) or (
+                f_ecount >= 3 and f_gain2 is not None and f_gain2 < 0.0005
+            ):
+                f_status = "plateaued"
+                plateaued_count += 1
+            else:
+                f_status = "improving_atl"
+                improving_atl_count += 1
+
+            fam_statuses[fname] = f_status
+            family_across_runs.setdefault(fname, {})[label] = {
+                "latest_bpb": _round_or_none(f_latest),
+                "best_bpb": _round_or_none(f_best),
+                "velocity_bpb_per_1k_steps": _round_or_none(f_vel),
+                "status": f_status,
+            }
+
+        total_fams = len(fam_statuses)
+        atl_frac = round(families_at_atl / float(total_fams), 4) if total_fams > 0 else 0.0
+        plat_or_bounce_frac = (
+            round((plateaued_count + bouncing_count) / float(total_fams), 4) if total_fams > 0 else 0.0
+        )
+
+        # Fallback: trust report counter if families dict was omitted.
+        if total_fams == 0:
+            rep_atl = _strict_int_or_none(report.get("families_at_all_time_low_count"))
+            if rep_atl is not None:
+                families_at_atl = rep_atl
+
+        macro_bounce = bool(
+            latest_val_bpb is not None
+            and best_val_bpb is not None
+            and latest_val_bpb > best_val_bpb + 1e-6
+            and families_at_atl >= 1
+        )
+
+        shallow_overall = recent_bpb_per_100m is not None and abs(recent_bpb_per_100m) <= plat_100m
+        if eval_count < min_evals_for_anneal:
+            anneal_status = "insufficient_evals"
+            recommendation = (
+                f"Collect at least {min_evals_for_anneal} eval points before deciding cosine anneal "
+                f"(currently {eval_count})."
+            )
+        elif (pct_target is not None and pct_target >= 82.0) or (
+            shallow_overall and (total_fams == 0 or atl_frac < 0.25)
+        ):
+            anneal_status = "ready_for_cosine_anneal"
+            recommendation = (
+                "Run is ready for cosine anneal: target token horizon reached or overall/sub-family gains plateaued."
+            )
+        elif (pct_target is not None and pct_target >= 75.0) or (
+            total_fams > 0 and plat_or_bounce_frac >= 0.50 and (shallow_overall or recent_bpb_per_100m is None or abs(recent_bpb_per_100m) <= plat_100m * 4.0)
+        ):
+            anneal_status = "approaching_anneal_window"
+            recommendation = (
+                "Approaching cosine-anneal window; monitor the next eval interval before dropping LR."
+            )
+        else:
+            anneal_status = "hold_constant_lr"
+            if macro_bounce:
+                recommendation = (
+                    "Hold constant LR: overall val_bpb bounced at high LR while sub-families continue hitting all-time lows."
+                )
+            else:
+                recommendation = (
+                    "Hold constant LR: sub-families are still breaking all-time lows below the anneal threshold."
+                )
+
+        run_summaries[label] = {
+            "latest_eval_step": latest_eval_step,
+            "eval_count": eval_count,
+            "estimated_tokens": est_tok,
+            "pct_target_tokens": pct_target,
+            "latest_val_bpb": _round_or_none(latest_val_bpb),
+            "best_val_bpb": _round_or_none(best_val_bpb),
+            "best_eval_step": best_eval_step,
+            "latest_val_ppl": _round_or_none(latest_val_ppl, 4),
+            "recent_bpb_per_100m_tokens": _round_or_none(recent_bpb_per_100m),
+            "recent_bpb_per_1k_steps": _round_or_none(recent_bpb_per_1k),
+            "sign_flip_count": sign_flips,
+            "constant_lr_macro_bounce": macro_bounce,
+            "families_at_all_time_low_count": families_at_atl,
+            "total_families": total_fams,
+            "anneal_readiness": {
+                "anneal_status": anneal_status,
+                "atl_families_fraction": atl_frac,
+                "plateau_or_bouncing_fraction": plat_or_bounce_frac,
+                "improving_atl_count": improving_atl_count,
+                "plateaued_count": plateaued_count,
+                "bouncing_count": bouncing_count,
+                "plateau_abs_bpb_per_100m": plat_100m,
+                "plateau_abs_bpb_per_1k": _round_or_none(plateau_abs_bpb_per_1k),
+                "recommendation": recommendation,
+            },
+            "family_statuses": fam_statuses,
+        }
+
+    shared_families: dict[str, dict[str, Any]] = {}
+    for fname in sorted(family_across_runs):
+        per_run = family_across_runs[fname]
+        if len(per_run) < 2:
+            continue
+        ranked = [
+            (rlabel, info["latest_bpb"])
+            for rlabel, info in sorted(per_run.items())
+            if info["latest_bpb"] is not None
+        ]
+        leader_run: str | None = None
+        bpb_spread: float | None = None
+        if ranked:
+            leader_run = min(ranked, key=lambda x: (x[1], x[0]))[0]
+            bpb_vals = [x[1] for x in ranked]
+            bpb_spread = _round_or_none(max(bpb_vals) - min(bpb_vals))
+        shared_families[fname] = {
+            "runs": {k: per_run[k] for k in sorted(per_run)},
+            "leader_run": leader_run,
+            "bpb_spread": bpb_spread,
+        }
+
+    bpb_candidates = [
+        (rlabel, info["latest_val_bpb"])
+        for rlabel, info in sorted(run_summaries.items())
+        if info["latest_val_bpb"] is not None
+    ]
+    leader_by_bpb = min(bpb_candidates, key=lambda x: (x[1], x[0]))[0] if bpb_candidates else None
+
+    vel_candidates = [
+        (rlabel, info["recent_bpb_per_100m_tokens"])
+        for rlabel, info in sorted(run_summaries.items())
+        if info["recent_bpb_per_100m_tokens"] is not None
+    ]
+    fastest_improving = min(vel_candidates, key=lambda x: (x[1], x[0]))[0] if vel_candidates else None
+
+    bounce_runs = [rlabel for rlabel, info in sorted(run_summaries.items()) if info["constant_lr_macro_bounce"]]
+    headline_parts = [f"Compared {len(run_summaries)} run(s)"]
+    if leader_by_bpb is not None:
+        headline_parts.append(
+            f"leader_by_bpb={leader_by_bpb} ({run_summaries[leader_by_bpb]['latest_val_bpb']:.4f} bpb)"
+        )
+    if fastest_improving is not None:
+        headline_parts.append(
+            f"fastest={fastest_improving} ({run_summaries[fastest_improving]['recent_bpb_per_100m_tokens']:+.4f} bpb/100M)"
+        )
+    if shared_families:
+        headline_parts.append(f"{len(shared_families)} shared sub-family(ies)")
+    if bounce_runs:
+        headline_parts.append(f"macro-bounce detected on {', '.join(bounce_runs)}")
+    headline = "; ".join(headline_parts) + "."
+
+    return {
+        "schema": EVAL_COMPARISON_SCHEMA,
+        "target_tokens": target_tokens,
+        "run_count": len(run_summaries),
+        "leader_by_bpb": leader_by_bpb,
+        "fastest_improving_by_100m_tokens": fastest_improving,
+        "runs": run_summaries,
+        "shared_families": shared_families,
+        "headline": headline,
+    }
+
+
+def compare_eval_trajectory_logs(
+    named_logs: Sequence[tuple[str, Path | str]],
+    *,
+    allowed_root: Path | str,
+    tokens_per_step: int | None = None,
+    target_tokens: int = 2_000_000_000,
+) -> dict[str, Any]:
+    """Stream multiple confined training logs via ``_confine_and_open_log`` and compare their trajectories."""
+    if not named_logs or len(named_logs) > MAX_COMPARE_RUNS:
+        raise ValueError(f"named_logs must contain 1..{MAX_COMPARE_RUNS} entries")
+    reports: dict[str, dict[str, Any]] = {}
+    for entry in named_logs:
+        if not isinstance(entry, tuple) or len(entry) != 2:
+            raise ValueError("Each named_logs entry must be a (label, path) 2-tuple")
+        raw_label, log_path = entry
+        label = _validate_run_label(raw_label)
+        if label in reports:
+            raise ValueError(f"Duplicate compare run label: {label!r}")
+        reports[label] = analyze_eval_trajectory(
+            log_path,
+            allowed_root=allowed_root,
+            tokens_per_step=tokens_per_step,
+        )
+    return compare_eval_trajectories(reports, target_tokens=target_tokens)
+
+
+def format_eval_trajectory_markdown(report: Mapping[str, Any]) -> str:
+    """Render a GitHub-Flavored Markdown summary for a single training-log trajectory report."""
+    lines = [
+        "### Eval Trajectory Summary",
+        "",
+        str(report.get("headline", "")),
+        "",
+        "| Step | Est. Tokens | val_bpb | val_ppl | Δ prev | bpb/1k steps | bpb/100M tok | ATL |",
+        "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+    ]
+    for pt in report.get("eval_points", ()):
+        lines.append(
+            f"| {pt['step']} | {pt['estimated_tokens']} | {pt['val_bpb']} | {pt['val_ppl']} | "
+            f"{pt['delta_bpb_prev']} | {pt['bpb_per_1k_steps']} | {pt['bpb_per_100m_tokens']} | "
+            f"{'yes' if pt['is_all_time_low'] else 'no'} |"
+        )
+    fams = report.get("families") or {}
+    if isinstance(fams, Mapping) and fams:
+        lines.extend([
+            "",
+            "| Sub-family | Latest BPB | Best BPB | Best Step | vel_1k | ATL |",
+            "| :--- | ---: | ---: | ---: | ---: | :---: |",
+        ])
+        for name, info in sorted(fams.items()):
+            lines.append(
+                f"| {name} | {info['latest_bpb']} | {info['best_bpb']} | {info['best_step']} | "
+                f"{info['velocity_bpb_per_1k_steps']} | {'yes' if info['at_all_time_low'] else 'no'} |"
+            )
+    return "\n".join(lines) + "\n"
+
+
+def format_eval_comparison_markdown(report: Mapping[str, Any]) -> str:
+    """Render a GitHub-Flavored Markdown comparison table + plain-English takeaway (zero regex)."""
+    lines = [
+        "### Multi-Run Eval Trajectory Comparison",
+        "",
+        str(report.get("headline", "")),
+        "",
+        "| Run | Step | Evals | % Target | Latest BPB | Best BPB (Step) | bpb/100M | Flips | Macro Bounce | Anneal Status |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :--- |",
+    ]
+    runs = report.get("runs") or {}
+    for label in sorted(runs):
+        r = runs[label]
+        ar = r.get("anneal_readiness") or {}
+        pct_s = f"{r['pct_target_tokens']:.2f}%" if r.get("pct_target_tokens") is not None else "n/a"
+        best_s = f"{r['best_val_bpb']} ({r['best_eval_step']})" if r.get("best_val_bpb") is not None else "n/a"
+        lines.append(
+            f"| {label} | {r.get('latest_eval_step')} | {r.get('eval_count')} | {pct_s} | "
+            f"{r.get('latest_val_bpb')} | {best_s} | {r.get('recent_bpb_per_100m_tokens')} | "
+            f"{r.get('sign_flip_count')} | {'yes' if r.get('constant_lr_macro_bounce') else 'no'} | "
+            f"{ar.get('anneal_status')} |"
+        )
+    if runs:
+        lines.append("")
+        for label in sorted(runs):
+            rec = (runs[label].get("anneal_readiness") or {}).get("recommendation", "")
+            if rec:
+                lines.append(f"- **{label}:** {rec}")
+    shared = report.get("shared_families") or {}
+    if isinstance(shared, Mapping) and shared:
+        lines.extend([
+            "",
+            "#### Shared Sub-Families",
+            "",
+            "| Sub-family | Leader | Spread (BPB) | Per-Run Latest BPB |",
+            "| :--- | :--- | ---: | :--- |",
+        ])
+        for fname in sorted(shared):
+            sinfo = shared[fname]
+            per_run_s = ", ".join(
+                f"{rl}={rv.get('latest_bpb')}" for rl, rv in sorted((sinfo.get("runs") or {}).items())
+            )
+            lines.append(f"| {fname} | {sinfo.get('leader_run')} | {sinfo.get('bpb_spread')} | {per_run_s} |")
+    return "\n".join(lines) + "\n"
+
+
+def format_eval_comparison_text(report: Mapping[str, Any]) -> str:
+    """Render a compact plain-text comparison report."""
+    lines = [str(report.get("headline", ""))]
+    for label, r in sorted((report.get("runs") or {}).items()):
+        ar = r.get("anneal_readiness") or {}
+        lines.append(
+            f"  {label}: step={r.get('latest_eval_step')} bpb={r.get('latest_val_bpb')} "
+            f"best={r.get('best_val_bpb')}@{r.get('best_eval_step')} "
+            f"per_100m={r.get('recent_bpb_per_100m_tokens')} pct={r.get('pct_target_tokens')} "
+            f"flips={r.get('sign_flip_count')} bounce={r.get('constant_lr_macro_bounce')} "
+            f"anneal={ar.get('anneal_status')}"
+        )
+    shared = report.get("shared_families") or {}
+    if isinstance(shared, Mapping) and shared:
+        lines.append("shared_families:")
+        for fname, sinfo in sorted(shared.items()):
+            lines.append(f"  {fname}: leader={sinfo.get('leader_run')} spread={sinfo.get('bpb_spread')}")
+    return "\n".join(lines) + "\n"
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Confined CLI for streaming Orrery training-log EVAL step trajectory analysis."""
     parser = argparse.ArgumentParser(
         description="Zero-mmap streaming MoE training-log EVAL step trajectory & sub-family BPB velocity analyzer."
     )
-    parser.add_argument("--log", type=Path, required=True, help="Training log path to stream")
+    parser.add_argument("--log", type=Path, default=None, help="Single training log path to stream")
+    parser.add_argument(
+        "--compare-log",
+        action="append",
+        default=None,
+        metavar="LABEL=PATH",
+        help="Repeatable labeled training log for multi-run comparison (zero regex)",
+    )
     parser.add_argument("--allowed-root", type=Path, required=True, help="Root confinement directory")
     parser.add_argument("--tokens-per-step", type=int, default=None, help="Optional explicit tokens per step override")
-    parser.add_argument("--format", choices=("json", "text"), default="json", help="Output format")
+    parser.add_argument(
+        "--target-tokens",
+        type=int,
+        default=2_000_000_000,
+        help="Target token horizon for anneal readiness percentages",
+    )
+    parser.add_argument("--format", choices=("json", "text", "markdown"), default="json", help="Output format")
     args = parser.parse_args(argv)
 
+    has_single = args.log is not None
+    has_compare = bool(args.compare_log)
+    if has_single == has_compare:
+        parser.error("Specify either --log <path> or one or more --compare-log <label>=<path>")
+
+    err_label = os.path.basename(str(args.log)) if has_single else "compare-log"
     try:
-        report = analyze_eval_trajectory(
-            args.log,
-            allowed_root=args.allowed_root,
-            tokens_per_step=args.tokens_per_step,
-        )
+        if has_compare:
+            parsed_logs = [_parse_compare_log_spec(spec) for spec in args.compare_log]
+            report = compare_eval_trajectory_logs(
+                parsed_logs,
+                allowed_root=args.allowed_root,
+                tokens_per_step=args.tokens_per_step,
+                target_tokens=args.target_tokens,
+            )
+        else:
+            report = analyze_eval_trajectory(
+                args.log,
+                allowed_root=args.allowed_root,
+                tokens_per_step=args.tokens_per_step,
+            )
     except OSError as exc:
         msg = exc.strerror or type(exc).__name__
-        print(f"error ({os.path.basename(str(args.log))}): {msg}", file=sys.stderr)
+        print(f"error ({err_label}): {msg}", file=sys.stderr)
         return 2
     except ValueError as exc:
         msg = " ".join(str(exc).splitlines())
-        print(f"error ({os.path.basename(str(args.log))}): {msg}", file=sys.stderr)
+        print(f"error ({err_label}): {msg}", file=sys.stderr)
         return 2
 
-    if args.format == "text":
-        print(format_eval_trajectory_text(report), end="")
+    if has_compare:
+        if args.format == "markdown":
+            print(format_eval_comparison_markdown(report), end="")
+        elif args.format == "text":
+            print(format_eval_comparison_text(report), end="")
+        else:
+            print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
     else:
-        print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
+        if args.format == "markdown":
+            print(format_eval_trajectory_markdown(report), end="")
+        elif args.format == "text":
+            print(format_eval_trajectory_text(report), end="")
+        else:
+            print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
     return 0
 
 

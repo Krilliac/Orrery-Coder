@@ -6062,6 +6062,78 @@ def select_tree2_budget(
     }
 
 
+def score_tree2_budget_for_prefix(
+    budget_receipt: Mapping[str, Any],
+    draft_receipt: Mapping[str, Any],
+    prefix_ids: Sequence[int] | np.ndarray,
+    *,
+    uni_successors: Mapping[Any, Sequence[tuple[int, float]]] | Sequence[tuple[int, float]] | None = None,
+    bi_successors: Mapping[Any, Sequence[tuple[int, float]]] | Sequence[tuple[int, float]] | None = None,
+    skip_successors: Mapping[Any, Sequence[tuple[int, float]]] | Sequence[tuple[int, float]] | None = None,
+    decl_cue: float = 0.0,
+    temperature: float = 0.0,
+    price_profile: Sequence[float] | None = None,
+    overhead_us: float = 0.0,
+    allow_dynamic_greedy: bool | None = None,
+    context_window: int = 32,
+    stop_token_ids: Sequence[int] = TREE2_STOP_TOKEN_IDS,
+) -> dict[str, Any]:
+    """Score a TREE2 verification budget end-to-end on a token prefix using ``extract_tree2_budget_features``."""
+    validated_budget = validate_tree2_budget_controller_receipt(budget_receipt)
+    validated_draft = validate_tree2_draft_gate_receipt(draft_receipt)
+    feats = extract_tree2_budget_features(
+        validated_draft,
+        prefix_ids,
+        uni_successors=uni_successors,
+        bi_successors=bi_successors,
+        skip_successors=skip_successors,
+        decl_cue=decl_cue,
+        context_window=context_window,
+        stop_token_ids=stop_token_ids,
+    )
+    root_ids = tuple(int(v) for v in feats["root_ids"])
+    child_id = int(feats["child_id"])
+    has_primary = len(root_ids) >= 1 and root_ids[0] >= 0
+    has_sibling = len(root_ids) >= 2 and root_ids[1] >= 0
+    has_child = child_id >= 0 and feats["child_primary_9f"] is not None
+    sel = select_tree2_budget(
+        validated_budget,
+        feats["primary_9f"],
+        feats["sibling_3f"],
+        feats["child_primary_9f"],
+        temperature=temperature,
+        price_profile=price_profile,
+        overhead_us=overhead_us,
+        has_primary=has_primary,
+        has_sibling=has_sibling,
+        has_child=has_child,
+        allow_dynamic_greedy=allow_dynamic_greedy,
+    )
+    return {
+        "schema": "cplm_tree2_budget_prefix_eval_v1",
+        "budget": sel["budget"],
+        "policy": sel["policy"],
+        "expected_tau": list(sel["expected_tau"]),
+        "prices_us": list(sel["prices_us"]),
+        "overhead_us": sel["overhead_us"],
+        "temperature": sel["temperature"],
+        "root_ids": list(root_ids),
+        "child_id": child_id,
+        "has_primary": has_primary,
+        "has_sibling": has_sibling,
+        "has_child": has_child,
+        "primary_9f": [float(v) for v in feats["primary_9f"]],
+        "sibling_3f": [float(v) for v in feats["sibling_3f"]],
+        "child_primary_9f": (
+            [float(v) for v in feats["child_primary_9f"]]
+            if feats["child_primary_9f"] is not None
+            else None
+        ),
+        "budget_payload_sha256": validated_budget["payload_sha256"],
+        "draft_payload_sha256": validated_draft["payload_sha256"],
+    }
+
+
 def tree2_lazy_pregate_bucket(
     history: Sequence[int],
     unigram_bins: Sequence[int],
@@ -6772,6 +6844,56 @@ def eval_contextual_richgate_10f_noc3(gate: ContextualRichgate10FNoc3, features:
     z = _standardize_richgate_6f_features(x_raw, gate.feature_mean, gate.feature_std)
     w = np.asarray(gate.weights, dtype=np.float64)
     return _stable_sigmoid(z @ w)
+
+
+def score_richgate_10f_noc3_context(
+    gate: ContextualRichgate10FNoc3 | Mapping[str, Any],
+    groups: Mapping[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
+    context: Sequence[int] | np.ndarray,
+    target: int,
+    *,
+    base_novel_entropy: float,
+    pointer_seen_mass: float,
+    base_top1_prob: float,
+    vocab_size: int = OCSR14_DEFAULT_VOCAB_SIZE,
+    sep_token_id: int = OCSR14_DEFAULT_SEP_ID,
+    scales: tuple[float, float, float] = (1.0, 1.0, 0.5),
+) -> dict[str, Any]:
+    """Live single-context ``10f_noc3`` continuous-mass scorer directly from OCSR14 lexical groups."""
+    gate_obj = gate if isinstance(gate, ContextualRichgate10FNoc3) else ContextualRichgate10FNoc3.from_receipt_dict(gate)
+    lex_res, log1p_bi_mass, log1p_skip_mass, bi_skip_agree = score_lex_with_mass_stats(
+        groups,
+        context,
+        target,
+        vocab_size=vocab_size,
+        sep_token_id=sep_token_id,
+        scales=scales,
+    )
+    feats_10f = build_richgate_10f_noc3_features(
+        [float(base_novel_entropy)],
+        [float(lex_res.confidence)],
+        [1.0 if lex_res.has_bigram_hit else 0.0],
+        [1.0 if lex_res.has_skip_hit else 0.0],
+        [float(pointer_seen_mass)],
+        [float(log1p_bi_mass)],
+        [float(log1p_skip_mass)],
+        [float(bi_skip_agree)],
+        [float(base_top1_prob)],
+    )
+    prob = float(eval_contextual_richgate_10f_noc3(gate_obj, feats_10f)[0])
+    return {
+        "schema": "cplm_richgate_10f_noc3_context_score_v1",
+        "gate_prob": prob,
+        "features_10f": [float(v) for v in feats_10f[0]],
+        "lex_probability": float(lex_res.probability),
+        "lex_coverage": float(lex_res.coverage),
+        "lex_confidence": float(lex_res.confidence),
+        "has_bigram_hit": bool(lex_res.has_bigram_hit),
+        "has_skip_hit": bool(lex_res.has_skip_hit),
+        "log1p_bigram_mass": float(log1p_bi_mass),
+        "log1p_skip_mass": float(log1p_skip_mass),
+        "bigram_skip_agreement": float(bi_skip_agree),
+    }
 
 
 def fit_contextual_richgate_12f_decl(
@@ -7806,6 +7928,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Evaluate a calibrated cplm_tree2_budget_controller_v1 receipt on .npz or .json dataset (zero mmap)",
     )
     group.add_argument(
+        "--eval-tree2-budget-prefix",
+        type=Path,
+        help="Score a TREE2 verification budget on a token prefix JSON spec (zero mmap)",
+    )
+    group.add_argument(
         "--eval-repopack-decl-carry",
         type=Path,
         help="Evaluate multi-window <|file_sep|> declaration carry from a JSON windows spec (zero mmap)",
@@ -8738,6 +8865,170 @@ def main(argv: Sequence[str] | None = None) -> int:
             "n_rows": int(p9.shape[0]),
             "budget_counts": {f"B{k}": v for k, v in counts.items()},
         }
+    elif args.eval_tree2_budget_prefix is not None:
+        import re as _re
+        import sys as _sys
+
+        def _sanitize_prefix_err(msg: str) -> str:
+            flat = " ".join(str(msg).splitlines())
+            return _re.sub(
+                r"[A-Za-z]:[\\/][^\s'\"`,;)]*|/(?:home|users|tmp|var|etc|mnt|opt)/[^\s'\"`,;)]*",
+                "<path>",
+                flat,
+                flags=_re.IGNORECASE,
+            )
+
+        if args.tree2_budget_receipt is None or args.tree2_in is None:
+            parser.error("--tree2-budget-receipt and --tree2-in are required with --eval-tree2-budget-prefix")
+        spec_path = Path(args.eval_tree2_budget_prefix)
+        b_path = Path(args.tree2_budget_receipt)
+        d_path = Path(args.tree2_in)
+        try:
+            for label_p, raw_p in (
+                ("allowed_root", str(args.allowed_root)),
+                ("tree2 prefix spec", str(spec_path)),
+                ("tree2 budget receipt", str(b_path)),
+                ("tree2 draft receipt", str(d_path)),
+            ):
+                if "\x00" in raw_p:
+                    raise ValueError(f"NUL byte in {label_p}")
+                if ".." in Path(raw_p).parts:
+                    raise ValueError(f"Parent traversal '..' not allowed in {label_p}")
+            _assert_no_symlink_or_reparse_chain(spec_path, label="tree2 prefix spec", allowed_root=root_real)
+            _assert_no_symlink_or_reparse_chain(b_path, label="tree2 budget receipt", allowed_root=root_real)
+            _assert_no_symlink_or_reparse_chain(d_path, label="tree2 draft receipt", allowed_root=root_real)
+            spec_real = os.path.realpath(str(spec_path))
+            b_real = os.path.realpath(str(b_path))
+            d_real = os.path.realpath(str(d_path))
+            if not spec_real.startswith(root_pfx) or not os.path.normcase(spec_real).startswith(root_pfx_nc):
+                raise ValueError("tree2 prefix spec resolves outside allowed_root")
+            if not b_real.startswith(root_pfx) or not os.path.normcase(b_real).startswith(root_pfx_nc):
+                raise ValueError("tree2 budget receipt resolves outside allowed_root")
+            if not d_real.startswith(root_pfx) or not os.path.normcase(d_real).startswith(root_pfx_nc):
+                raise ValueError("tree2 draft receipt resolves outside allowed_root")
+            reparse_flag = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400))
+            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            loaded_bufs: dict[str, bytes] = {}
+            for key_name, p_real, max_sz in (
+                ("spec", spec_real, _MAX_RICHGATE_RECEIPT_BYTES),
+                ("budget", b_real, _MAX_RICHGATE_RECEIPT_BYTES),
+                ("draft", d_real, _MAX_RICHGATE_RECEIPT_BYTES),
+            ):
+                if not p_real.startswith(root_pfx) or not os.path.normcase(p_real).startswith(root_pfx_nc):
+                    raise ValueError("eval_tree2_budget_prefix input resolves outside allowed_root")
+                st_before = os.lstat(p_real)
+                if stat.S_ISLNK(st_before.st_mode) or (int(getattr(st_before, "st_file_attributes", 0) or 0) & reparse_flag):
+                    raise ValueError("Refusing symlink/reparse input for eval_tree2_budget_prefix")
+                if not stat.S_ISREG(st_before.st_mode) or int(st_before.st_size) > max_sz:
+                    raise ValueError("Invalid input file for eval_tree2_budget_prefix")
+                fd = os.open(p_real, flags)
+                try:
+                    st_open = os.fstat(fd)
+                    if (
+                        not stat.S_ISREG(st_open.st_mode)
+                        or (st_open.st_dev, st_open.st_ino, st_open.st_size)
+                        != (st_before.st_dev, st_before.st_ino, st_before.st_size)
+                    ):
+                        raise ValueError("Input file changed during open for eval_tree2_budget_prefix")
+                    f_sz = int(st_open.st_size)
+                    with os.fdopen(fd, "rb", closefd=False) as fh:
+                        buf = fh.read(f_sz + 1)
+                    if len(buf) != f_sz:
+                        raise ValueError("Input file size changed during read for eval_tree2_budget_prefix")
+                    loaded_bufs[key_name] = buf
+                finally:
+                    os.close(fd)
+
+            def _reject_dup_prefix(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+                out_d: dict[str, Any] = {}
+                for k, v in pairs:
+                    if k in out_d:
+                        raise ValueError(f"Duplicate JSON key: {k!r}")
+                    out_d[k] = v
+                return out_d
+
+            def _strict_loads_prefix(raw_b: bytes) -> Any:
+                try:
+                    return json.loads(
+                        raw_b.decode("utf-8"),
+                        object_pairs_hook=_reject_dup_prefix,
+                        parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"Non-finite JSON constant: {c}")),
+                    )
+                except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+                    raise ValueError("Malformed JSON payload") from None
+
+            spec_doc = _strict_loads_prefix(loaded_bufs["spec"])
+            budget_doc = _strict_loads_prefix(loaded_bufs["budget"])
+            draft_doc = _strict_loads_prefix(loaded_bufs["draft"])
+            if not isinstance(spec_doc, dict) or not isinstance(spec_doc.get("prefix_ids"), list):
+                raise ValueError("tree2 prefix spec must be a JSON object with a 'prefix_ids' list")
+
+            def _req_nonbool_int(val: Any, label_i: str) -> int:
+                if isinstance(val, bool) or not isinstance(val, int):
+                    raise ValueError(f"{label_i} must be an integer")
+                return int(val)
+
+            def _req_finite_float(val: Any, label_f: str) -> float:
+                if isinstance(val, bool) or not isinstance(val, (int, float)):
+                    raise ValueError(f"{label_f} must be a finite number")
+                fv = float(val)
+                if not math.isfinite(fv):
+                    raise ValueError(f"{label_f} must be finite")
+                return fv
+
+            def _parse_succ_map(raw_map: Any) -> dict[Any, list[tuple[int, float]]] | None:
+                if raw_map is None:
+                    return None
+                if not isinstance(raw_map, Mapping):
+                    raise ValueError("Successor map must be a JSON object")
+                parsed_m: dict[Any, list[tuple[int, float]]] = {}
+                for k_str, entries in raw_map.items():
+                    if not isinstance(k_str, str) or not isinstance(entries, list):
+                        raise ValueError("Successor map entries must map string keys to lists")
+                    try:
+                        if "," in k_str:
+                            a_s, b_s = k_str.split(",", 1)
+                            map_key: Any = (int(a_s), int(b_s))
+                        else:
+                            map_key = int(k_str)
+                    except ValueError:
+                        raise ValueError("Invalid successor map key") from None
+                    parsed_entries: list[tuple[int, float]] = []
+                    for pair in entries:
+                        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                            raise ValueError("Successor map entry must be a [token_id, weight] pair")
+                        tok_id = _req_nonbool_int(pair[0], "successor token_id")
+                        wt = _req_finite_float(pair[1], "successor weight")
+                        parsed_entries.append((tok_id, wt))
+                    parsed_m[map_key] = parsed_entries
+                return parsed_m
+
+            prefix_ids = [_req_nonbool_int(t, "prefix_ids element") for t in spec_doc["prefix_ids"]]
+            prefix_res = score_tree2_budget_for_prefix(
+                budget_doc,
+                draft_doc,
+                prefix_ids,
+                uni_successors=_parse_succ_map(spec_doc.get("uni_successors")),
+                bi_successors=_parse_succ_map(spec_doc.get("bi_successors")),
+                skip_successors=_parse_succ_map(spec_doc.get("skip_successors")),
+                decl_cue=_req_finite_float(spec_doc.get("decl_cue", 0.0), "decl_cue"),
+                temperature=_req_finite_float(
+                    spec_doc.get("temperature", args.tree2_budget_temperature), "temperature"
+                ),
+                overhead_us=_req_finite_float(spec_doc.get("overhead_us", 0.0), "overhead_us"),
+                allow_dynamic_greedy=True if args.allow_dynamic_greedy else spec_doc.get("allow_dynamic_greedy"),
+            )
+            receipt = {
+                "kind": "eval_tree2_budget_prefix",
+                **prefix_res,
+            }
+        except OSError as exc:
+            msg = exc.strerror or type(exc).__name__
+            print(f"error (eval-tree2-budget-prefix): {msg}", file=_sys.stderr)
+            return 2
+        except ValueError as exc:
+            print(f"error (eval-tree2-budget-prefix): {_sanitize_prefix_err(str(exc))}", file=_sys.stderr)
+            return 2
     elif args.eval_repopack_decl_carry is not None:
         win_path = Path(args.eval_repopack_decl_carry)
         _assert_no_symlink_or_reparse_chain(win_path, label="repopack windows JSON", allowed_root=root_real)
