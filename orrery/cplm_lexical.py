@@ -9,6 +9,7 @@ JSON provenance receipt.
 """
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 import ast
 import base64
@@ -95,6 +96,42 @@ CONTEXTUAL_RICHGATE_10F_NOC3_FEATURES: tuple[str, ...] = (
     "bigram_skip_agreement",
     "base_top1_prob",
 )
+CONTEXTUAL_RICHGATE_12F_DECL_SCHEMA = "contextual_richgate_12f_decl_v1"
+CONTEXTUAL_RICHGATE_12F_DECL_FEATURES: tuple[str, ...] = (
+    *CONTEXTUAL_RICHGATE_10F_NOC3_FEATURES,
+    "decl_cue_hit",
+    "decl_top_prob",
+)
+DECL_RING_KEYWORDS: tuple[str, ...] = (
+    "def",
+    "class",
+    "fn",
+    "function",
+    "interface",
+    "type",
+    "struct",
+    "import",
+    "from",
+    "#include",
+)
+_DECL_RING_KEYWORDS_SET = frozenset(DECL_RING_KEYWORDS)
+_DECL_RING_PATH_KEYWORDS = frozenset({"import", "from", "#include"})
+_DECL_RING_END_DELIMS = frozenset({"(", "()", ":", "<", ">"})
+_DECL_RING_BOUNDARY_SUFFIXES = (" ", ".", "(", "[", "\n")
+_DECL_WORD_SUFFIX_RE = re.compile(r"(?<![A-Za-z_0-9])[A-Za-z_][A-Za-z_0-9]*$")
+_DECL_WORD_START_RE = re.compile(r"[a-zA-Z_0-9]")
+_DECL_TRAILING_WORD_RE = re.compile(r"\w\Z")
+_DECL_PATH_PART_RE = re.compile(r"[A-Za-z0-9_./-]+")
+_DECL_IDENT_PART_RE = re.compile(r"[A-Za-z0-9_]+")
+DECL_RING_MAX_ENTRIES = 64
+DECL_RING_MAX_CHAIN = 12
+DECL_RING_FILE_SEP_ID = 15
+DECL_RING_CLEAR_IDS: tuple[int, ...] = (1, 2, 14)
+DECL_RESIDUAL_PRIOR_BACKOFF = 0.002
+DECL_RESIDUAL_PRIOR_CUE = 0.25
+DECL_RESIDUAL_L2 = 0.01
+RICHGATE_12F_DECL_PARAM_BYTES = 160
+MAX_RICHGATE_ENVELOPE_BYTES = 4096
 CPLM_LEX_ACTIVATION_SCHEMA = "orrery_cplm_lex_activation_v1"
 TREE2_DRAFT_GATE_SCHEMA = "cplm_tree2_draft_gate_2x16_v1"
 TREE2_DRAFT_GATE_FEATURES: tuple[str, ...] = (
@@ -3796,9 +3833,11 @@ def score_lex(
                     key_skip = (prev2 << shift) | last
 
     group_specs = (("uni", key_uni, float(scales[0])), ("bi", key_bi, float(scales[1])), ("skip", key_skip, float(scales[2])))
-    total_mass = 0.0
-    target_mass = 0.0
-    max_item_mass = 0.0
+    # Running-maximum normalization prevents finite large-scale masses (e.g. 1e308) from
+    # overflowing total_mass to inf and silently collapsing true probabilities to 0.0.
+    m_max = 0.0
+    total_scaled = 0.0
+    target_scaled = 0.0
     has_bigram_hit = False
     has_skip_hit = False
 
@@ -3825,7 +3864,7 @@ def score_lex(
             raise ValueError(
                 f"score_lex group {group_name!r}: invalid CSR slice [{begin}, {end}) for row {row_idx}"
             )
-        group_mass = 0.0
+        group_has_hit = False
         for idx in range(begin, end):
             tok = int(ids_arr[idx])
             if 0 <= tok < v and tok in seen:
@@ -3833,21 +3872,26 @@ def score_lex(
             mass = float(weights_arr[idx]) * scale
             if not (mass > 0.0 and math.isfinite(mass)):
                 continue
-            group_mass += mass
-            total_mass += mass
+            group_has_hit = True
+            if mass > m_max:
+                if m_max > 0.0:
+                    ratio = m_max / mass
+                    total_scaled *= ratio
+                    target_scaled *= ratio
+                m_max = mass
+            scaled = mass / m_max
+            total_scaled += scaled
             if tok == tgt:
-                target_mass += mass
-            if mass > max_item_mass:
-                max_item_mass = mass
-        if group_name == "bi" and group_mass > 0.0:
+                target_scaled += scaled
+        if group_name == "bi" and group_has_hit:
             has_bigram_hit = True
-        elif group_name == "skip" and group_mass > 0.0:
+        elif group_name == "skip" and group_has_hit:
             has_skip_hit = True
 
-    if total_mass > 0.0:
-        prob = target_mass / total_mass
+    if m_max > 0.0 and total_scaled > 0.0:
+        prob = target_scaled / total_scaled
         cov = 1.0
-        conf = max_item_mass / total_mass
+        conf = 1.0 / total_scaled
     else:
         prob = 0.0
         cov = 0.0
@@ -3911,6 +3955,8 @@ def _require_float32_compat(val: float, *, label: str, min_positive: float | Non
         raise ValueError(f"{label} overflows IEEE-754 float32: {val!r}") from exc
     if not math.isfinite(f32):
         raise ValueError(f"{label} converts to non-finite float32: {val!r}")
+    if val != 0.0 and f32 == 0.0:
+        raise ValueError(f"{label} underflows IEEE-754 float32 to zero: {val!r} -> {f32!r}")
     if min_positive is not None and not (f32 > min_positive):
         raise ValueError(
             f"{label} underflows IEEE-754 float32 positive threshold (>{min_positive}): {val!r} -> {f32!r}"
@@ -4431,6 +4477,492 @@ def validate_richgate_10f_noc3_receipt(payload: Mapping[str, Any]) -> dict[str, 
     return gate.to_receipt_dict()
 
 
+class DeclarationSymbolEntry(NamedTuple):
+    keyword: str
+    file_index: int
+    chain: tuple[int, ...]
+    prefixes: tuple[str, ...]
+
+
+class DeclarationSymbolSignal(NamedTuple):
+    prob: dict[int, float]
+    hit: int
+    top: float
+    prior: bool
+    matched: int
+
+
+EMPTY_DECLARATION_SIGNAL = DeclarationSymbolSignal({}, 0, 0.0, False, 0)
+
+
+class DeclarationSymbolRing:
+    """Causal 64-entry FIFO declaration symbol ring persisting across ``<|file_sep|>`` (ID 15).
+
+    Faithfully matches Wave-23 lane04 ``Ring``: clears on BOS/EOS/repo-marker IDs ``(1, 2, 14)``,
+    recognizes ``def``, ``class``, ``fn``, ``function``, ``interface``, ``type``, ``struct``,
+    ``import``, ``from``, and ``#include`` (including split ``#`` + ``include``), rejects immediate
+    undelimited word continuations so keywords inside longer identifiers never false-trigger,
+    collects up to 12 piece IDs, and combines matching continuations by ``1 / sqrt(rank)``
+    newest-rank-1 normalization.
+    """
+
+    def __init__(
+        self,
+        pieces: Sequence[str],
+        *,
+        token_ids: Mapping[str, int] | None = None,
+        special_ids: frozenset[int] | set[int] | None = None,
+        maxlen: int = DECL_RING_MAX_ENTRIES,
+        max_chain: int = DECL_RING_MAX_CHAIN,
+        file_sep_id: int = DECL_RING_FILE_SEP_ID,
+        clear_ids: Sequence[int] = DECL_RING_CLEAR_IDS,
+    ) -> None:
+        if isinstance(maxlen, bool) or int(maxlen) < 1:
+            raise ValueError(f"maxlen must be >= 1, got {maxlen!r}")
+        if isinstance(max_chain, bool) or int(max_chain) < 1:
+            raise ValueError(f"max_chain must be >= 1, got {max_chain!r}")
+        self._pieces: tuple[str, ...] = tuple(str(p) for p in pieces)
+        if token_ids is None:
+            inferred: dict[str, int] = {}
+            for idx, piece in enumerate(self._pieces):
+                if piece:
+                    inferred[piece] = idx
+            self._token_ids: dict[str, int] = inferred
+        else:
+            self._token_ids = dict(token_ids)
+        self._file_sep_id = int(file_sep_id)
+        self._clear_ids = frozenset(int(x) for x in clear_ids)
+        if special_ids is None:
+            self._special_ids = self._clear_ids | frozenset((self._file_sep_id,))
+        else:
+            self._special_ids = frozenset(int(x) for x in special_ids)
+        self._maxlen = int(maxlen)
+        self._max_chain = int(max_chain)
+        self.entries: deque[DeclarationSymbolEntry] = deque(maxlen=self._maxlen)
+        self.file_index = 0
+        self.pending: tuple[str, tuple[int, ...], tuple[str, ...]] | None = None
+        self.tail = ""
+        self.count = 0
+        self.multi = 0
+
+    def fork(self) -> DeclarationSymbolRing:
+        branch = DeclarationSymbolRing.__new__(DeclarationSymbolRing)
+        branch._pieces = self._pieces
+        branch._token_ids = self._token_ids
+        branch._file_sep_id = self._file_sep_id
+        branch._clear_ids = self._clear_ids
+        branch._special_ids = self._special_ids
+        branch._maxlen = self._maxlen
+        branch._max_chain = self._max_chain
+        branch.entries = self.entries.copy()
+        branch.file_index = self.file_index
+        branch.pending = self.pending
+        branch.tail = self.tail
+        branch.count = self.count
+        branch.multi = self.multi
+        return branch
+
+    def finish(self, end: int | None = None) -> None:
+        if self.pending is not None:
+            kw, chain, parts = self.pending
+            if chain:
+                retain = end is not None and len(chain) < self._max_chain
+                ids = chain + (end,) if retain else chain
+                self.entries.append(
+                    DeclarationSymbolEntry(kw, self.file_index, ids, parts[: len(ids) - 1])
+                )
+                self.count += 1
+                self.multi += int(len(chain) > 1)
+        self.pending = None
+
+    def boundary(self) -> None:
+        self.finish()
+        self.file_index += 1
+        self.tail = ""
+
+    def consume(self, token: int) -> None:
+        tok = int(token)
+        if tok == self._file_sep_id:
+            self.boundary()
+            return
+        if tok in self._special_ids:
+            self.pending = None
+            self.tail = ""
+            if tok in self._clear_ids:
+                self.entries.clear()
+                self.file_index = 0
+            return
+        if tok < 0 or tok >= len(self._pieces):
+            raise ValueError(f"DeclarationSymbolRing token ID {tok} out of range [0, {len(self._pieces)})")
+        s = self._pieces[tok]
+        before = self.tail
+        self.tail = (self.tail + s)[-128:]
+        word = s.strip()
+        if self.pending is not None:
+            kw, chain, parts = self.pending
+            is_path = kw in _DECL_RING_PATH_KEYWORDS
+            # Reject immediate undelimited word continuations so keywords inside longer words do not trigger.
+            if not chain and before and before[-1].isalpha() and _DECL_WORD_START_RE.match(s):
+                self.pending = None
+                return
+            if not chain and not s.strip(" \t"):
+                return
+            if not chain and is_path and word in ('"', "'", "<", "{"):
+                return
+            part = s if chain else s.lstrip(" \t")
+            if not chain and is_path:
+                part = part.lstrip("\"'<")
+            part_re = _DECL_PATH_PART_RE if is_path else _DECL_IDENT_PART_RE
+            if (
+                part
+                and len(chain) < self._max_chain
+                and part_re.fullmatch(part) is not None
+                and (chain or not part[0].isdigit())
+            ):
+                name = (parts[-1] if parts else "") + part
+                self.pending = (kw, chain + (tok,), parts + (name,))
+                return
+            self.finish(tok if word in _DECL_RING_END_DELIMS else None)
+        if word == "include" and before.rstrip(" \t").endswith("#"):
+            word = "#include"
+        if word in _DECL_RING_KEYWORDS_SET and (
+            not before or (s and s[0].isspace()) or _DECL_TRAILING_WORD_RE.search(before) is None
+        ):
+            self.pending = (word, (), ())
+
+    def query(self) -> DeclarationSymbolSignal:
+        if not self.entries:
+            return EMPTY_DECLARATION_SIGNAL
+        suffix = _DECL_WORD_SUFFIX_RE.search(self.tail)
+        needle = suffix.group() if suffix else ""
+        trigger = self.pending[0] if self.pending is not None and not self.pending[1] else None
+        votes: dict[int, float] = {}
+        best = -1
+        prior = False
+        for age, entry in enumerate(reversed(self.entries), 1):
+            depth = 0
+            if needle:
+                for j, prefix in enumerate(entry.prefixes):
+                    if prefix == needle or (
+                        len(prefix) > len(needle)
+                        and self.tail.endswith(prefix)
+                        and (
+                            len(self.tail) == len(prefix)
+                            or _DECL_TRAILING_WORD_RE.match(self.tail[-len(prefix) - 1]) is None
+                        )
+                    ):
+                        depth = j + 1
+            quality = 1 + depth if depth else int(trigger == entry.keyword)
+            if quality < best:
+                continue
+            if quality > best:
+                votes.clear()
+                best = quality
+                prior = False
+            prior = prior or (entry.file_index < self.file_index)
+            candidate = entry.chain[depth]
+            if not depth and self.tail.endswith(_DECL_RING_BOUNDARY_SUFFIXES):
+                stripped = self._pieces[candidate].lstrip(" ") if 0 <= candidate < len(self._pieces) else ""
+                if stripped in self._token_ids:
+                    candidate = self._token_ids[stripped]
+            votes[candidate] = votes.get(candidate, 0.0) + (1.0 / math.sqrt(age))
+        total = sum(votes.values())
+        if total <= 0.0:
+            return EMPTY_DECLARATION_SIGNAL
+        prob = {k: v / total for k, v in votes.items()}
+        return DeclarationSymbolSignal(prob, int(best > 0), max(prob.values()), prior, max(0, best - 1))
+
+
+def build_richgate_12f_decl_features(
+    base_10f_features: np.ndarray,
+    decl_cue_hit: np.ndarray | Sequence[float | bool],
+    decl_top_prob: np.ndarray | Sequence[float],
+) -> np.ndarray:
+    """Append Wave-23 lane04 declaration ring features ``[decl_cue_hit, decl_top_prob]`` to ``(N, 10)``."""
+    base10 = _validate_richgate_features_cols(base_10f_features, expected_cols=10, label="base_10f_features")
+    n = base10.shape[0]
+    cue = np.asarray(decl_cue_hit, dtype=np.float64)
+    top = np.asarray(decl_top_prob, dtype=np.float64)
+    for name, arr in (("decl_cue_hit", cue), ("decl_top_prob", top)):
+        if arr.ndim != 1 or arr.shape[0] != n:
+            raise ValueError(f"Richgate feature {name!r} must be 1-D of length {n}, got shape {arr.shape}")
+        if arr.size > 0 and not bool(np.all(np.isfinite(arr))):
+            raise ValueError(f"Non-finite value in richgate feature {name!r}")
+    out = np.empty((n, 12), dtype=np.float64)
+    out[:, :10] = base10
+    out[:, 10] = cue
+    out[:, 11] = top
+    return out
+
+
+@dataclass(frozen=True)
+class ContextualRichgate12FDecl:
+    """Opt-in Wave-23 lane04 ``L7_decl_12f`` residual gate (160 B = 40 little-endian float32 values)."""
+
+    l6_weights: tuple[float, ...]
+    feature_mean: tuple[float, ...]
+    feature_std: tuple[float, ...]
+    residual_weights: tuple[float, ...]
+    l2: float = DECL_RESIDUAL_L2
+    prior_backoff: float = DECL_RESIDUAL_PRIOR_BACKOFF
+    prior_cue: float = DECL_RESIDUAL_PRIOR_CUE
+    schema_version: str = CONTEXTUAL_RICHGATE_12F_DECL_SCHEMA
+    stem_mode: str = "uniform"
+    train_samples: int = 0
+    converged: bool = True
+    iterations: int = 0
+    train_nll: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.schema_version != CONTEXTUAL_RICHGATE_12F_DECL_SCHEMA:
+            raise ValueError(
+                f"Unsupported contextual richgate schema_version {self.schema_version!r}; "
+                f"expected {CONTEXTUAL_RICHGATE_12F_DECL_SCHEMA!r}"
+            )
+        w6 = _require_finite_float_tuple(self.l6_weights, expected_len=10, label="l6_weights", require_float32=True)
+        mu = _require_finite_float_tuple(self.feature_mean, expected_len=9, label="feature_mean", require_float32=True)
+        sd = _require_finite_float_tuple(
+            self.feature_std,
+            expected_len=9,
+            label="feature_std",
+            strictly_positive=True,
+            require_float32=True,
+            f32_min_positive=_F32_STD_MIN,
+        )
+        b = _require_finite_float_tuple(
+            self.residual_weights, expected_len=12, label="residual_weights", require_float32=True
+        )
+        l2_val = _require_strict_finite_float(self.l2, label="l2")
+        if l2_val < 0.0:
+            raise ValueError(f"l2 must be >= 0.0, got {l2_val!r}")
+        p_back = _require_strict_finite_float(self.prior_backoff, label="prior_backoff")
+        p_cue = _require_strict_finite_float(self.prior_cue, label="prior_cue")
+        if not (0.0 < p_back < 1.0):
+            raise ValueError(f"prior_backoff must lie in (0, 1), got {p_back!r}")
+        if not (0.0 < p_cue < 1.0):
+            raise ValueError(f"prior_cue must lie in (0, 1), got {p_cue!r}")
+        if self.stem_mode != "uniform":
+            raise ValueError(f"Unsupported stem_mode {self.stem_mode!r}; expected 'uniform'")
+        n_samples = _require_strict_nonneg_int(self.train_samples, label="train_samples")
+        if not isinstance(self.converged, bool):
+            raise ValueError(f"converged must be a bool, got {type(self.converged).__name__}")
+        n_iter = _require_strict_nonneg_int(self.iterations, label="iterations")
+        nll_val = None if self.train_nll is None else _require_strict_finite_float(self.train_nll, label="train_nll")
+        packed = np.asarray((*w6, *mu, *sd, *b), dtype="<f4")
+        if packed.shape != (40,) or len(packed.tobytes()) != RICHGATE_12F_DECL_PARAM_BYTES:
+            raise ValueError("contextual_richgate_12f_decl failed 160-byte float32 packing check")
+        if not bool(np.all(np.isfinite(packed))):
+            raise ValueError("contextual_richgate_12f_decl contains non-finite float32 value")
+        object.__setattr__(self, "l6_weights", w6)
+        object.__setattr__(self, "feature_mean", mu)
+        object.__setattr__(self, "feature_std", sd)
+        object.__setattr__(self, "residual_weights", b)
+        object.__setattr__(self, "l2", l2_val)
+        object.__setattr__(self, "prior_backoff", p_back)
+        object.__setattr__(self, "prior_cue", p_cue)
+        object.__setattr__(self, "train_samples", n_samples)
+        object.__setattr__(self, "iterations", n_iter)
+        object.__setattr__(self, "train_nll", nll_val)
+
+    def to_f32_payload_bytes(self) -> bytes:
+        """Pack exact 160-byte little-endian float32 payload: 10 L6 + 9 means + 9 stds + 12 residual."""
+        arr = np.asarray(
+            (*self.l6_weights, *self.feature_mean, *self.feature_std, *self.residual_weights),
+            dtype="<f4",
+        )
+        raw = arr.tobytes()
+        if len(raw) != RICHGATE_12F_DECL_PARAM_BYTES:
+            raise ValueError(f"Expected {RICHGATE_12F_DECL_PARAM_BYTES} B payload, got {len(raw)} B")
+        return raw
+
+    def to_receipt_dict(self) -> dict[str, Any]:
+        """Serialize into a strict JSON-safe receipt with paired 160 B float32 payload_b64 + SHA-256."""
+        raw = self.to_f32_payload_bytes()
+        return {
+            "schema_version": self.schema_version,
+            "feature_names": list(CONTEXTUAL_RICHGATE_12F_DECL_FEATURES),
+            "l6_weights": list(self.l6_weights),
+            "feature_mean": list(self.feature_mean),
+            "feature_std": list(self.feature_std),
+            "residual_weights": list(self.residual_weights),
+            "param_bytes": RICHGATE_12F_DECL_PARAM_BYTES,
+            "payload_b64": base64.b64encode(raw).decode("ascii"),
+            "payload_sha256": hashlib.sha256(raw).hexdigest(),
+            "l2": self.l2,
+            "prior_backoff": self.prior_backoff,
+            "prior_cue": self.prior_cue,
+            "stem_mode": self.stem_mode,
+            "ring_config": {
+                "max_entries": DECL_RING_MAX_ENTRIES,
+                "max_chain": DECL_RING_MAX_CHAIN,
+                "file_sep_id": DECL_RING_FILE_SEP_ID,
+                "clear_ids": list(DECL_RING_CLEAR_IDS),
+                "keywords": list(DECL_RING_KEYWORDS),
+            },
+            "train_samples": self.train_samples,
+            "converged": self.converged,
+            "iterations": self.iterations,
+            "train_nll": self.train_nll,
+        }
+
+    @classmethod
+    def from_receipt_dict(cls, payload: Mapping[str, Any]) -> ContextualRichgate12FDecl:
+        if not isinstance(payload, Mapping):
+            raise ValueError(f"contextual_richgate_12f_decl receipt must be a mapping, got {type(payload).__name__}")
+        schema = payload.get("schema_version")
+        if schema != CONTEXTUAL_RICHGATE_12F_DECL_SCHEMA:
+            raise ValueError(
+                f"Invalid contextual_richgate_12f_decl schema_version {schema!r}; "
+                f"expected {CONTEXTUAL_RICHGATE_12F_DECL_SCHEMA!r}"
+            )
+        if "feature_names" in payload:
+            fnames = payload["feature_names"]
+            if not isinstance(fnames, list) or tuple(fnames) != CONTEXTUAL_RICHGATE_12F_DECL_FEATURES:
+                raise ValueError(
+                    f"Invalid contextual_richgate_12f_decl feature_names {fnames!r}; "
+                    f"expected {list(CONTEXTUAL_RICHGATE_12F_DECL_FEATURES)!r}"
+                )
+        if "param_bytes" in payload:
+            pb = _require_strict_nonneg_int(payload["param_bytes"], label="param_bytes")
+            if pb != RICHGATE_12F_DECL_PARAM_BYTES:
+                raise ValueError(
+                    f"Invalid contextual_richgate_12f_decl param_bytes {pb}; expected {RICHGATE_12F_DECL_PARAM_BYTES}"
+                )
+        for req in ("l6_weights", "feature_mean", "feature_std", "residual_weights"):
+            if req not in payload:
+                raise ValueError(f"Missing required contextual_richgate_12f_decl field {req!r}")
+        w6 = _require_finite_float_tuple(payload["l6_weights"], expected_len=10, label="l6_weights", require_float32=True)
+        mu = _require_finite_float_tuple(payload["feature_mean"], expected_len=9, label="feature_mean", require_float32=True)
+        sd = _require_finite_float_tuple(
+            payload["feature_std"],
+            expected_len=9,
+            label="feature_std",
+            strictly_positive=True,
+            require_float32=True,
+            f32_min_positive=_F32_STD_MIN,
+        )
+        b = _require_finite_float_tuple(
+            payload["residual_weights"], expected_len=12, label="residual_weights", require_float32=True
+        )
+        packed = np.asarray((*w6, *mu, *sd, *b), dtype="<f4").tobytes()
+        if "payload_b64" in payload:
+            payload_b64 = payload["payload_b64"]
+            if not isinstance(payload_b64, str) or not payload_b64:
+                raise ValueError("contextual_richgate_12f_decl payload_b64 must be a non-empty string")
+            try:
+                blob = base64.b64decode(payload_b64.encode("ascii"), validate=True)
+            except Exception as exc:
+                raise ValueError(f"contextual_richgate_12f_decl invalid payload_b64: {exc}") from exc
+            if len(blob) != RICHGATE_12F_DECL_PARAM_BYTES:
+                raise ValueError(
+                    f"contextual_richgate_12f_decl payload length {len(blob)} != {RICHGATE_12F_DECL_PARAM_BYTES}"
+                )
+            if base64.b64encode(blob).decode("ascii") != payload_b64:
+                raise ValueError("contextual_richgate_12f_decl payload_b64 is not canonical base64")
+            if blob != packed:
+                raise ValueError("contextual_richgate_12f_decl payload_b64 does not match float32 parameter arrays")
+            actual_sha = hashlib.sha256(blob).hexdigest()
+            if "payload_sha256" in payload:
+                rec_sha = payload["payload_sha256"]
+                if not isinstance(rec_sha, str) or not _LOWER_SHA256_RE.fullmatch(rec_sha) or rec_sha != actual_sha:
+                    raise ValueError(
+                        f"contextual_richgate_12f_decl payload_sha256 mismatch: recorded={rec_sha!r}, actual={actual_sha}"
+                    )
+        elif "payload_sha256" in payload:
+            rec_sha = payload["payload_sha256"]
+            actual_sha = hashlib.sha256(packed).hexdigest()
+            if not isinstance(rec_sha, str) or not _LOWER_SHA256_RE.fullmatch(rec_sha) or rec_sha != actual_sha:
+                raise ValueError(
+                    f"contextual_richgate_12f_decl payload_sha256 mismatch: recorded={rec_sha!r}, actual={actual_sha}"
+                )
+        l2_val = _require_strict_finite_float(payload.get("l2", DECL_RESIDUAL_L2), label="l2")
+        p_back = _require_strict_finite_float(payload.get("prior_backoff", DECL_RESIDUAL_PRIOR_BACKOFF), label="prior_backoff")
+        p_cue = _require_strict_finite_float(payload.get("prior_cue", DECL_RESIDUAL_PRIOR_CUE), label="prior_cue")
+        if "ring_config" not in payload or not isinstance(payload["ring_config"], Mapping):
+            raise ValueError(
+                "contextual_richgate_12f_decl missing required ring_config mapping"
+            )
+        rc = payload["ring_config"]
+        expected_rc_keys = {"max_entries", "max_chain", "file_sep_id", "clear_ids", "keywords"}
+        if set(rc.keys()) != expected_rc_keys:
+            raise ValueError(
+                f"Invalid contextual_richgate_12f_decl ring_config keys {sorted(rc.keys())!r}; "
+                f"expected {sorted(expected_rc_keys)!r}"
+            )
+        expected_ints = (
+            ("max_entries", DECL_RING_MAX_ENTRIES),
+            ("max_chain", DECL_RING_MAX_CHAIN),
+            ("file_sep_id", DECL_RING_FILE_SEP_ID),
+        )
+        for rk, r_exp in expected_ints:
+            rv = rc[rk]
+            if isinstance(rv, bool) or not isinstance(rv, int) or rv != r_exp:
+                raise ValueError(
+                    f"Invalid contextual_richgate_12f_decl ring_config.{rk}={rv!r}; expected {r_exp}"
+                )
+        cids = rc["clear_ids"]
+        if (
+            not isinstance(cids, list)
+            or any(isinstance(x, bool) or not isinstance(x, int) for x in cids)
+            or cids != list(DECL_RING_CLEAR_IDS)
+        ):
+            raise ValueError(
+                f"Invalid contextual_richgate_12f_decl ring_config.clear_ids={cids!r}; "
+                f"expected {list(DECL_RING_CLEAR_IDS)!r}"
+            )
+        kws = rc["keywords"]
+        if (
+            not isinstance(kws, list)
+            or any(not isinstance(x, str) for x in kws)
+            or kws != list(DECL_RING_KEYWORDS)
+        ):
+            raise ValueError(
+                f"Invalid contextual_richgate_12f_decl ring_config.keywords={kws!r}; "
+                f"expected {list(DECL_RING_KEYWORDS)!r}"
+            )
+        stem_mode = payload.get("stem_mode", "uniform")
+        if not isinstance(stem_mode, str):
+            raise ValueError(f"stem_mode must be a string, got {type(stem_mode).__name__}")
+        n_samples = _require_strict_nonneg_int(payload.get("train_samples", 0), label="train_samples")
+        converged = payload.get("converged", True)
+        if not isinstance(converged, bool):
+            raise ValueError(f"converged must be a bool, got {type(converged).__name__}")
+        n_iter = _require_strict_nonneg_int(payload.get("iterations", 0), label="iterations")
+        raw_nll = payload.get("train_nll")
+        nll_val = None if raw_nll is None else _require_strict_finite_float(raw_nll, label="train_nll")
+        return cls(
+            l6_weights=w6,
+            feature_mean=mu,
+            feature_std=sd,
+            residual_weights=b,
+            l2=l2_val,
+            prior_backoff=p_back,
+            prior_cue=p_cue,
+            schema_version=schema,
+            stem_mode=stem_mode,
+            train_samples=n_samples,
+            converged=converged,
+            iterations=n_iter,
+            train_nll=nll_val,
+        )
+
+
+def validate_richgate_12f_decl_receipt(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate a ``contextual_richgate_12f_decl_v1`` receipt (direct or wrapped) including 160 B float32 payload."""
+    if not isinstance(payload, Mapping):
+        raise ValueError(f"richgate 12f_decl receipt must be a mapping, got {type(payload).__name__}")
+    if "schema_version" in payload:
+        gate = ContextualRichgate12FDecl.from_receipt_dict(payload)
+    elif "contextual_richgate_12f_decl" in payload:
+        raw = payload["contextual_richgate_12f_decl"]
+        if not isinstance(raw, Mapping):
+            raise ValueError(f"contextual_richgate_12f_decl entry must be a mapping, got {type(raw).__name__}")
+        gate = ContextualRichgate12FDecl.from_receipt_dict(raw)
+    else:
+        raise ValueError("richgate receipt missing schema_version/contextual_richgate_12f_decl")
+    return gate.to_receipt_dict()
+
+
 def _validate_tree2_weights_f32(raw_weights: Any, *, label: str = "weights_f32") -> np.ndarray:
     """Validate a finite (2, 16) IEEE-754 float32 draft gate matrix (exact 128 bytes)."""
     if isinstance(raw_weights, np.ndarray):
@@ -4906,9 +5438,14 @@ def build_cplm_lex_activation_envelope(
     richgate_fit_doc: Mapping[str, Any] | None = None,
     *,
     richgate_10f_noc3_doc: Mapping[str, Any] | None = None,
+    richgate_12f_decl_doc: Mapping[str, Any] | None = None,
     tree2_draft_doc: Mapping[str, Any] | None = None,
 ) -> str:
-    """Build bounded (<= 8192 B) compact JSON for ``orrery_cplm_lex_receipt_json`` metadata."""
+    """Build bounded compact JSON for ``orrery_cplm_lex_receipt_json`` metadata.
+
+    Enforces <= 4096 B for richgate-only envelopes (and <= 8192 B when ``tree2_draft_doc`` is attached)
+    and rejects conflicting active richgate versions.
+    """
     norm_lex_sha: str | None = None
     if lex_receipt_sha256 is not None:
         if not isinstance(lex_receipt_sha256, str) or not _LOWER_SHA256_RE.fullmatch(lex_receipt_sha256):
@@ -4920,14 +5457,40 @@ def build_cplm_lex_activation_envelope(
     if richgate_fit_doc is not None:
         if not isinstance(richgate_fit_doc, Mapping):
             raise ValueError(f"richgate_fit_doc must be a mapping or None, got {type(richgate_fit_doc).__name__}")
-        if (
-            richgate_fit_doc.get("schema_version") == CONTEXTUAL_RICHGATE_10F_NOC3_SCHEMA
-            or (
-                "contextual_richgate_10f_noc3" in richgate_fit_doc
-                and "contextual_richgate_6f" not in richgate_fit_doc
-                and "schema_version" not in richgate_fit_doc
+        wrapped_keys = (
+            "contextual_richgate_6f",
+            "contextual_richgate_10f_noc3",
+            "contextual_richgate_12f_decl",
+        )
+        non_null_wrapped = [k for k in wrapped_keys if richgate_fit_doc.get(k) is not None]
+        if len(non_null_wrapped) > 1:
+            raise ValueError(
+                f"Conflicting active richgate schemas in wrapped receipt: {non_null_wrapped}"
             )
-        ):
+        top_schema = richgate_fit_doc.get("schema_version")
+        if top_schema is not None and non_null_wrapped:
+            expected_top = {
+                "contextual_richgate_6f": CONTEXTUAL_RICHGATE_6F_SCHEMA,
+                "contextual_richgate_10f_noc3": CONTEXTUAL_RICHGATE_10F_NOC3_SCHEMA,
+                "contextual_richgate_12f_decl": CONTEXTUAL_RICHGATE_12F_DECL_SCHEMA,
+            }[non_null_wrapped[0]]
+            if top_schema != expected_top:
+                raise ValueError(
+                    f"Conflicting active richgate schemas: schema_version={top_schema!r} vs {non_null_wrapped[0]!r}"
+                )
+        is_12f = (
+            top_schema == CONTEXTUAL_RICHGATE_12F_DECL_SCHEMA
+            or (top_schema is None and non_null_wrapped == ["contextual_richgate_12f_decl"])
+        )
+        is_10f = (
+            top_schema == CONTEXTUAL_RICHGATE_10F_NOC3_SCHEMA
+            or (top_schema is None and non_null_wrapped == ["contextual_richgate_10f_noc3"])
+        )
+        if is_12f:
+            if richgate_12f_decl_doc is not None:
+                raise ValueError("richgate_12f_decl_doc provided twice")
+            richgate_12f_decl_doc = richgate_fit_doc
+        elif is_10f:
             if richgate_10f_noc3_doc is not None:
                 raise ValueError("richgate_10f_noc3_doc provided twice")
             richgate_10f_noc3_doc = richgate_fit_doc
@@ -4935,6 +5498,12 @@ def build_cplm_lex_activation_envelope(
             gate_6f_doc = validate_richgate_6f_receipt(richgate_fit_doc)
             canonical_6f = json.dumps(gate_6f_doc, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
             richgate_sha = hashlib.sha256(canonical_6f).hexdigest()
+
+    active_versions = sum(
+        x is not None for x in (gate_6f_doc, richgate_10f_noc3_doc, richgate_12f_decl_doc)
+    )
+    if active_versions > 1:
+        raise ValueError("Conflicting active richgate schemas in activation envelope; provide at most one")
 
     envelope: dict[str, Any] = {
         "schema_version": CPLM_LEX_ACTIVATION_SCHEMA,
@@ -4948,6 +5517,11 @@ def build_cplm_lex_activation_envelope(
         canonical_10f = json.dumps(gate_10f, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
         envelope["contextual_richgate_10f_noc3"] = gate_10f
         envelope["richgate_10f_noc3_sha256"] = hashlib.sha256(canonical_10f).hexdigest()
+    if richgate_12f_decl_doc is not None:
+        gate_12f = validate_richgate_12f_decl_receipt(richgate_12f_decl_doc)
+        canonical_12f = json.dumps(gate_12f, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        envelope["contextual_richgate_12f_decl"] = gate_12f
+        envelope["richgate_12f_decl_sha256"] = hashlib.sha256(canonical_12f).hexdigest()
     if tree2_draft_doc is not None:
         validated_t2 = validate_tree2_draft_gate_receipt(tree2_draft_doc)
         canonical_t2 = json.dumps(validated_t2, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
@@ -4955,9 +5529,10 @@ def build_cplm_lex_activation_envelope(
         envelope["tree2_draft_sha256"] = hashlib.sha256(canonical_t2).hexdigest()
 
     encoded = json.dumps(envelope, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    if len(encoded.encode("utf-8")) > MAX_ACTIVATION_ENVELOPE_BYTES:
+    cap_bytes = MAX_ACTIVATION_ENVELOPE_BYTES if tree2_draft_doc is not None else MAX_RICHGATE_ENVELOPE_BYTES
+    if len(encoded.encode("utf-8")) > cap_bytes:
         raise ValueError(
-            f"CPLM activation envelope ({len(encoded.encode('utf-8'))} B) exceeds {MAX_ACTIVATION_ENVELOPE_BYTES} B"
+            f"CPLM activation envelope ({len(encoded.encode('utf-8'))} B) exceeds {cap_bytes} B"
         )
     return encoded
 
@@ -5041,6 +5616,202 @@ def eval_contextual_richgate_10f_noc3(gate: ContextualRichgate10FNoc3, features:
     z = _standardize_richgate_6f_features(x_raw, gate.feature_mean, gate.feature_std)
     w = np.asarray(gate.weights, dtype=np.float64)
     return _stable_sigmoid(z @ w)
+
+
+def fit_contextual_richgate_12f_decl(
+    features: np.ndarray,
+    *,
+    base_p: np.ndarray,
+    base_outside: np.ndarray,
+    lex_p_y: np.ndarray,
+    lex_active_mass: np.ndarray,
+    decl_p_y: np.ndarray,
+    l6_gate: ContextualRichgate10FNoc3 | None = None,
+    base_novel: np.ndarray | None = None,
+    morph_y: np.ndarray | None = None,
+    morph_active: np.ndarray | None = None,
+    token_bytes: np.ndarray | None = None,
+    l2: float = DECL_RESIDUAL_L2,
+    prior_backoff: float = DECL_RESIDUAL_PRIOR_BACKOFF,
+    prior_cue: float = DECL_RESIDUAL_PRIOR_CUE,
+    morph_weight: float = DEFAULT_MORPH_WEIGHT,
+    max_iter: int = 160,
+    grad_tol: float = 1e-8,
+) -> ContextualRichgate12FDecl:
+    """Fit opt-in Wave-23 lane04 ``L7_decl_12f`` residual gate with regularized BFGS."""
+    l2_val = _require_strict_finite_float(l2, label="l2")
+    if l2_val < 0.0:
+        raise ValueError(f"l2 must be >= 0.0, got {l2_val!r}")
+    p_back = _require_strict_finite_float(prior_backoff, label="prior_backoff")
+    p_cue = _require_strict_finite_float(prior_cue, label="prior_cue")
+    if not (0.0 < p_back < 1.0) or not (0.0 < p_cue < 1.0):
+        raise ValueError("prior_backoff and prior_cue must lie strictly in (0, 1)")
+    mw_val = _require_strict_finite_float(morph_weight, label="morph_weight")
+    if not (0.0 <= mw_val < 1.0):
+        raise ValueError(f"morph_weight must lie in [0.0, 1.0), got {mw_val!r}")
+    if isinstance(max_iter, bool) or int(max_iter) < 1:
+        raise ValueError(f"max_iter must be >= 1, got {max_iter!r}")
+    tol_val = _require_strict_finite_float(grad_tol, label="grad_tol")
+    if tol_val <= 0.0:
+        raise ValueError(f"grad_tol must be > 0.0, got {tol_val!r}")
+
+    x12 = _validate_richgate_features_cols(features, expected_cols=12, label="features")
+    n = x12.shape[0]
+    if n == 0:
+        raise ValueError("Cannot fit contextual_richgate_12f_decl on 0 samples")
+    x10 = x12[:, :10]
+    p = _coerce_1d_finite(base_p, n=n, default_value=0.0, label="base_p")
+    outside = _coerce_1d_finite(base_outside, n=n, default_value=0.0, label="base_outside")
+    p_y = _coerce_1d_finite(lex_p_y, n=n, default_value=0.0, label="lex_p_y")
+    active = _coerce_1d_finite(lex_active_mass, n=n, default_value=0.0, label="lex_active_mass")
+    decl = _coerce_1d_finite(decl_p_y, n=n, default_value=0.0, label="decl_p_y")
+    novel = _coerce_1d_finite(base_novel, n=n, default_value=1.0, label="base_novel")
+    m_y = _coerce_1d_finite(morph_y, n=n, default_value=0.0, label="morph_y")
+    m_active = _coerce_1d_finite(morph_active, n=n, default_value=0.0, label="morph_active")
+    sizes = _coerce_1d_finite(token_bytes, n=n, default_value=1.0, label="token_bytes")
+
+    if l6_gate is None:
+        l6_gate = fit_contextual_richgate_10f_noc3(
+            x10,
+            base_p=p,
+            base_outside=outside,
+            lex_p_y=p_y,
+            lex_active_mass=active,
+            base_novel=novel,
+            morph_y=m_y,
+            morph_active=m_active,
+            token_bytes=sizes,
+            l2=l2_val,
+            morph_weight=mw_val,
+        )
+    w6_q = np.asarray(l6_gate.weights, dtype="<f4").astype(np.float64)
+    mu_q = np.asarray(l6_gate.feature_mean, dtype="<f4").astype(np.float64)
+    sd_q = np.asarray(l6_gate.feature_std, dtype="<f4").astype(np.float64)
+    z10 = _standardize_richgate_6f_features(x10, mu_q, sd_q)
+    a6 = _stable_sigmoid(z10 @ w6_q)
+    mt = mw_val * m_active
+    p_lex = p * (1.0 - a6 * active) + outside * a6 * p_y
+    p_morph = p_lex * (1.0 - mt) + outside * mt * m_y
+    p6f = np.where(novel > 0.5, p_morph, p)
+
+    z12 = np.column_stack((z10, x12[:, 10:12]))
+    mask = (sizes > 0.0) & (x12[:, 11] > 0.0)
+    if not bool(mask.any()):
+        raise ValueError("No active declaration-ring rows available to fit contextual_richgate_12f_decl")
+    xm = np.ascontiguousarray(z12[mask], dtype=np.float64)
+    bm = np.maximum(p6f[mask], 1e-15)
+    dm = decl[mask]
+    n_m = xm.shape[0]
+
+    prior = np.zeros(12, dtype=np.float64)
+    prior[0] = math.log(p_back / (1.0 - p_back))
+    prior[10] = math.log(p_cue / (1.0 - p_cue)) - prior[0]
+
+    def _loss_and_grad(b_vec: np.ndarray) -> tuple[float, np.ndarray]:
+        a = _stable_sigmoid(xm @ b_vec)
+        pm = np.maximum(bm * (1.0 - a) + a * dm, 1e-15)
+        diff = b_vec - prior
+        grad = xm.T @ ((bm - dm) * a * (1.0 - a) / pm) / n_m + l2_val * diff
+        loss = float(-np.mean(np.log(pm)) + 0.5 * l2_val * float(diff @ diff))
+        return loss, grad
+
+    b = prior.copy()
+    h_inv = np.eye(12, dtype=np.float64)
+    eye_12 = np.eye(12, dtype=np.float64)
+    f, g = _loss_and_grad(b)
+    converged = False
+    iters = 0
+    for it in range(int(max_iter)):
+        if float(np.linalg.norm(g, ord=np.inf)) < tol_val:
+            converged = True
+            iters = it
+            break
+        iters = it + 1
+        step = -(h_inv @ g)
+        slope = float(g @ step)
+        if not math.isfinite(slope) or slope >= 0.0:
+            h_inv = eye_12.copy()
+            step = -g
+            slope = float(g @ step)
+        accepted = False
+        scale = 1.0
+        b_new = b
+        f_new = f
+        g_new = g
+        while scale > 1e-12:
+            cand = b + scale * step
+            if bool(np.all(np.isfinite(cand))):
+                fc, gc = _loss_and_grad(cand)
+                if math.isfinite(fc) and bool(np.all(np.isfinite(gc))) and fc <= f + 1e-4 * scale * slope:
+                    b_new, f_new, g_new = cand, fc, gc
+                    step = scale * step
+                    accepted = True
+                    break
+            scale *= 0.5
+        if not accepted:
+            converged = float(np.linalg.norm(g, ord=np.inf)) < max(tol_val * 100.0, 1e-6)
+            break
+        y = g_new - g
+        curvature = float(step @ y)
+        if math.isfinite(curvature) and curvature > 1e-18:
+            m = eye_12 - np.outer(step, y) / curvature
+            h_inv = m @ h_inv @ m.T + np.outer(step, step) / curvature
+        b, f, g = b_new, f_new, g_new
+    else:
+        converged = float(np.linalg.norm(g, ord=np.inf)) < tol_val
+
+    if not math.isfinite(f) or not bool(np.all(np.isfinite(b))):
+        raise ValueError("contextual_richgate_12f_decl optimizer produced non-finite parameters")
+    return ContextualRichgate12FDecl(
+        l6_weights=tuple(float(v) for v in w6_q),
+        feature_mean=tuple(float(v) for v in mu_q),
+        feature_std=tuple(float(v) for v in sd_q),
+        residual_weights=tuple(float(v) for v in b),
+        l2=l2_val,
+        prior_backoff=p_back,
+        prior_cue=p_cue,
+        stem_mode="uniform",
+        train_samples=int(n_m),
+        converged=converged,
+        iterations=iters,
+        train_nll=float(f),
+    )
+
+
+def eval_contextual_richgate_12f_decl(gate: ContextualRichgate12FDecl, features: np.ndarray) -> np.ndarray:
+    """Evaluate residual mix weight ``alpha`` in ``[0, 1]`` (forced to ``0.0`` on declaration abstention)."""
+    x12 = _validate_richgate_features_cols(features, expected_cols=12, label="features")
+    if x12.shape[0] == 0:
+        return np.empty(0, dtype=np.float64)
+    z10 = _standardize_richgate_6f_features(x12[:, :10], gate.feature_mean, gate.feature_std)
+    z12 = np.column_stack((z10, x12[:, 10:12]))
+    b = np.asarray(gate.residual_weights, dtype=np.float64)
+    alpha = _stable_sigmoid(z12 @ b)
+    return np.where(x12[:, 11] > 0.0, alpha, 0.0)
+
+
+def blend_with_contextual_richgate_12f_decl(
+    p6f: np.ndarray,
+    decl_p_y: np.ndarray,
+    *,
+    gate: ContextualRichgate12FDecl,
+    features: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Blend ``P6f`` with declaration ring vote ``S``: ``P7 = (1 - a) * P6f + a * S`` (``a = 0`` on abstention)."""
+    base = np.asarray(p6f, dtype=np.float64)
+    if base.ndim != 1:
+        raise ValueError(f"p6f must be 1-D, got shape {base.shape}")
+    n = base.shape[0]
+    if n == 0:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+    decl = _coerce_1d_finite(decl_p_y, n=n, default_value=0.0, label="decl_p_y")
+    alpha = eval_contextual_richgate_12f_decl(gate, features)
+    if alpha.shape[0] != n:
+        raise ValueError(f"features row count {alpha.shape[0]} != len(p6f) {n}")
+    p7 = (1.0 - alpha) * base + alpha * decl
+    if not bool(np.all(np.isfinite(p7))) or bool(np.any(p7 < 0.0)) or bool(np.any(p7 > 1.0)):
+        raise ValueError("Invalid fused probability from blend_with_contextual_richgate_12f_decl")
+    return p7, alpha
 
 
 def _fit_logistic_richgate_impl(
@@ -5751,7 +6522,7 @@ def _parse_richgate_features_bytes(
             "has_skip_hit",
             "pointer_seen_mass",
         )
-        if expected_cols == 10:
+        if expected_cols in (10, 12):
             req_cols = (
                 *req_cols,
                 "log1p_bigram_mass",
@@ -5759,10 +6530,29 @@ def _parse_richgate_features_bytes(
                 "bigram_skip_agreement",
                 "base_top1_prob",
             )
+        if expected_cols == 12:
+            req_cols = (*req_cols, "decl_cue_hit", "decl_top_prob")
         missing = [c for c in req_cols if c not in parsed]
         if missing:
             raise ValueError(f"Missing richgate feature columns {missing} in {label}")
-        if expected_cols == 10:
+        if expected_cols == 12:
+            base10 = build_richgate_10f_noc3_features(
+                parsed["base_novel_entropy"],
+                parsed["lex_max_prob"],
+                parsed["has_bigram_hit"],
+                parsed["has_skip_hit"],
+                parsed["pointer_seen_mass"],
+                parsed["log1p_bigram_mass"],
+                parsed["log1p_skip_mass"],
+                parsed["bigram_skip_agreement"],
+                parsed["base_top1_prob"],
+            )
+            features = build_richgate_12f_decl_features(
+                base10,
+                parsed["decl_cue_hit"],
+                parsed["decl_top_prob"],
+            )
+        elif expected_cols == 10:
             features = build_richgate_10f_noc3_features(
                 parsed["base_novel_entropy"],
                 parsed["lex_max_prob"],
@@ -5789,7 +6579,7 @@ def _parse_richgate_features_bytes(
         "lex_p_y": parsed["lex_p_y"],
         "lex_active_mass": parsed["lex_active_mass"],
     }
-    for opt in ("base_novel", "morph_y", "morph_active", "token_bytes", "lex_confidence"):
+    for opt in ("base_novel", "morph_y", "morph_active", "token_bytes", "lex_confidence", "decl_p_y"):
         if opt in parsed:
             out[opt] = parsed[opt]
     n = features.shape[0]
@@ -5852,7 +6642,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--l2", type=float, default=DEFAULT_RICHGATE_L2, help="L2 penalty on non-intercept richgate weights")
     parser.add_argument(
         "--gate-arch",
-        choices=["6f", "10f_noc3"],
+        choices=["6f", "10f_noc3", "12f_decl"],
         default="6f",
         help="Richgate feature architecture for --fit-richgate-6f / --eval-richgate-6f (default: 6f)",
     )
@@ -6136,11 +6926,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         finally:
             os.close(fd)
 
-        expected_cols = 10 if args.gate_arch == "10f_noc3" else 6
+        expected_cols = 12 if args.gate_arch == "12f_decl" else (10 if args.gate_arch == "10f_noc3" else 6)
         ds = _parse_richgate_features_bytes(
             raw_feat, suffix=in_path.suffix, label=str(in_path), expected_cols=expected_cols
         )
-        if args.gate_arch == "10f_noc3":
+        if args.gate_arch == "12f_decl":
+            if "decl_p_y" not in ds:
+                raise ValueError("Missing required column 'decl_p_y' for --gate-arch=12f_decl")
+            gate_12f = fit_contextual_richgate_12f_decl(
+                ds["features"],
+                base_p=ds["base_p"],
+                base_outside=ds["base_outside"],
+                lex_p_y=ds["lex_p_y"],
+                lex_active_mass=ds["lex_active_mass"],
+                decl_p_y=ds["decl_p_y"],
+                base_novel=ds.get("base_novel"),
+                morph_y=ds.get("morph_y"),
+                morph_active=ds.get("morph_active"),
+                token_bytes=ds.get("token_bytes"),
+                l2=args.l2,
+                morph_weight=args.morph_weight,
+            )
+            gate_doc = gate_12f.to_receipt_dict()
+            fit_kind = "fit_richgate_12f_decl"
+            gate_key = "contextual_richgate_12f_decl"
+        elif args.gate_arch == "10f_noc3":
             gate_10f = fit_contextual_richgate_10f_noc3(
                 ds["features"],
                 base_p=ds["base_p"],
@@ -6267,11 +7077,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not isinstance(rg_doc, dict):
             raise ValueError(f"richgate receipt root must be a JSON object: {rg_path}")
         if "schema_version" in rg_doc:
-            if args.gate_arch == "10f_noc3":
+            if args.gate_arch == "12f_decl":
+                eval_gate: Any = ContextualRichgate12FDecl.from_receipt_dict(rg_doc)
+            elif args.gate_arch == "10f_noc3":
                 gate_10f = ContextualRichgate10FNoc3.from_receipt_dict(rg_doc)
-                eval_gate: Any = gate_10f
+                eval_gate = gate_10f
             else:
                 eval_gate = ContextualRichgate6F.from_receipt_dict(rg_doc)
+        elif args.gate_arch == "12f_decl" and "contextual_richgate_12f_decl" in rg_doc:
+            eval_gate = ContextualRichgate12FDecl.from_receipt_dict(rg_doc["contextual_richgate_12f_decl"])
         elif args.gate_arch == "10f_noc3" and "contextual_richgate_10f_noc3" in rg_doc:
             eval_gate = ContextualRichgate10FNoc3.from_receipt_dict(rg_doc["contextual_richgate_10f_noc3"])
         elif args.gate_arch == "6f" and "contextual_richgate_6f" in rg_doc:
@@ -6279,11 +7093,76 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             raise ValueError(f"richgate receipt missing expected schema_version for --gate-arch={args.gate_arch}: {rg_path}")
 
-        expected_cols = 10 if args.gate_arch == "10f_noc3" else 6
+        expected_cols = 12 if args.gate_arch == "12f_decl" else (10 if args.gate_arch == "10f_noc3" else 6)
         ds = _parse_richgate_features_bytes(
             raw_feat, suffix=feat_path.suffix, label=str(feat_path), expected_cols=expected_cols
         )
-        if args.gate_arch == "10f_noc3":
+        if args.gate_arch == "12f_decl":
+            if "decl_p_y" not in ds:
+                raise ValueError("Missing required column 'decl_p_y' for --gate-arch=12f_decl")
+            n_eval = ds["base_p"].shape[0]
+            if n_eval == 0:
+                raise ValueError("Empty evaluation split")
+            mw_v = _require_strict_finite_float(args.morph_weight, label="morph_weight")
+            if not (0.0 <= mw_v <= 1.0):
+                raise ValueError(f"morph_weight must lie in [0.0, 1.0], got {mw_v!r}")
+            m_act = _coerce_1d_finite(ds.get("morph_active"), n=n_eval, default_value=0.0, label="morph_active")
+            m_y = _coerce_1d_finite(ds.get("morph_y"), n=n_eval, default_value=0.0, label="morph_y")
+            b_nov = _coerce_1d_finite(ds.get("base_novel"), n=n_eval, default_value=1.0, label="base_novel")
+            sizes_e = _coerce_1d_finite(ds.get("token_bytes"), n=n_eval, default_value=1.0, label="token_bytes")
+            z10 = _standardize_richgate_6f_features(ds["features"][:, :10], eval_gate.feature_mean, eval_gate.feature_std)
+            a6 = _stable_sigmoid(z10 @ np.asarray(eval_gate.l6_weights, dtype=np.float64))
+            mt = mw_v * m_act
+            p_lex = ds["base_p"] * (1.0 - a6 * ds["lex_active_mass"]) + ds["base_outside"] * a6 * ds["lex_p_y"]
+            p_morph = p_lex * (1.0 - mt) + ds["base_outside"] * mt * m_y
+            p6f = np.where(b_nov > 0.5, p_morph, ds["base_p"])
+            p_ctx, a_ctx = blend_with_contextual_richgate_12f_decl(
+                p6f, ds["decl_p_y"], gate=eval_gate, features=ds["features"]
+            )
+            if bool(np.any(p_ctx <= 0.0)):
+                raise ValueError("Non-positive fused probability from eval_richgate_12f_decl")
+            p_leg, _ = blend_with_contextual_richgate_6f(
+                ds["base_p"],
+                ds["base_outside"],
+                ds["lex_p_y"],
+                ds["lex_active_mass"],
+                gate=None,
+                base_novel=ds.get("base_novel"),
+                morph_y=ds.get("morph_y"),
+                morph_active=ds.get("morph_active"),
+                morph_weight=mw_v,
+                legacy_strength=args.legacy_strength,
+                lex_confidence=ds.get("lex_confidence"),
+            )
+            keep_e = sizes_e > 0.0
+            if not bool(keep_e.any()):
+                raise ValueError("Zero-byte evaluation split")
+            total_b = float(sizes_e[keep_e].sum())
+            ctx_bpb = float(-np.log2(p_ctx[keep_e]).sum() / total_b)
+            p6f_bpb = float(-np.log2(np.maximum(p6f[keep_e], 1e-15)).sum() / total_b)
+            leg_bpb = float(-np.log2(p_leg[keep_e]).sum() / total_b)
+            ctx_nll = float(-np.mean(np.log(p_ctx[keep_e])))
+            leg_nll = float(-np.mean(np.log(p_leg[keep_e])))
+            eval_metrics = {
+                "n_tokens": int(keep_e.sum()),
+                "n_decl_active": int(np.sum(keep_e & (ds["features"][:, 11] > 0.0))),
+                "total_bytes": total_b,
+                "bpb": ctx_bpb,
+                "p6f_bpb": p6f_bpb,
+                "delta_bpb_vs_p6f": ctx_bpb - p6f_bpb,
+                "legacy_bpb": leg_bpb,
+                "delta_bpb_vs_legacy": ctx_bpb - leg_bpb,
+                "nll_nats": ctx_nll,
+                "legacy_nll_nats": leg_nll,
+                "delta_nll_vs_legacy": ctx_nll - leg_nll,
+                "legacy_strength": float(args.legacy_strength),
+                "gate_mean": float(np.mean(a_ctx)),
+                "gate_p10": float(np.percentile(a_ctx, 10)),
+                "gate_p50": float(np.percentile(a_ctx, 50)),
+                "gate_p90": float(np.percentile(a_ctx, 90)),
+            }
+            eval_kind = "eval_richgate_12f_decl"
+        elif args.gate_arch == "10f_noc3":
             a_ctx = eval_contextual_richgate_10f_noc3(eval_gate, ds["features"])
             n_eval = ds["base_p"].shape[0]
             if n_eval == 0:

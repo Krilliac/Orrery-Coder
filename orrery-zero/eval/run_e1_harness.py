@@ -1038,6 +1038,73 @@ def e1_entries_comparable(a: dict[str, Any], b: dict[str, Any]) -> tuple[bool, s
     return True, "ok"
 
 
+def _extract_e1_metric(entry: dict[str, Any], section: str, field: str) -> float | None:
+    sub = entry.get(section)
+    if not isinstance(sub, dict):
+        return None
+    val = sub.get(field)
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    fval = float(val)
+    return fval if math.isfinite(fval) else None
+
+
+def build_e1_comparison_summary(
+    models: list[dict[str, Any]],
+    *,
+    baseline_index: int = 0,
+) -> dict[str, Any]:
+    """Build tokenizer-guarded model-vs-model comparison entries using ``e1_entries_comparable``.
+
+    Withholds cross-tokenizer deltas (``delta=None``) whenever two entries disagree on tokenizer tag,
+    while preserving both tokenizer tags, the bounded refusal reason, and each model's individual scores.
+    """
+    metric_specs = (
+        ("heldout_bpb", "bpb"),
+        ("humaneval", "pass_at_1"),
+        ("mbpp_sanitized", "pass_at_1"),
+    )
+    if not models:
+        return {"baseline_index": baseline_index, "pairs": []}
+    if isinstance(baseline_index, bool) or not isinstance(baseline_index, int) or not (0 <= baseline_index < len(models)):
+        raise ValueError(f"baseline_index {baseline_index!r} out of range for {len(models)} models")
+
+    base = models[baseline_index]
+    pairs: list[dict[str, Any]] = []
+    for idx, cand in enumerate(models):
+        if idx == baseline_index:
+            continue
+        comparable, reason = e1_entries_comparable(base, cand)
+        tag_a = receipt_tokenizer_tag(base)
+        tag_b = receipt_tokenizer_tag(cand)
+        metrics: dict[str, dict[str, float | None]] = {}
+        for section, field in metric_specs:
+            score_a = _extract_e1_metric(base, section, field)
+            score_b = _extract_e1_metric(cand, section, field)
+            delta: float | None = None
+            if comparable and score_a is not None and score_b is not None:
+                delta = score_b - score_a
+            metrics[f"{section}.{field}"] = {
+                "score_a": score_a,
+                "score_b": score_b,
+                "delta": delta,
+            }
+        pairs.append(
+            {
+                "model_a": base.get("model"),
+                "model_b": cand.get("model"),
+                "index_a": baseline_index,
+                "index_b": idx,
+                "tokenizer_tag_a": tag_a,
+                "tokenizer_tag_b": tag_b,
+                "comparable": comparable,
+                "reason": reason,
+                "metrics": metrics,
+            }
+        )
+    return {"baseline_index": baseline_index, "pairs": pairs}
+
+
 _RECALL_PROBES_MODULE = "recall_probes"
 
 
@@ -1340,6 +1407,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         "stop_markers": list(STOP_MARKERS),
         "e2_published_references": E2_PUBLISHED_REFERENCES,
         "models": results,
+        "comparisons": build_e1_comparison_summary(results),
     }
     from orrery.artifact_paths import portable_value
 

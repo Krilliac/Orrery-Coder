@@ -753,28 +753,23 @@ def _assert_no_symlink_or_reparse_chain(
         except FileNotFoundError:
             return
         except OSError as exc:
-            raise ShioDisjointError(f"Cannot inspect {label} path component: {exc}") from exc
+            raise ShioDisjointError(f"Cannot inspect {label} path component: {type(exc).__name__}") from exc
         if stat.S_ISLNK(st.st_mode):
             raise ShioDisjointError(f"Refusing symlink in {label}")
         if int(getattr(st, "st_file_attributes", 0) or 0) & _FILE_ATTRIBUTE_REPARSE_POINT:
             raise ShioDisjointError(f"Refusing reparse point in {label}")
 
-    parts = raw_path.parts
-    if parts:
-        acc = parts[0]
-        _visit(acc)
-        for part in parts[1:]:
-            if part in ("", "."):
-                continue
-            acc = os.path.join(acc, part)
-            _visit(acc)
     if allowed_root is not None:
+        if any(part == ".." for part in raw_path.parts):
+            raise ShioDisjointError(f"{label} contains parent traversal")
         root_real = os.path.realpath(allowed_root)
         root_pfx = root_real if root_real.endswith(os.sep) else root_real + os.sep
+        root_nc = os.path.normcase(root_real)
+        root_pfx_nc = os.path.normcase(root_pfx)
         cand_abs = os.path.abspath(raw_str)
-        if (cand_abs != root_real and not cand_abs.startswith(root_pfx)) and (
-            os.path.normcase(cand_abs) != os.path.normcase(root_real)
-            and not os.path.normcase(cand_abs).startswith(os.path.normcase(root_pfx))
+        cand_nc = os.path.normcase(cand_abs)
+        if (cand_abs != root_real and not cand_abs.startswith(root_pfx)) or (
+            cand_nc != root_nc and not cand_nc.startswith(root_pfx_nc)
         ):
             raise ShioDisjointError(f"{label} escapes allowed_root")
         _visit(root_real)
@@ -787,7 +782,21 @@ def _assert_no_symlink_or_reparse_chain(
                 if part == "..":
                     raise ShioDisjointError(f"{label} escapes allowed_root")
                 cur_s = os.path.join(cur_s, part)
-                _visit(cur_s)
+                cur_abs = os.path.abspath(cur_s)
+                if not cur_abs.startswith(root_pfx) or not os.path.normcase(cur_abs).startswith(root_pfx_nc):
+                    raise ShioDisjointError(f"{label} escapes allowed_root")
+                _visit(cur_abs)
+        return
+
+    parts = raw_path.parts
+    if parts:
+        acc = parts[0]
+        _visit(acc)
+        for part in parts[1:]:
+            if part in ("", "."):
+                continue
+            acc = os.path.join(acc, part)
+            _visit(acc)
 
 
 def _read_confined_bytes_and_sha256(
@@ -883,6 +892,10 @@ def _write_json_atomic(path: Path, payload: Mapping[str, Any], *, allowed_root: 
     tmp_real = os.path.realpath(tmp_name)
     if not tmp_real.startswith(root_pfx) or not os.path.normcase(tmp_real).startswith(root_pfx_nc):
         os.close(fd)
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
         raise ShioDisjointError("temp receipt path escapes allowed_root")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
@@ -1067,24 +1080,273 @@ def verify_shio_jsonl_disjoint(
     return receipt
 
 
+def _write_bytes_atomic(path: Path, raw_bytes: bytes, *, allowed_root: str, prefix: str = ".sft_part_") -> str:
+    """Atomically write bytes under ``allowed_root`` with inline confinement and return SHA-256."""
+    import os
+    import tempfile
+
+    if not isinstance(allowed_root, str) or not allowed_root:
+        raise SftReserveKeyError("allowed_root is required for _write_bytes_atomic")
+    root_real = os.path.realpath(allowed_root)
+    root_pfx = root_real if root_real.endswith(os.sep) else root_real + os.sep
+    root_nc = os.path.normcase(root_real)
+    root_pfx_nc = os.path.normcase(root_pfx)
+    _assert_no_symlink_or_reparse_chain(path, label="output_path", allowed_root=root_real)
+    out_real = os.path.realpath(str(path))
+    if not out_real.startswith(root_pfx) or not os.path.normcase(out_real).startswith(root_pfx_nc):
+        raise SftReserveKeyError("output_path escapes allowed_root")
+    out_parent_real = os.path.realpath(os.path.dirname(out_real))
+    if (out_parent_real != root_real and not out_parent_real.startswith(root_pfx)) or (
+        os.path.normcase(out_parent_real) != root_nc
+        and not os.path.normcase(out_parent_real).startswith(root_pfx_nc)
+    ):
+        raise SftReserveKeyError("output_path parent escapes allowed_root")
+    os.makedirs(out_parent_real, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=out_parent_real)
+    tmp_real = os.path.realpath(tmp_name)
+    if not tmp_real.startswith(root_pfx) or not os.path.normcase(tmp_real).startswith(root_pfx_nc):
+        os.close(fd)
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise SftReserveKeyError("temp output path escapes allowed_root")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_real, out_real)
+    finally:
+        if os.path.exists(tmp_real):
+            try:
+                os.unlink(tmp_real)
+            except OSError:
+                pass
+    return hashlib.sha256(raw_bytes).hexdigest()
+
+
+def _serialize_jsonl_bytes(records: Sequence[Mapping[str, Any]]) -> bytes:
+    lines = [
+        json.dumps(rec, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        for rec in records
+    ]
+    return ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
+
+
+def partition_sft_jsonl(
+    input_jsonl: Path | str,
+    *,
+    train_out: Path | str,
+    holdout_out: Path | str,
+    allowed_root: Path | str,
+    reserve_pct: int = DEFAULT_RESERVE_PCT,
+    buckets: int = DEFAULT_RESERVE_BUCKETS,
+    dataset_id: Optional[str] = None,
+    fail_closed: bool = True,
+    receipt_out: Optional[Path | str] = None,
+    verify_shio_disjoint: bool = False,
+    shio_eval_manifest: Optional[Path | str] = None,
+    shio_eval_path: Optional[Path | str] = None,
+    require_disjoint_inputs: bool = False,
+    max_total_bytes: int = _DEFAULT_SHIO_MAX_TOTAL_BYTES,
+    max_rows: int = _DEFAULT_SHIO_MAX_ROWS,
+) -> dict[str, Any]:
+    """Confined offline SFT reserve splitter invoking ``partition_sft_records`` with atomic outputs."""
+    import os
+
+    if isinstance(max_total_bytes, bool) or not isinstance(max_total_bytes, int) or max_total_bytes < 1:
+        raise ValueError("max_total_bytes must be a positive integer")
+    if isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows < 1:
+        raise ValueError("max_rows must be a positive integer")
+    if isinstance(buckets, bool) or not isinstance(buckets, int) or buckets < 1:
+        raise ValueError(f"buckets must be an integer >= 1, got {buckets!r}")
+    _validate_int_range(reserve_pct, "reserve_pct", 0, buckets)
+
+    _assert_no_symlink_or_reparse_chain(Path(allowed_root), label="allowed_root")
+    root_real = os.path.realpath(str(allowed_root))
+    root_pfx = root_real if root_real.endswith(os.sep) else root_real + os.sep
+    root_pfx_nc = os.path.normcase(root_pfx)
+
+    in_p = Path(input_jsonl)
+    tr_p = Path(train_out)
+    ho_p = Path(holdout_out)
+    _assert_no_symlink_or_reparse_chain(in_p, label="input_jsonl", allowed_root=root_real)
+    _assert_no_symlink_or_reparse_chain(tr_p, label="train_out", allowed_root=root_real)
+    _assert_no_symlink_or_reparse_chain(ho_p, label="holdout_out", allowed_root=root_real)
+    in_real = os.path.realpath(str(in_p))
+    tr_real = os.path.realpath(str(tr_p))
+    ho_real = os.path.realpath(str(ho_p))
+    for label, p_real in (("input_jsonl", in_real), ("train_out", tr_real), ("holdout_out", ho_real)):
+        if not p_real.startswith(root_pfx) or not os.path.normcase(p_real).startswith(root_pfx_nc):
+            raise ValueError(f"{label} escapes allowed_root")
+    distinct_paths = [
+        os.path.normcase(in_real),
+        os.path.normcase(tr_real),
+        os.path.normcase(ho_real),
+    ]
+    if receipt_out is not None:
+        rc_p = Path(receipt_out)
+        _assert_no_symlink_or_reparse_chain(rc_p, label="receipt_out", allowed_root=root_real)
+        rc_real = os.path.realpath(str(rc_p))
+        if not rc_real.startswith(root_pfx) or not os.path.normcase(rc_real).startswith(root_pfx_nc):
+            raise ValueError("receipt_out escapes allowed_root")
+        distinct_paths.append(os.path.normcase(rc_real))
+    if len(set(distinct_paths)) != len(distinct_paths):
+        raise ValueError("input_jsonl, train_out, holdout_out, and receipt_out must be distinct paths")
+
+    raw_bytes, input_sha256, _ = _read_confined_bytes_and_sha256(
+        in_p, allowed_root=root_real, label="input_jsonl", max_bytes=max_total_bytes
+    )
+    records: list[Mapping[str, Any]] = []
+    for lineno, line in enumerate(raw_bytes.decode("utf-8").splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(stripped)
+        except (ValueError, RecursionError) as exc:
+            raise ValueError(f"Malformed JSON on line {lineno} of input_jsonl") from exc
+        if not isinstance(obj, Mapping):
+            raise ValueError(f"input_jsonl line {lineno} is not a JSON object")
+        records.append(obj)
+        if len(records) > max_rows:
+            raise ValueError(f"input_jsonl exceeds max_rows ({max_rows})")
+
+    train_pool, holdout_pool = partition_sft_records(
+        records,
+        reserve_pct=reserve_pct,
+        buckets=buckets,
+        dataset_id=dataset_id,
+        fail_closed=fail_closed,
+    )
+
+    train_keys = {
+        k for rec in train_pool if (k := extract_reserve_key(rec, dataset_id=dataset_id, fail_closed=fail_closed)) is not None
+    }
+    holdout_keys = {
+        k for rec in holdout_pool if (k := extract_reserve_key(rec, dataset_id=dataset_id, fail_closed=fail_closed)) is not None
+    }
+    if train_keys & holdout_keys:
+        raise SftReserveKeyError("Canonical reserve keys overlapped between train_pool and eval_holdout")
+
+    train_bytes = _serialize_jsonl_bytes(train_pool)
+    holdout_bytes = _serialize_jsonl_bytes(holdout_pool)
+
+    # Verify ShIO holdout disjointness BEFORE atomically publishing train/holdout outputs.
+    shio_checked = False
+    if verify_shio_disjoint:
+        mp = Path(shio_eval_manifest) if shio_eval_manifest is not None else _DEFAULT_PUBLIC_EVAL_MANIFEST
+        ep = Path(shio_eval_path) if shio_eval_path is not None else None
+        mf_bytes, _mf_sha, mf_real = _read_confined_bytes_and_sha256(
+            mp, allowed_root=root_real, label="shio_eval_manifest", max_bytes=_MAX_SHIO_MANIFEST_BYTES
+        )
+        try:
+            mf_doc = json.loads(mf_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+            raise ShioDisjointError("Malformed JSON in shio eval manifest") from exc
+        if not isinstance(mf_doc, Mapping):
+            raise ShioDisjointError("shio eval manifest must be a JSON object")
+        entry = (mf_doc.get("sets") or {}).get("shio") if isinstance(mf_doc.get("sets"), Mapping) else None
+        if not isinstance(entry, Mapping) or not entry.get("sha256") or not entry.get("sources"):
+            raise ShioDisjointError("shio eval manifest lacks valid 'sets.shio' entry")
+        expected_eval_sha = str(entry["sha256"])
+        resolved_eval = _resolve_shio_eval_from_entry(entry, os.path.dirname(mf_real), ep)
+        eval_bytes, eval_sha, _ = _read_confined_bytes_and_sha256(
+            resolved_eval, allowed_root=root_real, label="shio_eval_file", max_bytes=max_total_bytes
+        )
+        if eval_sha != expected_eval_sha:
+            raise ShioDisjointError("shio eval file sha256 does not match pinned manifest sha256")
+        loaded_eval: list[Mapping[str, Any]] = []
+        for lineno, line in enumerate(eval_bytes.decode("utf-8").splitlines(), start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                e_obj = json.loads(stripped)
+            except (ValueError, RecursionError) as exc:
+                raise ShioDisjointError(f"Malformed JSON on line {lineno} of shio eval file") from exc
+            if not isinstance(e_obj, Mapping):
+                raise ShioDisjointError(f"shio eval line {lineno} is not a JSON object")
+            loaded_eval.append(e_obj)
+            if len(loaded_eval) > max_rows:
+                raise ShioDisjointError(f"shio eval file exceeds max_rows ({max_rows})")
+        for pool_rows in (train_pool, holdout_pool):
+            eligible = [r for r in pool_rows if _row_is_shio_eligible(r)]
+            check_shio_rows_disjoint(
+                eligible,
+                eval_rows=loaded_eval,
+                verify_manifest_sha=False,
+                require_disjoint_inputs=require_disjoint_inputs,
+            )
+        shio_checked = True
+
+    train_sha256 = _write_bytes_atomic(tr_p, train_bytes, allowed_root=root_real, prefix=".sft_train_")
+    holdout_sha256 = _write_bytes_atomic(ho_p, holdout_bytes, allowed_root=root_real, prefix=".sft_holdout_")
+
+    receipt: dict[str, Any] = {
+        "schema": "orrery_sft_partition_receipt_v1",
+        "outcome": "pass",
+        "reserve_pct": int(reserve_pct),
+        "buckets": int(buckets),
+        "dataset_id": dataset_id,
+        "fail_closed": bool(fail_closed),
+        "input_sha256": input_sha256,
+        "input_bytes": len(raw_bytes),
+        "total_rows": len(records),
+        "train_count": len(train_pool),
+        "train_bytes": len(train_bytes),
+        "train_sha256": train_sha256,
+        "holdout_count": len(holdout_pool),
+        "holdout_bytes": len(holdout_bytes),
+        "holdout_sha256": holdout_sha256,
+        "reserve_keys_disjoint": True,
+        "shio_disjoint_verified": shio_checked,
+    }
+    if receipt_out is not None:
+        _write_json_atomic(Path(receipt_out), receipt, allowed_root=root_real)
+    return receipt
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    """CLI gate verifying Shell I/O holdout disjointness before publishing v5 SFT shards."""
+    """CLI gate for ShIO holdout disjointness checking and deterministic offline SFT reserve partitioning."""
     import argparse
 
     parser = argparse.ArgumentParser(
-        description="Verify row-level ShIO holdout separation and emit a bounded content-free receipt."
+        description="Verify row-level ShIO holdout separation or partition offline SFT JSONL shards."
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument(
         "--check-shio-disjoint",
         type=Path,
-        required=True,
         help="Input training JSONL file (raw ShIO or ChatML tool-call messages) to verify.",
+    )
+    mode.add_argument(
+        "--partition-sft",
+        type=Path,
+        help="Input SFT JSONL file to partition deterministically into train and holdout pools.",
     )
     parser.add_argument(
         "--allowed-root",
         type=Path,
         required=True,
-        help="Allowed root directory confining all input/manifest/receipt paths.",
+        help="Allowed root directory confining all input/output/manifest/receipt paths.",
+    )
+    parser.add_argument("--train-out", type=Path, default=None, help="Output train-pool JSONL path for --partition-sft.")
+    parser.add_argument("--holdout-out", type=Path, default=None, help="Output holdout JSONL path for --partition-sft.")
+    parser.add_argument("--reserve-pct", type=int, default=DEFAULT_RESERVE_PCT)
+    parser.add_argument("--reserve-buckets", type=int, default=DEFAULT_RESERVE_BUCKETS)
+    parser.add_argument("--dataset-id", type=str, default=None)
+    parser.add_argument("--receipt-out", type=Path, default=None, help="Optional content-free receipt JSON output path.")
+    parser.add_argument(
+        "--allow-missing-reserve-key",
+        action="store_true",
+        help="Disable fail-closed reserve-key extraction (defaults to fail_closed=True).",
+    )
+    parser.add_argument(
+        "--verify-shio-disjoint",
+        action="store_true",
+        help="Verify ShIO holdout disjointness on both train and holdout pools after partitioning.",
     )
     parser.add_argument(
         "--shio-eval-manifest",
@@ -1128,18 +1390,39 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     args = parser.parse_args(argv)
     try:
-        receipt = verify_shio_jsonl_disjoint(
-            args.check_shio_disjoint,
-            manifest_path=args.shio_eval_manifest,
-            eval_path=args.shio_eval_path,
-            receipt_out=args.shio_disjoint_receipt_out,
-            allowed_root=args.allowed_root,
-            require_disjoint_inputs=args.require_disjoint_inputs,
-            only_shio_rows=args.only_shio_rows,
-            max_total_bytes=args.max_total_bytes,
-            max_rows=args.max_rows,
-        )
-    except (ShioDisjointError, ValueError, UnicodeDecodeError) as exc:
+        if args.partition_sft is not None:
+            if args.train_out is None or args.holdout_out is None:
+                parser.error("--train-out and --holdout-out are required with --partition-sft")
+            receipt = partition_sft_jsonl(
+                args.partition_sft,
+                train_out=args.train_out,
+                holdout_out=args.holdout_out,
+                allowed_root=args.allowed_root,
+                reserve_pct=args.reserve_pct,
+                buckets=args.reserve_buckets,
+                dataset_id=args.dataset_id,
+                fail_closed=not args.allow_missing_reserve_key,
+                receipt_out=args.receipt_out,
+                verify_shio_disjoint=args.verify_shio_disjoint,
+                shio_eval_manifest=args.shio_eval_manifest,
+                shio_eval_path=args.shio_eval_path,
+                require_disjoint_inputs=args.require_disjoint_inputs,
+                max_total_bytes=args.max_total_bytes,
+                max_rows=args.max_rows,
+            )
+        else:
+            receipt = verify_shio_jsonl_disjoint(
+                args.check_shio_disjoint,
+                manifest_path=args.shio_eval_manifest,
+                eval_path=args.shio_eval_path,
+                receipt_out=args.shio_disjoint_receipt_out,
+                allowed_root=args.allowed_root,
+                require_disjoint_inputs=args.require_disjoint_inputs,
+                only_shio_rows=args.only_shio_rows,
+                max_total_bytes=args.max_total_bytes,
+                max_rows=args.max_rows,
+            )
+    except (ShioDisjointError, SftReserveKeyError, ValueError, UnicodeDecodeError) as exc:
         # Emit strictly content-free diagnostics (never print raw row/command samples).
         print(
             json.dumps(

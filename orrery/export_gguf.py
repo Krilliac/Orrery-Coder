@@ -1989,6 +1989,7 @@ def export_orrery_to_gguf(
                 import stat as _rg_stat
                 from orrery.cplm_lexical import (
                     CONTEXTUAL_RICHGATE_10F_NOC3_SCHEMA,
+                    CONTEXTUAL_RICHGATE_12F_DECL_SCHEMA,
                     TREE2_DRAFT_GATE_SCHEMA,
                     _assert_no_symlink_or_reparse_chain as _rg_check_chain,
                     build_cplm_lex_activation_envelope,
@@ -2045,11 +2046,17 @@ def export_orrery_to_gguf(
                 )
                 env_obj = json.loads(env_json)
                 cplm_meta["orrery_cplm_lex_receipt_json"] = env_json
-                rg_sha = env_obj.get("richgate_sha256") or env_obj.get("richgate_10f_noc3_sha256")
+                rg_sha = (
+                    env_obj.get("richgate_sha256")
+                    or env_obj.get("richgate_10f_noc3_sha256")
+                    or env_obj.get("richgate_12f_decl_sha256")
+                )
                 if isinstance(rg_sha, str) and rg_sha:
                     cplm_meta["orrery_cplm_richgate_sha256"] = rg_sha
                     cplm_lex_meta_summary["richgate_sha256"] = rg_sha
-                if env_obj.get("contextual_richgate_10f_noc3") is not None and env_obj.get("contextual_richgate_6f") is None:
+                if env_obj.get("contextual_richgate_12f_decl") is not None and env_obj.get("contextual_richgate_6f") is None:
+                    cplm_lex_meta_summary["richgate_schema"] = CONTEXTUAL_RICHGATE_12F_DECL_SCHEMA
+                elif env_obj.get("contextual_richgate_10f_noc3") is not None and env_obj.get("contextual_richgate_6f") is None:
                     cplm_lex_meta_summary["richgate_schema"] = CONTEXTUAL_RICHGATE_10F_NOC3_SCHEMA
                 elif env_obj.get("contextual_richgate_6f") is not None:
                     cplm_lex_meta_summary["richgate_schema"] = env_obj["contextual_richgate_6f"]["schema_version"]

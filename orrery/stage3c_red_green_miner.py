@@ -739,23 +739,15 @@ def _assert_no_symlink_or_reparse_chain(
         except FileNotFoundError:
             return
         except OSError as exc:
-            raise ValueError(f"Cannot inspect {label} path component {cand}: {exc}") from exc
+            raise ValueError(f"Cannot inspect {label} path component: {type(exc).__name__}") from exc
         if stat.S_ISLNK(st.st_mode):
-            raise ValueError(f"Refusing symlink in {label} path component: {cand}")
+            raise ValueError(f"Refusing symlink in {label} path component")
         if int(getattr(st, "st_file_attributes", 0) or 0) & reparse_flag:
-            raise ValueError(f"Refusing reparse point in {label} path component: {cand}")
+            raise ValueError(f"Refusing reparse point in {label} path component")
 
     if allowed_root is not None:
-        # First walk raw parts left-to-right before abspath/realpath can collapse symlink_dir/..
-        raw_parts = raw_path.parts
-        if raw_parts:
-            acc = raw_parts[0]
-            _visit(acc)
-            for part in raw_parts[1:]:
-                if part in ("", "."):
-                    continue
-                acc = os.path.join(acc, part)
-                _visit(acc)
+        if any(part == ".." for part in raw_path.parts):
+            raise ValueError(f"{label} contains parent traversal")
         root_real = os.path.realpath(str(allowed_root))
         root_pfx = root_real if root_real.endswith(os.sep) else root_real + os.sep
         root_nc = os.path.normcase(root_real)
@@ -765,7 +757,7 @@ def _assert_no_symlink_or_reparse_chain(
         if (cand_abs != root_real and not cand_abs.startswith(root_pfx)) or (
             cand_nc != root_nc and not cand_nc.startswith(root_pfx_nc)
         ):
-            raise ValueError(f"{label} escapes allowed_root: {raw_path}")
+            raise ValueError(f"{label} escapes allowed_root")
         _visit(root_real)
         rel = os.path.relpath(cand_abs, root_real)
         if rel not in ("", "."):
@@ -774,9 +766,12 @@ def _assert_no_symlink_or_reparse_chain(
                 if part in ("", "."):
                     continue
                 if part == "..":
-                    raise ValueError(f"{label} escapes allowed_root: {raw_path}")
+                    raise ValueError(f"{label} escapes allowed_root")
                 cur_s = os.path.join(cur_s, part)
-                _visit(cur_s)
+                cur_abs = os.path.abspath(cur_s)
+                if not cur_abs.startswith(root_pfx) or not os.path.normcase(cur_abs).startswith(root_pfx_nc):
+                    raise ValueError(f"{label} escapes allowed_root")
+                _visit(cur_abs)
         return
 
     candidates: list[str] = []
@@ -993,7 +988,12 @@ def resolve_stage3c_generation(
         raise ValueError("Invalid Stage3C generation manifest")
 
     run_id = manifest.get("run_id")
-    if not isinstance(run_id, str) or not run_id:
+    if (
+        not isinstance(run_id, str)
+        or not run_id
+        or re.fullmatch(r"[A-Za-z0-9._-]+", run_id) is None
+        or run_id in {".", ".."}
+    ):
         raise ValueError("Stage3C manifest missing valid run_id")
     gen_rel = manifest.get("generation_dir")
     base_dir = os.path.realpath(str(manifest_path.parent))
@@ -1003,15 +1003,26 @@ def resolve_stage3c_generation(
     gen_dir_real = os.path.realpath(str(gen_dir))
     if not gen_dir_real.startswith(base_pfx) or not os.path.normcase(gen_dir_real).startswith(base_pfx_nc):
         raise ValueError("Stage3C generation_dir escapes manifest directory")
+    expected_gen_name = f"gen-{run_id}"
+    if (
+        os.path.basename(gen_dir_real) != expected_gen_name
+        or os.path.basename(os.path.dirname(gen_dir_real)) != "generations"
+    ):
+        raise ValueError(
+            f"Stage3C generation_dir {gen_rel!r} must match canonical generations/{expected_gen_name} layout"
+        )
     if not os.path.isdir(gen_dir_real):
         raise ValueError("Stage3C generation directory missing")
+    gen_dir_pfx = gen_dir_real if gen_dir_real.endswith(os.sep) else gen_dir_real + os.sep
+    gen_dir_pfx_nc = os.path.normcase(gen_dir_pfx)
+    gen_dir_nc = os.path.normcase(gen_dir_real)
     artifacts = manifest.get("artifacts")
     if not isinstance(artifacts, dict):
         raise ValueError("Stage3C manifest missing artifacts mapping")
 
     resolved_paths: dict[str, Path] = {}
     verified_artifacts: dict[str, dict[str, Any]] = {}
-    for key, _fname, is_jsonl in _STAGE3C_ARTIFACT_FILES:
+    for key, fname, is_jsonl in _STAGE3C_ARTIFACT_FILES:
         entry = artifacts.get(key)
         if not isinstance(entry, dict):
             raise ValueError(f"Stage3C manifest missing artifact entry {key!r}")
@@ -1023,8 +1034,17 @@ def resolve_stage3c_generation(
             raise ValueError(f"Stage3C manifest invalid bytes for {key!r}")
         art_path = _validate_rel_generation_path(entry.get("path"), base_dir=base_dir, label=f"artifact.{key}")
         art_real = os.path.realpath(str(art_path))
-        if not art_real.startswith(base_pfx) or not os.path.normcase(art_real).startswith(base_pfx_nc):
-            raise ValueError(f"Stage3C artifact {key!r} escapes manifest directory")
+        if (
+            not art_real.startswith(base_pfx)
+            or not os.path.normcase(art_real).startswith(base_pfx_nc)
+            or not art_real.startswith(gen_dir_pfx)
+            or not os.path.normcase(art_real).startswith(gen_dir_pfx_nc)
+            or os.path.normcase(os.path.dirname(art_real)) != gen_dir_nc
+            or os.path.basename(art_real) != fname
+        ):
+            raise ValueError(
+                f"Stage3C artifact {key!r} is not bound to canonical {expected_gen_name}/{fname}"
+            )
         actual = _hash_file_and_count(Path(art_real), count_jsonl_rows=is_jsonl, fsync_file=False)
         if actual["sha256"] != exp_sha or actual["bytes"] != exp_bytes:
             raise ValueError(
@@ -1041,8 +1061,13 @@ def resolve_stage3c_generation(
         verified_artifacts[key] = dict(entry)
 
     receipt_real = os.path.realpath(str(resolved_paths["receipt"]))
-    if not receipt_real.startswith(base_pfx) or not os.path.normcase(receipt_real).startswith(base_pfx_nc):
-        raise ValueError("Stage3C receipt escapes manifest directory")
+    if (
+        not receipt_real.startswith(base_pfx)
+        or not os.path.normcase(receipt_real).startswith(base_pfx_nc)
+        or not receipt_real.startswith(gen_dir_pfx)
+        or not os.path.normcase(receipt_real).startswith(gen_dir_pfx_nc)
+    ):
+        raise ValueError("Stage3C receipt escapes generation directory")
     receipt_data = _read_bounded_json_nofollow(receipt_real, label="stage3c receipt")
     if not isinstance(receipt_data, dict):
         raise ValueError("Stage3C receipt artifact is not a JSON object")

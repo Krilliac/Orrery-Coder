@@ -1826,6 +1826,62 @@ class AsymmetricDiLoCoCoordinator:
         with self._checkpoint_writer_gate, self.lock:
             self._sync_weights_from_model_locked(model)
 
+    def refresh_anchor_on_resume(
+        self,
+        model: torch.nn.Module,
+        *,
+        checkpoint_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Stopped-coordinator checkpoint-resume anchor refresh with schema verification and fail-closed admission."""
+        if self._listener is not None or (
+            self._accept_thread is not None and self._accept_thread.is_alive()
+        ):
+            raise RuntimeError("Cannot refresh DiLoCo anchor weights while transport is running")
+        ckpt_id = checkpoint_id if isinstance(checkpoint_id, str) and checkpoint_id.strip() else "unspecified"
+        cur = canonical_state_dict(model)
+        expected_keys = set(self.weights.keys())
+        actual_keys = set(cur.keys())
+        missing = sorted(expected_keys - actual_keys)
+        extra = sorted(actual_keys - expected_keys)
+        if missing or extra:
+            self._anchor_resume_failed = True
+            raise ValueError(
+                f"DiLoCo resume anchor key mismatch: missing={missing[:8]}, extra={extra[:8]}"
+            )
+        for k, dst in self.weights.items():
+            src = cur[k]
+            if tuple(src.shape) != tuple(dst.shape):
+                self._anchor_resume_failed = True
+                raise ValueError(
+                    f"DiLoCo resume anchor shape mismatch for {k!r}: "
+                    f"expected {tuple(dst.shape)}, got {tuple(src.shape)}"
+                )
+            if src.is_floating_point() != dst.is_floating_point():
+                self._anchor_resume_failed = True
+                raise ValueError(
+                    f"DiLoCo resume anchor dtype category mismatch for {k!r}: "
+                    f"expected {dst.dtype}, got {src.dtype}"
+                )
+            if not dst.is_floating_point() and src.dtype != dst.dtype:
+                self._anchor_resume_failed = True
+                raise ValueError(
+                    f"DiLoCo resume anchor dtype mismatch for {k!r}: "
+                    f"expected {dst.dtype}, got {src.dtype}"
+                )
+        try:
+            self.sync_weights_from_model(model)
+        except Exception:
+            self._anchor_resume_failed = True
+            raise
+        self._anchor_resume_failed = False
+        return {
+            "schema": "orrery_diloco_anchor_refresh_receipt_v1",
+            "checkpoint_id": ckpt_id,
+            "refreshed_tensors": len(self.weights),
+            "transport_stopped": True,
+            "ok": True,
+        }
+
     def _sync_weights_from_model_locked(self, model: torch.nn.Module) -> None:
         """Copy model values into owned CPU weights; caller holds the writer gate and self.lock."""
         cur = canonical_state_dict(model)
@@ -1844,6 +1900,8 @@ class AsymmetricDiLoCoCoordinator:
         config: pp_transport.ChannelConfig | None = None,
     ) -> tuple[str, int]:
         """Listen on ``host:port`` via ``pp_transport.Listener`` and accept (and re-accept) a remote worker."""
+        if getattr(self, "_anchor_resume_failed", False):
+            raise RuntimeError("AsymmetricDiLoCoCoordinator transport admission refused after failed anchor refresh")
         if self._listener is not None:
             raise RuntimeError("AsymmetricDiLoCoCoordinator transport is already running")
         cfg = config or pp_transport.ChannelConfig(
