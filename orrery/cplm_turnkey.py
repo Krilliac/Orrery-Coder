@@ -41,6 +41,7 @@ from orrery.cplm_lexical import (
     _validate_strict_zip_bytes,
     build_cplm_lex_activation_envelope,
     compile_tree2_lazy_pregate_lookup,
+    cplm_novel_lex_gate_in_features,
     decode_mkn_u16,
     decode_ocsr14_rans,
     encode_mkn_u16,
@@ -413,6 +414,31 @@ class _NpyRowReader:
             raise ValueError("Trailing bytes in NPY stream")
 
 
+def _require_strict_int_token(val: Any, *, label: str) -> int:
+    if isinstance(val, (bool, np.bool_)):
+        raise ValueError(f"{label} must not be bool: {val!r}")
+    if isinstance(val, (int, np.integer)):
+        return int(val)
+    if isinstance(val, (float, np.floating)):
+        fv = float(val)
+        if not math.isfinite(fv) or not fv.is_integer():
+            raise ValueError(f"{label} must be an exact integer, got {val!r}")
+        return int(fv)
+    raise ValueError(f"{label} must be an integer, got {type(val).__name__}")
+
+
+def _require_strict_finite_f64(val: Any, *, label: str) -> float:
+    if isinstance(val, (bool, np.bool_)):
+        raise ValueError(f"{label} must not be bool: {val!r}")
+    try:
+        fv = float(val)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{label} must be a finite float, got {val!r}") from exc
+    if not math.isfinite(fv):
+        raise ValueError(f"Non-finite summary value for {label}: {val!r}")
+    return fv
+
+
 def _validate_summary_row(
     values: Sequence[float],
     ids: Sequence[Any],
@@ -423,31 +449,44 @@ def _validate_summary_row(
     vocab_size: int,
     prev_pos: int,
 ) -> tuple[int, float, float, float, float, tuple[int, ...], tuple[float, ...]]:
-    pos_raw, log_z, target_logit, entropy, unseen = values
-    pos = int(pos_raw)
-    if float(pos_raw) != float(pos) or not (max(prev_pos + 1, start + 1) <= pos < start + len(tokens)):
+    if isinstance(vocab_size, (bool, np.bool_)) or not isinstance(vocab_size, (int, np.integer)) or int(vocab_size) <= 0:
+        raise ValueError(f"vocab_size must be a positive int, got {vocab_size!r}")
+    vsz = int(vocab_size)
+    pos_raw, log_z_raw, target_logit_raw, entropy_raw, unseen_raw = values
+    pos = _require_strict_int_token(pos_raw, label="summary row index")
+    if not (max(prev_pos + 1, start + 1) <= pos < start + len(tokens)):
         raise ValueError(f"Summary row index out of order or out of slice: {pos_raw}")
-    int_ids = tuple(int(x) for x in ids)
+    int_ids = tuple(_require_strict_int_token(x, label="summary top-K token ID") for x in ids)
     if not (2 <= len(int_ids) <= 64) or len(set(int_ids)) != len(int_ids):
         raise ValueError("Invalid summary top-K token IDs")
-    if any(x < 0 or x >= vocab_size for x in int_ids):
+    if any(x < 0 or x >= vsz for x in int_ids):
         raise ValueError("Summary top-K token ID outside vocabulary")
-    f_logits = tuple(float(v) for v in logits)
-    if not all(math.isfinite(v) for v in (*f_logits, log_z, target_logit, entropy, unseen)):
-        raise ValueError("Non-finite summary value")
+    log_z = _require_strict_finite_f64(log_z_raw, label="log_z")
+    target_logit = _require_strict_finite_f64(target_logit_raw, label="target_logit")
+    entropy = _require_strict_finite_f64(entropy_raw, label="entropy")
+    unseen = _require_strict_finite_f64(unseen_raw, label="unseen")
+    f_logits = tuple(_require_strict_finite_f64(v, label="top_logit") for v in logits)
+    if len(f_logits) != len(int_ids):
+        raise ValueError("Summary top-K logits length mismatch")
     if any((-f_logits[i], int_ids[i]) > (-f_logits[i + 1], int_ids[i + 1]) for i in range(len(int_ids) - 1)):
         raise ValueError("Summary top-K ordering inconsistent")
     if max(f_logits[0], target_logit) > log_z + 1e-6:
         raise ValueError("Summary log_z inconsistent with logits")
+    m_logit = max(f_logits)
+    top_lse = m_logit + math.log(math.fsum(math.exp(v - m_logit) for v in f_logits))
+    if not math.isfinite(top_lse) or top_lse > log_z + 1e-4:
+        raise ValueError(
+            f"Summary top-K logsumexp ({top_lse}) exceeds log_z ({log_z}) beyond rounding tolerance"
+        )
     y = int(tokens[pos - start])
     if y in int_ids:
         if abs(target_logit - f_logits[int_ids.index(y)]) > 1e-6:
             raise ValueError("Summary target_logit disagrees with top-K entry")
     elif target_logit > f_logits[-1] + 1e-6:
         raise ValueError("Summary target_logit exceeds bottom top-K logit for out-of-shortlist token")
-    if not (0.0 <= unseen <= 1.0) or not (0.0 <= entropy <= math.log(vocab_size) + 1e-6):
+    if not (0.0 <= unseen <= 1.0) or not (0.0 <= entropy <= math.log(vsz) + 1e-6):
         raise ValueError("Summary unseen mass or entropy out of bounds")
-    return pos, float(log_z), float(target_logit), float(entropy), float(unseen), int_ids, f_logits
+    return pos, log_z, target_logit, entropy, unseen, int_ids, f_logits
 
 
 def iter_base_summary_rows(
@@ -638,6 +677,7 @@ def read_safetensors_no_mmap(
             cursor = end
         if cursor != payload_total:
             raise ValueError("safetensors contains unreferenced trailing payload bytes")
+    _verify_companion_receipt_metadata(meta, tensors=tensors)
     return tensors, meta, digest, size
 
 
@@ -910,6 +950,424 @@ def _lexical_features_10f(
     return dist_map.get(int(target), 0.0), bool(dist_map), feats
 
 
+LAZY_KEY = "orrery_cplm_lazy_tree2_v1_json"
+LAZY_NAMES = {"greedy": "cplm_head.lazy_tree2_greedy", "T0.8": "cplm_head.lazy_tree2_t08"}
+DECL_TENSOR = "cplm_head.richgate_12f_decl"
+COMPANION_KIND_KEY = "cplm_companion_kind"
+VALID_COMPANION_MODES = ("archive_only", "deployable")
+
+
+def _verify_companion_receipt_metadata(
+    meta: Mapping[str, str],
+    *,
+    tensors: Mapping[str, tuple[str, tuple[int, ...], bytes | None]] | None = None,
+) -> None:
+    """Enforce canonical TREE2 draft/budget/pregate & richgate digests on persisted metadata."""
+    draft_canon_sha: str | None = None
+    budget_canon_sha: str | None = None
+    lazy_pregate_canon_sha: str | None = None
+
+    # Reject orphan outer digest keys when their backing receipt JSON is absent.
+    for digest_key, receipt_key in (
+        ("orrery_cplm_tree2_draft_sha256", DRAFT_META_KEY),
+        ("orrery_cplm_tree2_draft_payload_sha256", DRAFT_META_KEY),
+        ("orrery_cplm_tree2_budget_sha256", BUDGET_META_KEY),
+        ("orrery_cplm_tree2_budget_payload_sha256", BUDGET_META_KEY),
+        ("orrery_cplm_tree2_lazy_pregate_sha256", LAZY_PREGATE_META_KEY),
+        ("orrery_cplm_tree2_lazy_pregate_payload_sha256", LAZY_PREGATE_META_KEY),
+        ("orrery_cplm_richgate_12f_decl_f32_sha256", DECL_META_KEY),
+    ):
+        if digest_key in meta and receipt_key not in meta:
+            raise ValueError(f"Orphan digest metadata key {digest_key!r} missing required {receipt_key!r}")
+
+    if DRAFT_META_KEY in meta:
+        draft_doc = validate_tree2_draft_gate_receipt(_strict_json_loads(meta[DRAFT_META_KEY]))
+        draft_canon_sha = _sha256_hex(_canonical_bytes(draft_doc))
+        if (
+            "orrery_cplm_tree2_draft_sha256" in meta
+            and meta["orrery_cplm_tree2_draft_sha256"] != draft_canon_sha
+        ):
+            raise ValueError("Persisted TREE2 draft receipt canonical SHA-256 mismatch")
+        if (
+            "orrery_cplm_tree2_draft_payload_sha256" in meta
+            and meta["orrery_cplm_tree2_draft_payload_sha256"] != draft_doc["payload_sha256"]
+        ):
+            raise ValueError("Persisted TREE2 draft receipt payload SHA-256 mismatch")
+
+    if BUDGET_META_KEY in meta:
+        budget_doc = validate_tree2_budget_controller_receipt(_strict_json_loads(meta[BUDGET_META_KEY]))
+        budget_canon_sha = _sha256_hex(_canonical_bytes(budget_doc))
+        if (
+            "orrery_cplm_tree2_budget_sha256" in meta
+            and meta["orrery_cplm_tree2_budget_sha256"] != budget_canon_sha
+        ):
+            raise ValueError("Persisted TREE2 budget receipt canonical SHA-256 mismatch")
+        if (
+            "orrery_cplm_tree2_budget_payload_sha256" in meta
+            and meta["orrery_cplm_tree2_budget_payload_sha256"] != budget_doc["payload_sha256"]
+        ):
+            raise ValueError("Persisted TREE2 budget receipt payload SHA-256 mismatch")
+
+    if LAZY_PREGATE_META_KEY in meta:
+        lp_doc = validate_tree2_lazy_pregate_receipt(_strict_json_loads(meta[LAZY_PREGATE_META_KEY]))
+        lazy_pregate_canon_sha = _sha256_hex(_canonical_bytes(lp_doc))
+        if (
+            "orrery_cplm_tree2_lazy_pregate_sha256" in meta
+            and meta["orrery_cplm_tree2_lazy_pregate_sha256"] != lazy_pregate_canon_sha
+        ):
+            raise ValueError("Persisted TREE2 lazy pregate receipt canonical SHA-256 mismatch")
+        if (
+            "orrery_cplm_tree2_lazy_pregate_payload_sha256" in meta
+            and meta["orrery_cplm_tree2_lazy_pregate_payload_sha256"] != lp_doc["payload_sha256"]
+        ):
+            raise ValueError("Persisted TREE2 lazy pregate receipt payload SHA-256 mismatch")
+
+    if DECL_META_KEY in meta:
+        decl_doc = validate_richgate_12f_decl_receipt(_strict_json_loads(meta[DECL_META_KEY]))
+        if (
+            "orrery_cplm_richgate_12f_decl_f32_sha256" in meta
+            and meta["orrery_cplm_richgate_12f_decl_f32_sha256"] != decl_doc["payload_sha256"]
+        ):
+            raise ValueError("Persisted richgate 12f decl receipt payload SHA-256 mismatch")
+
+    if ACTIVATION_META_KEY in meta:
+        env = _strict_json_loads(meta[ACTIVATION_META_KEY])
+        if not isinstance(env, dict):
+            raise ValueError("Persisted activation envelope must be a JSON object")
+        if "contextual_richgate_10f_noc3" in env and env["contextual_richgate_10f_noc3"] is not None:
+            env_10f_sha = _sha256_hex(_canonical_bytes(env["contextual_richgate_10f_noc3"]))
+            if env.get("richgate_10f_noc3_sha256") != env_10f_sha:
+                raise ValueError("Persisted activation envelope 10f richgate canonical SHA-256 mismatch")
+        if "tree2_draft_gate" in env and env["tree2_draft_gate"] is not None:
+            env_draft_doc = validate_tree2_draft_gate_receipt(env["tree2_draft_gate"])
+            env_draft_sha = _sha256_hex(_canonical_bytes(env_draft_doc))
+            if env.get("tree2_draft_sha256") != env_draft_sha:
+                raise ValueError("Persisted activation envelope TREE2 draft canonical SHA-256 mismatch")
+            if "orrery_cplm_tree2_draft_sha256" in meta and meta["orrery_cplm_tree2_draft_sha256"] != env_draft_sha:
+                raise ValueError("Outer orrery_cplm_tree2_draft_sha256 disagrees with activation envelope")
+            if draft_canon_sha is not None and draft_canon_sha != env_draft_sha:
+                raise ValueError("Persisted TREE2 draft receipt disagrees with activation envelope")
+        if "cplm_tree2_budget_controller" in env and env["cplm_tree2_budget_controller"] is not None:
+            if env.get("tree2_budget_controller") is not None:
+                raise ValueError("Activation envelope contains conflicting dual TREE2 budget keys")
+            env_budget_doc = validate_tree2_budget_controller_receipt(env["cplm_tree2_budget_controller"])
+            env_budget_sha = _sha256_hex(_canonical_bytes(env_budget_doc))
+            if env.get("tree2_budget_sha256") != env_budget_sha:
+                raise ValueError("Persisted activation envelope TREE2 budget canonical SHA-256 mismatch")
+            if "orrery_cplm_tree2_budget_sha256" in meta and meta["orrery_cplm_tree2_budget_sha256"] != env_budget_sha:
+                raise ValueError("Outer orrery_cplm_tree2_budget_sha256 disagrees with activation envelope")
+            if budget_canon_sha is not None and budget_canon_sha != env_budget_sha:
+                raise ValueError("Persisted TREE2 budget receipt disagrees with activation envelope")
+        if "tree2_lazy_pregate" in env and env["tree2_lazy_pregate"] is not None:
+            env_lp_doc = validate_tree2_lazy_pregate_receipt(env["tree2_lazy_pregate"])
+            env_lp_sha = _sha256_hex(_canonical_bytes(env_lp_doc))
+            if env.get("tree2_lazy_pregate_sha256") != env_lp_sha:
+                raise ValueError("Persisted activation envelope TREE2 lazy pregate canonical SHA-256 mismatch")
+            if (
+                "orrery_cplm_tree2_lazy_pregate_sha256" in meta
+                and meta["orrery_cplm_tree2_lazy_pregate_sha256"] != env_lp_sha
+            ):
+                raise ValueError("Outer orrery_cplm_tree2_lazy_pregate_sha256 disagrees with activation envelope")
+            if lazy_pregate_canon_sha is not None and lazy_pregate_canon_sha != env_lp_sha:
+                raise ValueError("Persisted TREE2 lazy pregate receipt disagrees with activation envelope")
+
+    kind = meta.get(COMPANION_KIND_KEY)
+    if kind is not None and kind not in VALID_COMPANION_MODES:
+        raise ValueError(f"Invalid {COMPANION_KIND_KEY}: {kind!r}")
+    if kind == "deployable":
+        raw_vsz = meta.get("orrery_cplm_lex_vocab_size")
+        try:
+            vsz = int(raw_vsz) if isinstance(raw_vsz, str) and raw_vsz.isdigit() else 0
+        except (TypeError, ValueError):
+            vsz = 0
+        if vsz <= 0:
+            raise ValueError(f"Deployable companion requires positive orrery_cplm_lex_vocab_size, got {raw_vsz!r}")
+        if meta.get("orrery_cplm_use_mkn_backoff") != "1":
+            raise ValueError("Deployable companion requires orrery_cplm_use_mkn_backoff='1'")
+        if meta.get("orrery_cplm_use_dirichlet_backoff") == "1":
+            raise ValueError("Deployable companion cannot enable both MKN and Dirichlet backoff")
+        if (
+            "orrery_cplm_lex_score_encoding" in meta
+            and meta["orrery_cplm_lex_score_encoding"] != "mkn_u16_v1"
+        ):
+            raise ValueError(
+                f"Deployable companion score encoding mismatch: {meta['orrery_cplm_lex_score_encoding']!r}"
+            )
+        expected_gate_in = cplm_novel_lex_gate_in_features(
+            use_dirichlet_backoff=meta.get("orrery_cplm_use_dirichlet_backoff") == "1",
+            use_mkn_backoff=meta.get("orrery_cplm_use_mkn_backoff") == "1",
+            use_skip_bigram=meta.get("orrery_cplm_use_skip_bigram") == "1",
+            use_rich_lex_gate=meta.get("orrery_cplm_use_rich_lex_gate") == "1",
+        )
+        if tensors is not None:
+            for req_name in ("cplm_head.novel_lex_gate_proj.weight", "cplm_head.novel_lex_gate_proj.bias"):
+                if req_name not in tensors:
+                    raise ValueError(f"Deployable companion missing required tensor {req_name!r}")
+            w_dt, w_sh, w_raw = tensors["cplm_head.novel_lex_gate_proj.weight"]
+            b_dt, b_sh, b_raw = tensors["cplm_head.novel_lex_gate_proj.bias"]
+            if w_dt != "F32" or w_sh != (1, expected_gate_in):
+                raise ValueError(
+                    f"Deployable novel_lex_gate_proj.weight must be F32 (1, {expected_gate_in}), got {w_dt} {w_sh}"
+                )
+            if b_dt != "F32" or b_sh != (1,):
+                raise ValueError(f"Deployable novel_lex_gate_proj.bias must be F32 (1,), got {b_dt} {b_sh}")
+            if w_raw is not None:
+                if len(w_raw) != _safetensors_tensor_nbytes(w_dt, w_sh) or not bool(
+                    np.all(np.isfinite(np.frombuffer(w_raw, dtype="<f4")))
+                ):
+                    raise ValueError("Deployable novel_lex_gate_proj.weight payload invalid or non-finite")
+            if b_raw is not None:
+                if len(b_raw) != _safetensors_tensor_nbytes(b_dt, b_sh) or not bool(
+                    np.all(np.isfinite(np.frombuffer(b_raw, dtype="<f4")))
+                ):
+                    raise ValueError("Deployable novel_lex_gate_proj.bias payload invalid or non-finite")
+
+
+def _validate_deployable_head_contract(
+    head_tensors: Mapping[str, tuple[str, tuple[int, ...], bytes]] | None,
+    head_metadata: Mapping[str, str] | None,
+    vocab_size: int,
+) -> None:
+    """Validate full deployable serving contract before opening any output file."""
+    if isinstance(vocab_size, (bool, np.bool_)) or type(vocab_size) is not int or vocab_size <= 0:
+        raise ValueError(f"Deployable companion requires positive int vocab_size, got {vocab_size!r}")
+    if not isinstance(head_metadata, Mapping):
+        raise ValueError("Deployable companion requires head_metadata with MKN head flags")
+    if head_metadata.get("orrery_cplm_use_mkn_backoff") != "1":
+        raise ValueError("Deployable companion requires head_metadata['orrery_cplm_use_mkn_backoff'] == '1'")
+    if head_metadata.get("orrery_cplm_use_dirichlet_backoff") == "1":
+        raise ValueError("Deployable companion cannot set orrery_cplm_use_dirichlet_backoff='1' with MKN encoding")
+    if "orrery_cplm_lex_score_encoding" in head_metadata and head_metadata["orrery_cplm_lex_score_encoding"] != "mkn_u16_v1":
+        raise ValueError(
+            f"Deployable companion score encoding mismatch: {head_metadata['orrery_cplm_lex_score_encoding']!r}"
+        )
+    if "orrery_cplm_lex_vocab_size" in head_metadata and str(head_metadata["orrery_cplm_lex_vocab_size"]) != str(vocab_size):
+        raise ValueError(
+            f"Deployable companion head vocab_size {head_metadata['orrery_cplm_lex_vocab_size']!r} != {vocab_size}"
+        )
+    expected_gate_in = cplm_novel_lex_gate_in_features(
+        use_dirichlet_backoff=head_metadata.get("orrery_cplm_use_dirichlet_backoff") == "1",
+        use_mkn_backoff=head_metadata.get("orrery_cplm_use_mkn_backoff") == "1",
+        use_skip_bigram=head_metadata.get("orrery_cplm_use_skip_bigram") == "1",
+        use_rich_lex_gate=head_metadata.get("orrery_cplm_use_rich_lex_gate") == "1",
+    )
+    if not isinstance(head_tensors, Mapping):
+        raise ValueError("Deployable companion requires head_tensors with lexical gate projection tensors")
+    for name, entry in head_tensors.items():
+        if not isinstance(name, str) or not name.startswith("cplm_head."):
+            raise ValueError(f"Deployable head tensor name must start with 'cplm_head.': {name!r}")
+        if not isinstance(entry, tuple) or len(entry) != 3:
+            raise ValueError(f"Invalid head tensor entry for {name!r}")
+        dtype, shape, data = entry
+        if not isinstance(data, (bytes, bytearray)) or len(data) != _safetensors_tensor_nbytes(dtype, shape):
+            raise ValueError(f"Head tensor byte length/shape mismatch for {name!r}")
+        if dtype == "F32":
+            arr = np.frombuffer(data, dtype="<f4")
+            if not bool(np.all(np.isfinite(arr))):
+                raise ValueError(f"Non-finite F32 values in head tensor {name!r}")
+    for req_name in ("cplm_head.novel_lex_gate_proj.weight", "cplm_head.novel_lex_gate_proj.bias"):
+        if req_name not in head_tensors:
+            raise ValueError(f"Deployable companion missing required head tensor {req_name!r}")
+    w_dt, w_sh, _ = head_tensors["cplm_head.novel_lex_gate_proj.weight"]
+    b_dt, b_sh, _ = head_tensors["cplm_head.novel_lex_gate_proj.bias"]
+    if w_dt != "F32" or w_sh != (1, expected_gate_in):
+        raise ValueError(
+            f"Invalid novel_lex_gate_proj.weight dtype/shape: {w_dt} {w_sh}; expected F32 (1, {expected_gate_in})"
+        )
+    if b_dt != "F32" or b_sh != (1,):
+        raise ValueError(f"Invalid novel_lex_gate_proj.bias dtype/shape: {b_dt} {b_sh}")
+
+
+def fit_turnkey_decl(l6_gate, features_10f, cue, top, decl_p_y, *, min_positive=64, **base):
+    """Fit the residual on a separate cue-enriched matrix, without refitting its 10f base."""
+    from orrery.cplm_lexical import build_richgate_12f_decl_features, fit_contextual_richgate_12f_decl
+
+    x = build_richgate_12f_decl_features(features_10f, cue, top)
+    y = np.asarray(decl_p_y, dtype=np.float64)
+    if (
+        type(min_positive) is not int
+        or min_positive < 1
+        or y.shape != (len(x),)
+        or not np.isfinite(y).all()
+        or (y < 0).any()
+        or (y > x[:, 11]).any()
+        or (x[:, 11] > 1).any()
+        or not np.isin(x[:, 10], [0.0, 1.0]).all()
+    ):
+        raise ValueError("invalid declaration observations")
+    sizes = base.get("token_bytes")
+    eligible = np.ones(len(y), dtype=bool) if sizes is None else np.asarray(sizes) > 0
+    if eligible.shape != y.shape or np.count_nonzero(eligible & (x[:, 10] == 1) & (y > 0)) < min_positive:
+        raise ValueError("insufficient positive declaration cue labels")
+    return fit_contextual_richgate_12f_decl(x, decl_p_y=y, l6_gate=l6_gate, **base)
+
+
+def lazy_tree2_codes(arrays, vocab_size=32768):
+    """Precompute the unmasked lexical concentration lookup once per verified OCSR14 archive."""
+    if not 1 <= vocab_size <= 32768:
+        raise ValueError("15-bit Lazy TREE2 requires vocabulary <= 32768")
+    uni, bi = bytearray(vocab_size), {}
+    for group in ("uni", "bi"):
+        prefix = "lex." + group + "."
+        ptr = arrays[prefix + "indptr"]
+        weights = decode_mkn_u16(arrays[prefix + "log2_weights"], group)
+        keys = arrays[prefix + ("keys" if group == "uni" else "cur_keys")]
+        prev = 0
+        for i, cur in enumerate(keys):
+            row = weights[ptr[i] : ptr[i + 1]].tolist()
+            row_sum = sum(row)
+            code = 0 if (not row or row_sum <= 0.0) else (1 + min(9, int(10 * max(row) / row_sum)))
+            if group == "uni":
+                uni[int(cur)] = code
+            else:
+                while arrays[prefix + "prev_offsets"][prev + 1] <= i:
+                    prev += 1
+                bi[(prev << 15) | int(cur)] = code
+    return uni, bi
+
+
+def lazy_tree2_bucket(history, unigram_codes, bigram_codes):
+    """Codes 1..10 are top-share deciles, zero means no lexical row."""
+    last = history[-1]
+    if len(history) == 1:
+        return unigram_codes[last]
+    code = bigram_codes.get((history[-2] << 15) | last, 0)
+    return (11 + code if code else unigram_codes[last]) + (44 if history.count(last) > 1 else 22)
+
+
+def dispatch_lazy_tree2(history, codes, actions, *, issue_root, full_preview):
+    """Return (budget, payload). The preview callback returns its own (budget, payload)."""
+    action = actions[lazy_tree2_bucket(history, *codes)]
+    if action == 0:
+        return 1, None
+    if action == 1:
+        return 2, issue_root(history)
+    if action == 2:
+        return full_preview(history)
+    raise ValueError("invalid lazy action")
+
+
+def _survival_table(table):
+    a = np.asarray(table)
+    if a.shape != (66, 2) or a.dtype != np.dtype("<f4") or not np.isfinite(a).all():
+        raise ValueError("expected finite 66 by 2 little-endian float32")
+    if (a[:, 1] < 0).any() or (a[:, 0] > 1).any() or (a[:, 1] > a[:, 0]).any():
+        raise ValueError("require 0 <= joint <= primary <= 1")
+    return a
+
+
+def fit_lazy_tree2(buckets, primary, child):
+    """Fit survival and joint survival from conditional child probabilities."""
+    idx = np.asarray(buckets)
+    p, c = (np.asarray(x, dtype=np.float64) for x in (primary, child))
+    if (
+        idx.ndim != 1
+        or not len(idx)
+        or idx.dtype.kind not in "iu"
+        or (idx < 0).any()
+        or (idx >= 66).any()
+    ):
+        raise ValueError("invalid bucket indices")
+    if any(
+        x.shape != idx.shape or not np.isfinite(x).all() or (x < 0).any() or (x > 1).any()
+        for x in (p, c)
+    ):
+        raise ValueError("invalid probabilities")
+    idx = idx.astype(np.int64)
+    counts = np.bincount(idx, minlength=66)
+    out = [(np.bincount(idx, weights=y, minlength=66) + 4 * y.mean()) / (counts + 4) for y in (p, p * c)]
+    return _survival_table(np.column_stack(out).astype("<f4"))
+
+
+def lazy_tree2_actions(table, counts, prices_us, root_us, preview_us):
+    """Compile stage one. Byte codes are abstain, primary only and full preview."""
+    a = _survival_table(table).astype(np.float64)
+    n = np.asarray(counts, dtype=np.float64)
+    prices = np.asarray(prices_us, dtype=np.float64)
+    if (
+        n.shape != (66,)
+        or not np.isfinite(n).all()
+        or n.min() < 0
+        or n.sum() <= 0
+        or prices.shape != (4,)
+        or not np.isfinite(prices).all()
+        or prices[0] <= 0
+        or (np.diff(prices) <= 0).any()
+        or not all(math.isfinite(x) and x >= 0 for x in (root_us, preview_us))
+    ):
+        raise ValueError("invalid lazy calibration costs or counts")
+    n = n / n.sum()
+    gain = prices[0]
+    delta = prices[1] - prices[0] + root_us
+    for _ in range(16):
+        use = a[:, 0] * gain > delta
+        gain = (prices[0] + delta * (n @ use)) / (1 + n @ (use * a[:, 0]))
+    return bytes(
+        0 if p * gain <= delta else 2 if j * gain > prices[3] - prices[1] + preview_us else 1
+        for p, j in a
+    )
+
+
+def _embed_lazy(tensors, metadata, tables, counts, declaration):
+    if declaration is None or set(tables) != set(LAZY_NAMES):
+        raise ValueError("lazy needs both temperatures and the paired declaration gate")
+    if any(name in tensors for name in (*LAZY_NAMES.values(), DECL_TENSOR)) or LAZY_KEY in metadata:
+        raise ValueError("reserved lazy field collision")
+    if (
+        not isinstance(counts, (tuple, list))
+        or len(counts) != 66
+        or any(type(n) is not int or not 0 <= n <= 2**31 - 1 for n in counts)
+        or not sum(counts)
+    ):
+        raise ValueError("bad lazy occupancy")
+    raw = base64.b64decode(declaration["payload_b64"], validate=True)
+    if len(raw) != 160 or metadata["orrery_cplm_richgate_10f_f32_sha256"] != _sha256_hex(raw[:112]):
+        raise ValueError("embedded declaration gate and 10f base differ")
+    tensors[DECL_TENSOR] = ("F32", (40,), raw)
+    hashes = {DECL_TENSOR: _sha256_hex(raw)}
+    for temp, name in LAZY_NAMES.items():
+        buf = _survival_table(tables[temp]).tobytes()
+        tensors[name] = ("F32", (66, 2), buf)
+        hashes[name] = _sha256_hex(buf)
+    metadata[LAZY_KEY] = _canonical_bytes(
+        dict(
+            schema="orrery_lazy_tree2_v1",
+            columns=["primary", "joint"],
+            counts=counts,
+            digests=hashes,
+            archive=metadata["orrery_cplm_lex_rans_blob_sha256"],
+            draft=metadata["orrery_cplm_tree2_draft_payload_sha256"],
+        )
+    ).decode()
+
+
+def unpack_lazy_tree2(tensors, metadata):
+    """Use after read_safetensors_no_mmap with trusted expected_sha256 and load_payload=True."""
+    _verify_companion_receipt_metadata(metadata, tensors=tensors)
+    doc = _strict_json_loads(metadata[LAZY_KEY])
+    gate = validate_richgate_12f_decl_receipt(_strict_json_loads(metadata[DECL_META_KEY]))
+    draft = validate_tree2_draft_gate_receipt(_strict_json_loads(metadata[DRAFT_META_KEY]))
+    if (
+        draft["payload_sha256"] != metadata["orrery_cplm_tree2_draft_payload_sha256"]
+        or gate["payload_sha256"] != metadata["orrery_cplm_richgate_12f_decl_f32_sha256"]
+        or _sha256_hex(tensors[ARCHIVE_TENSOR_NAME][2]) != metadata["orrery_cplm_lex_rans_blob_sha256"]
+    ):
+        raise ValueError("lazy companion receipt mismatch")
+    tables = {}
+    for temp, name in LAZY_NAMES.items():
+        dtype, shape, raw = tensors[name]
+        if dtype != "F32" or shape != (66, 2) or raw is None or len(raw) != 528:
+            raise ValueError("invalid survival tensor")
+        tables[temp] = _survival_table(np.frombuffer(raw, "<f4").reshape(66, 2))
+    expected = {}
+    meta = dict(metadata)
+    del meta[LAZY_KEY]
+    _embed_lazy(expected, meta, tables, doc["counts"], gate)
+    if meta[LAZY_KEY] != metadata[LAZY_KEY] or tensors[DECL_TENSOR] != expected[DECL_TENSOR]:
+        raise ValueError("lazy table integrity mismatch")
+    return tables, doc["counts"]
+
+
 def build_turnkey_cplm_companion(
     *,
     output_path: Path | str,
@@ -929,8 +1387,14 @@ def build_turnkey_cplm_companion(
     head_tensors: Mapping[str, tuple[str, tuple[int, ...], bytes]] | None = None,
     head_metadata: Mapping[str, str] | None = None,
     richgate_12f_decl_doc: Mapping[str, Any] | None = None,
+    decl_receipt: Mapping[str, Any] | None = None,
     tree2_budget_doc: Mapping[str, Any] | None = None,
+    budget_receipt: Mapping[str, Any] | None = None,
     tree2_lazy_pregate_doc: Mapping[str, Any] | None = None,
+    lazy_tables: Mapping[str, np.ndarray] | None = None,
+    lazy_counts: Sequence[int] | None = None,
+    companion_mode: str | None = None,
+    require_deployable_head: bool = False,
     write_ocz1_path: Path | str | None = None,
     allowed_root: Path | str | None = None,
     vocab_size: int = 32768,
@@ -938,6 +1402,30 @@ def build_turnkey_cplm_companion(
     top_k: int = 32,
 ) -> dict[str, Any]:
     """Build, verify round-trip (zero mmap), and atomically publish a self-contained `.cplm.safetensors` companion."""
+    if richgate_12f_decl_doc is not None and decl_receipt is not None:
+        raise ValueError("Pass only one of richgate_12f_decl_doc or decl_receipt")
+    if tree2_budget_doc is not None and budget_receipt is not None:
+        raise ValueError("Pass only one of tree2_budget_doc or budget_receipt")
+    if richgate_12f_decl_doc is None and decl_receipt is not None:
+        richgate_12f_decl_doc = decl_receipt
+    if tree2_budget_doc is None and budget_receipt is not None:
+        tree2_budget_doc = budget_receipt
+
+    if companion_mode is not None and companion_mode not in VALID_COMPANION_MODES:
+        raise ValueError(
+            f"Unsupported companion_mode {companion_mode!r}; expected one of {VALID_COMPANION_MODES}"
+        )
+    if require_deployable_head and companion_mode == "archive_only":
+        raise ValueError("Contradictory companion_mode='archive_only' with require_deployable_head=True")
+    effective_mode = "deployable" if (require_deployable_head or companion_mode == "deployable") else "archive_only"
+
+    if effective_mode == "deployable":
+        _validate_deployable_head_contract(head_tensors, head_metadata, vocab_size)
+    if lazy_tables is not None and lazy_counts is None:
+        raise ValueError("lazy_tables require lazy_counts")
+    if lazy_tables is None and lazy_counts is not None:
+        raise ValueError("counts require lazy tables")
+
     tok_sha = _check_sha256_hex(tokenizer_sha256, label="tokenizer_sha256")
     if archive_blob is None:
         blob, arrays, arch_info = build_ocsr14_archive_bytes(
@@ -1031,6 +1519,7 @@ def build_turnkey_cplm_companion(
     tensors[ARCHIVE_TENSOR_NAME] = ("U8", (len(blob),), blob)
     metadata: dict[str, str] = dict(head_metadata or {})
     metadata.update({
+        COMPANION_KIND_KEY: effective_mode,
         "orrery_cplm_lex_format": "rans_v1",
         "orrery_cplm_lex_score_encoding": "mkn_u16_v1",
         "orrery_cplm_lex_vocab_size": str(vocab_size),
@@ -1064,6 +1553,11 @@ def build_turnkey_cplm_companion(
         metadata[DECL_META_KEY] = _canonical_bytes(validated_decl).decode("utf-8")
         metadata["orrery_cplm_richgate_12f_decl_f32_sha256"] = validated_decl["payload_sha256"]
 
+    if lazy_tables is not None:
+        _embed_lazy(tensors, metadata, lazy_tables, lazy_counts, validated_decl)
+    elif lazy_counts is not None:
+        raise ValueError("counts require lazy tables")
+
     parts = serialize_safetensors_parts(tensors, metadata)
     file_hasher = hashlib.sha256()
     for _chunk in parts:
@@ -1095,6 +1589,8 @@ def build_turnkey_cplm_companion(
                 raise ValueError("Staged TREE2 lazy pregate digest mismatch")
             if rd_meta.get("orrery_cplm_tree2_lazy_pregate_sha256") != env_obj["tree2_lazy_pregate_sha256"]:
                 raise ValueError("Outer orrery_cplm_tree2_lazy_pregate_sha256 disagrees with activation envelope")
+        if lazy_tables is not None:
+            unpack_lazy_tree2(rd_tensors, rd_meta)
         return rd_sha, rd_size
 
     (companion_sha, companion_bytes), dest_real = _atomic_write_confined(
@@ -1106,6 +1602,7 @@ def build_turnkey_cplm_companion(
     )
     return {
         "schema": "orrery_cplm_turnkey_result_v1",
+        "companion_kind": effective_mode,
         "output_path": dest_real,
         "companion_sha256": companion_sha,
         "companion_bytes": companion_bytes,
@@ -1335,6 +1832,8 @@ def build_turnkey_from_config(config_path: Path | str, *, allowed_root: Path | s
         richgate_12f_decl_doc=richgate_12f_decl_doc,
         tree2_budget_doc=tree2_budget_doc,
         tree2_lazy_pregate_doc=tree2_lazy_pregate_doc,
+        companion_mode=cfg.get("companion_mode"),
+        require_deployable_head=bool(cfg.get("require_deployable_head", False)),
         write_ocz1_path=cfg.get("delta_output"),
         allowed_root=root,
         vocab_size=vocab_size,

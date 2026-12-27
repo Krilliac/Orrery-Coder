@@ -2452,10 +2452,78 @@ def read_gguf_header(path: Path) -> dict[str, Any]:
     }
 
 
-def main():
+def _read_config_json_bounded(
+    ckpt_dir: Path,
+    *,
+    allowed_root: Path | None = None,
+    max_bytes: int = 1 << 20,
+) -> dict[str, Any]:
+    """Read ``ckpt_dir/config.json`` via confined regular-file no-follow bounded fd read (zero weight shards opened)."""
+    import stat as _stat
+
+    reparse_flag = int(getattr(os, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400))
+    root_real = os.path.realpath(str(allowed_root if allowed_root is not None else ckpt_dir))
+    root_pfx_raw = root_real.rstrip("\\/") + os.sep
+    root_nc = os.path.normcase(root_real)
+    root_pfx = root_nc.rstrip("\\/") + os.sep
+    ckpt_real = os.path.realpath(str(ckpt_dir))
+    ckpt_nc = os.path.normcase(ckpt_real)
+    if (ckpt_real != root_real and not ckpt_real.startswith(root_pfx_raw)) or (
+        ckpt_nc != root_nc and not ckpt_nc.startswith(root_pfx)
+    ):
+        raise ValueError(f"--ckpt resolves outside --allowed-root {root_real}: {ckpt_dir}")
+    cfg_cand = os.path.normpath(os.path.join(ckpt_real, "config.json"))
+    if not cfg_cand.startswith(root_pfx_raw) or not os.path.normcase(cfg_cand).startswith(root_pfx):
+        raise ValueError(f"config.json escapes allowed root {root_real}: {cfg_cand}")
+    if os.path.lexists(cfg_cand):
+        st_cand = os.lstat(cfg_cand)
+        if _stat.S_ISLNK(st_cand.st_mode) or (int(getattr(st_cand, "st_file_attributes", 0) or 0) & reparse_flag):
+            raise ValueError(f"Refusing symlink/reparse config.json: {cfg_cand}")
+    cfg_real = os.path.realpath(cfg_cand)
+    if (
+        not cfg_real.startswith(root_pfx_raw)
+        or not os.path.normcase(cfg_real).startswith(root_pfx)
+        or os.path.normcase(os.path.dirname(cfg_real)) != ckpt_nc
+    ):
+        raise ValueError(f"config.json escapes checkpoint directory {ckpt_real}: {cfg_real}")
+    if not os.path.lexists(cfg_real):
+        raise FileNotFoundError(f"Missing config.json in {ckpt_real}")
+    st_l = os.lstat(cfg_real)
+    if _stat.S_ISLNK(st_l.st_mode) or (int(getattr(st_l, "st_file_attributes", 0) or 0) & reparse_flag):
+        raise ValueError(f"Refusing symlink/reparse config.json: {cfg_real}")
+    if not _stat.S_ISREG(st_l.st_mode):
+        raise ValueError(f"config.json must be a regular file: {cfg_real}")
+    if int(st_l.st_size) > max_bytes:
+        raise ValueError(f"config.json ({st_l.st_size} bytes) exceeds cap ({max_bytes})")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(cfg_real, flags)
+    try:
+        st_f = os.fstat(fd)
+        if not _stat.S_ISREG(st_f.st_mode) or (st_f.st_dev, st_f.st_ino, st_f.st_size) != (
+            st_l.st_dev, st_l.st_ino, st_l.st_size
+        ):
+            raise ValueError(f"config.json changed during open: {cfg_real}")
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            raw = fh.read(max_bytes + 1)
+        if len(raw) > max_bytes or len(raw) != int(st_f.st_size):
+            raise ValueError(f"config.json changed or exceeded cap during read: {cfg_real}")
+    finally:
+        os.close(fd)
+    cfg = json.loads(raw.decode("utf-8"))
+    if not isinstance(cfg, dict):
+        raise ValueError("config.json must contain a JSON object")
+    return cfg
+
+
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ckpt", type=Path, required=True, help="Input Orrery HF checkpoint directory")
-    parser.add_argument("--out", type=Path, required=True, help="Output .gguf file path")
+    parser.add_argument("--out", type=Path, default=None, help="Output .gguf file path (required unless --preflight-config)")
+    parser.add_argument(
+        "--preflight-config",
+        action="store_true",
+        help="Validate config.json exportability via validate_gguf_exportable without opening weights or output files.",
+    )
     parser.add_argument("--outtype", choices=["f32", "f16", "bf16"], default="bf16", help="Unquantized tensor dtype")
     parser.add_argument("--name", type=str, default=None, help="Optional general.name metadata override")
     parser.add_argument(
@@ -2538,7 +2606,43 @@ def main():
         default=None,
         help="Optional confinement root for --richgate-receipt / --tree2-draft-receipt / --tree2-budget-receipt / turnkey (defaults to --ckpt when omitted).",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+
+    if args.preflight_config:
+        try:
+            cfg = _read_config_json_bounded(args.ckpt, allowed_root=args.allowed_root)
+            if cfg.get("model_type") != "orrery":
+                raise ValueError(f"Expected model_type='orrery', got {cfg.get('model_type')!r}")
+            softcap = validate_gguf_exportable(
+                cfg,
+                allow_softcap_drop=args.allow_softcap_drop,
+                allow_attn_value_residual=True,
+                allow_per_head_value_residual=args.allow_per_head_value_residual,
+                allow_cplm_sidecar=True,
+            )
+            preflight = {
+                "schema": "orrery_gguf_export_preflight_v1",
+                "exportable": True,
+                "config_softcap": float(softcap),
+                "effective_softcap": 0.0 if args.allow_softcap_drop else float(softcap),
+                "allow_softcap_drop": bool(args.allow_softcap_drop),
+                "allow_per_head_value_residual": bool(args.allow_per_head_value_residual),
+            }
+            print(json.dumps(preflight, indent=2))
+            return 0
+        except (ValueError, OSError, json.JSONDecodeError) as exc:
+            err_doc = {
+                "schema": "orrery_gguf_export_preflight_v1",
+                "exportable": False,
+                "error": str(exc),
+                "allow_softcap_drop": bool(args.allow_softcap_drop),
+                "allow_per_head_value_residual": bool(args.allow_per_head_value_residual),
+            }
+            print(json.dumps(err_doc, indent=2))
+            return 2
+
+    if args.out is None:
+        parser.error("--out is required unless --preflight-config is set")
 
     if args.build_turnkey_cplm_companion is not None:
         from orrery.cplm_turnkey import build_turnkey_from_config
@@ -2548,7 +2652,7 @@ def main():
             allowed_root=args.allowed_root,
         )
         print(json.dumps(turnkey_info, indent=2))
-        return
+        return 0
 
     info = export_orrery_to_gguf(
         args.ckpt,
@@ -2572,7 +2676,8 @@ def main():
         allowed_root=args.allowed_root,
     )
     print(json.dumps(info, indent=2))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

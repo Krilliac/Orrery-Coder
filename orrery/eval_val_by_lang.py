@@ -178,16 +178,23 @@ def preflight_language_coverage(
         carry.clear()
         return _record_languages(document_languages(buf_t, doc_start_id, decode))
 
+    from itertools import islice
+
     for seg in token_segments:
         if truncated_tokens or truncated_docs:
             break
+        remaining_tok = max_tokens - tokens_seen
+        take = remaining_tok + 1
         if isinstance(seg, torch.Tensor):
-            raw_list = seg.detach().cpu().reshape(-1).to(torch.int64).tolist()
+            flat = seg.detach().reshape(-1)
+            raw_list = [int(x) for x in flat[:take].cpu().to(torch.int64).tolist()]
+        elif hasattr(seg, "shape") and hasattr(seg, "__getitem__") and hasattr(seg, "tolist"):
+            seq_obj = seg if len(seg.shape) <= 1 or not hasattr(seg, "reshape") else seg.reshape(-1)
+            raw_list = [int(x) for x in seq_obj[:take].tolist()]
         else:
-            raw_list = [int(x) for x in seg]
+            raw_list = [int(x) for x in islice(seg, take)]
         if not raw_list:
             continue
-        remaining_tok = max_tokens - tokens_seen
         if len(raw_list) > remaining_tok:
             raw_list = raw_list[:remaining_tok]
             truncated_tokens = True

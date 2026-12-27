@@ -240,39 +240,73 @@ def partner_stats(removed: Iterable[tuple[Any, int]], index_sigs: np.ndarray, ha
     }
 
 
-def iter_line_rule(raw_path: Path, threshold: float = LINE_RULE_THRESHOLD) -> Iterator[tuple[str, int, bool]]:
-    """Replays the split builder's line rule (``build_multilang_shards.split_language``, same helpers, file order) over
-    a raw language file and yields (text, utf-8 bytes, removed) for every document that reaches the rule."""
+def _iter_line_rule_stream(fh: Any, threshold: float = LINE_RULE_THRESHOLD) -> Iterator[tuple[str, int, bool]]:
+    """Replay the split builder's line rule over an already-open binary JSONL stream."""
     import hashlib as _h
     from build_multilang_shards import _HashSet64, _MALWARE_RE, _line_hash, strip_metadata_line  # noqa: PLC0415
     from build_pretrain_corpus import substantive_lines  # noqa: PLC0415
+
     seen = _HashSet64()
     seen_trivial: set[bytes] = set()
-    with raw_path.open("rb") as f:
-        for raw in f:
-            raw = raw.strip()
-            if not raw:
-                continue
-            row = json.loads(raw)
-            text, _stripped = strip_metadata_line(row.get("text") or "")
-            try:
-                nbytes = len(text.encode("utf-8"))
-            except UnicodeEncodeError:
-                continue
-            if not text.strip() or _MALWARE_RE.search(text):
-                continue
-            hs = [_line_hash(ln) for ln in substantive_lines(text)]
-            if hs:
-                is_dup = sum(1 for h in hs if h in seen) / len(hs) >= threshold
+    for raw in fh:
+        raw = raw.strip()
+        if not raw:
+            continue
+        row = json.loads(raw)
+        text, _stripped = strip_metadata_line(row.get("text") or "")
+        try:
+            nbytes = len(text.encode("utf-8"))
+        except UnicodeEncodeError:
+            continue
+        if not text.strip() or _MALWARE_RE.search(text):
+            continue
+        hs = [_line_hash(ln) for ln in substantive_lines(text)]
+        if hs:
+            is_dup = sum(1 for h in hs if h in seen) / len(hs) >= threshold
+        else:
+            digest = _h.blake2b(text.encode("utf-8"), digest_size=16).digest()
+            is_dup = digest in seen_trivial
+            seen_trivial.add(digest)
+        if is_dup:
+            yield text, nbytes, True
+            continue
+        seen.update(hs)
+        yield text, nbytes, False
+
+
+class _HashingBoundedLineReader:
+    """Single-pass binary line reader that updates SHA-256 and enforces ``max_bytes`` on actual bytes read."""
+
+    def __init__(self, fh: Any, sha: Any, *, max_bytes: Optional[int], label: str) -> None:
+        self._fh = fh
+        self._sha = sha
+        self._max_bytes = max_bytes
+        self._label = label
+        self.bytes_read = 0
+
+    def __iter__(self) -> Iterator[bytes]:
+        while True:
+            if self._max_bytes is not None:
+                remaining = self._max_bytes - self.bytes_read
+                if remaining < 0:
+                    raise AuditError(f"{self._label} exceeded cap ({self._max_bytes}) during read")
+                chunk = self._fh.readline(remaining + 1)
             else:
-                digest = _h.blake2b(text.encode("utf-8"), digest_size=16).digest()
-                is_dup = digest in seen_trivial
-                seen_trivial.add(digest)
-            if is_dup:
-                yield text, nbytes, True
-                continue
-            seen.update(hs)
-            yield text, nbytes, False
+                chunk = self._fh.readline()
+            if not chunk:
+                break
+            self.bytes_read += len(chunk)
+            if self._max_bytes is not None and self.bytes_read > self._max_bytes:
+                raise AuditError(f"{self._label} exceeded cap ({self._max_bytes}) during read")
+            self._sha.update(chunk)
+            yield chunk
+
+
+def iter_line_rule(raw_path: Path, threshold: float = LINE_RULE_THRESHOLD) -> Iterator[tuple[str, int, bool]]:
+    """Replays the split builder's line rule (``build_multilang_shards.split_language``, same helpers, file order) over
+    a raw language file and yields (text, utf-8 bytes, removed) for every document that reaches the rule."""
+    with raw_path.open("rb") as f:
+        yield from _iter_line_rule_stream(f, threshold)
 
 
 def iter_line_rule_removals(raw_path: Path, threshold: float = LINE_RULE_THRESHOLD) -> Iterator[tuple[str, int]]:
@@ -358,6 +392,8 @@ def count_line_rule_removals(
     if max_bytes is not None and file_size > max_bytes:
         raise AuditError(f"raw file {p} ({file_size} bytes) exceeds cap ({max_bytes})")
     sha = _h.sha256()
+    removed_docs = 0
+    removed_bytes = 0
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(p_real, flags)
     try:
@@ -366,20 +402,23 @@ def count_line_rule_removals(
             st_l.st_dev, st_l.st_ino, st_l.st_size
         ):
             raise ValueError(f"raw file changed during open: {p}")
+        if max_bytes is not None and int(st_f.st_size) > max_bytes:
+            raise AuditError(f"raw file {p} ({st_f.st_size} bytes) exceeds cap ({max_bytes})")
         with os.fdopen(fd, "rb", closefd=False) as fh:
-            while True:
-                chunk = fh.read(65536)
-                if not chunk:
-                    break
-                sha.update(chunk)
+            reader = _HashingBoundedLineReader(fh, sha, max_bytes=max_bytes, label=f"raw file {p}")
+            for text, nbytes, removed in _iter_line_rule_stream(reader, threshold):
+                if removed:
+                    removed_docs += 1
+                    removed_bytes += int(nbytes)
+                del text
+        st_end = os.fstat(fd)
+        if (st_end.st_dev, st_end.st_ino, st_end.st_size) != (
+            st_f.st_dev, st_f.st_ino, st_f.st_size
+        ) or reader.bytes_read != int(st_f.st_size):
+            raise AuditError(f"raw file changed during single-pass read: {p}")
+        file_size = reader.bytes_read
     finally:
         os.close(fd)
-    removed_docs = 0
-    removed_bytes = 0
-    for text, nbytes in iter_line_rule_removals(Path(p_real), threshold):
-        removed_docs += 1
-        removed_bytes += int(nbytes)
-        del text
     return {
         "removed_docs": removed_docs,
         "removed_bytes": removed_bytes,
@@ -619,6 +658,143 @@ def audit_language(task: dict[str, Any]) -> dict[str, Any]:
     return {"lang": lang, "result": r, "errors": errors, "seconds": seconds, "peak": peak, "line": line}
 
 
+def _resolve_and_check_output_path(
+    out_dir: str | Path,
+    stem: str,
+    suffix: str,
+    *,
+    allowed_root: str | Path | None = None,
+) -> tuple[str, str]:
+    """Confine report destination beneath ``out_dir`` (and optional ``allowed_root``) and reject symlink/reparse paths."""
+    import stat as _stat
+
+    raw_out = os.path.abspath(str(out_dir))
+    out_root_real = os.path.realpath(raw_out)
+    ar_real = os.path.realpath(str(allowed_root)) if allowed_root else out_root_real
+    ar_pfx = ar_real.rstrip("\\/") + os.sep
+    ar_nc = os.path.normcase(ar_real)
+    ar_pfx_nc = ar_nc.rstrip("\\/") + os.sep
+    if (raw_out != ar_real and not raw_out.startswith(ar_pfx)) or (
+        os.path.normcase(raw_out) != ar_nc and not os.path.normcase(raw_out).startswith(ar_pfx_nc)
+    ):
+        raise ValueError(f"--out resolves outside --allowed-root {ar_real}: {out_dir}")
+    if (out_root_real != ar_real and not out_root_real.startswith(ar_pfx)) or (
+        os.path.normcase(out_root_real) != ar_nc and not os.path.normcase(out_root_real).startswith(ar_pfx_nc)
+    ):
+        raise ValueError(f"--out resolves outside --allowed-root {ar_real}: {out_dir}")
+    if os.path.lexists(raw_out):
+        st_dir = os.lstat(raw_out)
+        if _stat.S_ISLNK(st_dir.st_mode) or (int(getattr(st_dir, "st_file_attributes", 0) or 0) & _REPARSE_FLAG):
+            raise ValueError(f"Refusing symlink/reparse --out directory: {out_dir}")
+    if os.path.lexists(out_root_real):
+        st_dir_real = os.lstat(out_root_real)
+        if _stat.S_ISLNK(st_dir_real.st_mode) or (int(getattr(st_dir_real, "st_file_attributes", 0) or 0) & _REPARSE_FLAG):
+            raise ValueError(f"Refusing symlink/reparse --out directory: {out_root_real}")
+
+    out_root_pfx = out_root_real.rstrip("\\/") + os.sep
+    out_root_pfx_nc = os.path.normcase(out_root_real).rstrip("\\/") + os.sep
+    cand = os.path.normpath(os.path.join(out_root_real, f"{stem}{suffix}"))
+    if (
+        not cand.startswith(out_root_pfx)
+        or not cand.startswith(ar_pfx)
+        or not os.path.normcase(cand).startswith(out_root_pfx_nc)
+        or not os.path.normcase(cand).startswith(ar_pfx_nc)
+    ):
+        raise ValueError(f"Output report resolves outside {ar_real}: {stem}{suffix}")
+    if os.path.lexists(cand):
+        st_c = os.lstat(cand)
+        if _stat.S_ISLNK(st_c.st_mode) or (int(getattr(st_c, "st_file_attributes", 0) or 0) & _REPARSE_FLAG):
+            raise ValueError(f"Refusing symlink/reparse output report path: {cand}")
+        if not _stat.S_ISREG(st_c.st_mode):
+            raise ValueError(f"Output report path must be a regular file: {cand}")
+    out_file_real = os.path.realpath(cand)
+    if (
+        not out_file_real.startswith(out_root_pfx)
+        or not out_file_real.startswith(ar_pfx)
+        or not os.path.normcase(out_file_real).startswith(out_root_pfx_nc)
+        or not os.path.normcase(out_file_real).startswith(ar_pfx_nc)
+    ):
+        raise ValueError(f"Output report resolves outside {ar_real}: {stem}{suffix}")
+    if os.path.lexists(out_file_real):
+        st_o = os.lstat(out_file_real)
+        if _stat.S_ISLNK(st_o.st_mode) or (int(getattr(st_o, "st_file_attributes", 0) or 0) & _REPARSE_FLAG):
+            raise ValueError(f"Refusing symlink/reparse output report path: {out_file_real}")
+        if not _stat.S_ISREG(st_o.st_mode):
+            raise ValueError(f"Output report path must be a regular file: {out_file_real}")
+    return out_root_real, out_file_real
+
+
+def _write_report_atomic(
+    out_root: str | Path,
+    out_file: str | Path,
+    text: str,
+    *,
+    allowed_root: str | Path | None = None,
+) -> None:
+    import stat as _stat
+    import tempfile as _tf
+
+    out_root_real = os.path.realpath(str(out_root))
+    ar_real = os.path.realpath(str(allowed_root)) if allowed_root else out_root_real
+    ar_pfx = ar_real.rstrip("\\/") + os.sep
+    ar_nc = os.path.normcase(ar_real)
+    ar_pfx_nc = ar_nc.rstrip("\\/") + os.sep
+    if (out_root_real != ar_real and not out_root_real.startswith(ar_pfx)) or (
+        os.path.normcase(out_root_real) != ar_nc and not os.path.normcase(out_root_real).startswith(ar_pfx_nc)
+    ):
+        raise ValueError(f"Refusing write outside allowed root {ar_real}: {out_root_real}")
+    out_root_pfx = out_root_real.rstrip("\\/") + os.sep
+    out_root_pfx_nc = os.path.normcase(out_root_real).rstrip("\\/") + os.sep
+    out_file_real = os.path.realpath(str(out_file))
+    if (
+        not out_file_real.startswith(out_root_pfx)
+        or not out_file_real.startswith(ar_pfx)
+        or not os.path.normcase(out_file_real).startswith(out_root_pfx_nc)
+        or not os.path.normcase(out_file_real).startswith(ar_pfx_nc)
+    ):
+        raise ValueError(f"Refusing write outside output root {out_root_real}: {out_file_real}")
+    if os.path.lexists(out_root_real):
+        st_d = os.lstat(out_root_real)
+        if _stat.S_ISLNK(st_d.st_mode) or (int(getattr(st_d, "st_file_attributes", 0) or 0) & _REPARSE_FLAG):
+            raise ValueError(f"Refusing symlink/reparse output directory: {out_root_real}")
+    if os.path.lexists(out_file_real):
+        st_f = os.lstat(out_file_real)
+        if _stat.S_ISLNK(st_f.st_mode) or (int(getattr(st_f, "st_file_attributes", 0) or 0) & _REPARSE_FLAG):
+            raise ValueError(f"Refusing symlink/reparse output report path: {out_file_real}")
+        if not _stat.S_ISREG(st_f.st_mode):
+            raise ValueError(f"Output report path must be a regular file: {out_file_real}")
+    os.makedirs(out_root_real, exist_ok=True)
+    validated_tmp_real: Optional[str] = None
+    fd = -1
+    try:
+        fd, tmp_path = _tf.mkstemp(prefix=".audit_rpt_", suffix=".tmp", dir=out_root_real)
+        tmp_real = os.path.realpath(tmp_path)
+        if (
+            not tmp_real.startswith(out_root_pfx)
+            or not tmp_real.startswith(ar_pfx)
+            or not os.path.normcase(tmp_real).startswith(out_root_pfx_nc)
+            or not os.path.normcase(tmp_real).startswith(ar_pfx_nc)
+        ):
+            raise ValueError(f"Temp report escaped output directory: {tmp_real}")
+        validated_tmp_real = tmp_real
+        fd_to_wrap = fd
+        with os.fdopen(fd_to_wrap, "w", encoding="utf-8", newline="\n") as fh:
+            fd = -1
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(validated_tmp_real, out_file_real)
+        validated_tmp_real = None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if validated_tmp_real is not None and os.path.exists(validated_tmp_real):
+            try:
+                os.unlink(validated_tmp_real)
+            except OSError:
+                pass
+
+
 def run(args: argparse.Namespace) -> dict[str, Any]:
     t0 = time.time()
     gen = find_generation(Path(args.split_dir))
@@ -655,8 +831,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     results = [o["result"] for o in outs if o["result"] is not None]
     errors = [e for o in outs for e in o["errors"]]
     no_b = [r["lang"] for r in results if not (r.get("removals") and r["removals"]["removed_docs"])]
+    split_label = str(gen) if bool(getattr(args, "include_raw_paths", False)) else (gen.name or "split")
     report = {
-        "mode": "sample" if sampled else "full", "split_dir": str(gen), "sample_rate": args.sample_rate,
+        "mode": "sample" if sampled else "full", "split_dir": split_label, "sample_rate": args.sample_rate,
         "threshold": args.threshold, "full_read_langs": sorted(removal_langs & set(langs)) if sampled else langs,
         "removal_langs": sorted(removal_langs & set(langs)), "langs_without_removal_data": no_b, "workers": args.workers,
         "languages": results, "decisions": decide(results, repeats, sampled), "errors": errors,
@@ -694,6 +871,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--line-rule-threshold", type=float, default=LINE_RULE_THRESHOLD)
     ap.add_argument("--max-files", type=int, default=256)
     ap.add_argument("--max-bytes", type=int, default=512 * 1024 * 1024)
+    ap.add_argument(
+        "--include-raw-paths",
+        action="store_true",
+        help="Opt-in local debug flag to emit raw absolute split_dir in reports (default: sanitized basename).",
+    )
     args = ap.parse_args(argv)
     if args.removal_counts_only:
         if not args.manifest and not args.raw_dir:
@@ -702,32 +884,12 @@ def main(argv: Optional[list[str]] = None) -> int:
             ap.error("--out is required")
         if args.max_files < 1 or args.max_bytes < 1:
             ap.error("--max-files and --max-bytes must be >= 1")
-        report = run_removal_counts_only(args)
         stem = _validate_safe_segment(args.tag or "report-removal-counts", label="--tag")
-        import stat as _stat
-
-        out_root_real = os.path.realpath(str(args.out))
-        ar_real = os.path.realpath(str(args.allowed_root) if args.allowed_root else out_root_real)
-        ar_pfx = ar_real if ar_real.endswith(os.sep) else (ar_real + os.sep)
-        if (out_root_real != ar_real and not out_root_real.startswith(ar_pfx)) or (
-            os.path.normcase(out_root_real) != os.path.normcase(ar_real)
-            and not os.path.normcase(out_root_real).startswith(os.path.normcase(ar_pfx))
-        ):
-            raise ValueError(f"--out resolves outside --allowed-root {ar_real}: {args.out}")
-        out_root_pfx = out_root_real if out_root_real.endswith(os.sep) else (out_root_real + os.sep)
-        out_file_real = os.path.realpath(os.path.join(out_root_real, f"{stem}.json"))
-        if (
-            not out_file_real.startswith(ar_pfx)
-            or not out_file_real.startswith(out_root_pfx)
-            or not os.path.normcase(out_file_real).startswith(os.path.normcase(ar_pfx))
-        ):
-            raise ValueError(f"Output report resolves outside {ar_real}: {stem}")
-        if os.path.lexists(out_file_real):
-            st_o = os.lstat(out_file_real)
-            if _stat.S_ISLNK(st_o.st_mode) or (int(getattr(st_o, "st_file_attributes", 0) or 0) & _REPARSE_FLAG):
-                raise ValueError(f"Refusing symlink/reparse output report path: {out_file_real}")
-        os.makedirs(out_root_real, exist_ok=True)
-        Path(out_file_real).write_text(json.dumps(report, indent=2, sort_keys=True), encoding="utf-8")
+        out_root_real, out_file_real = _resolve_and_check_output_path(
+            args.out, stem, ".json", allowed_root=args.allowed_root
+        )
+        report = run_removal_counts_only(args)
+        _write_report_atomic(out_root_real, out_file_real, json.dumps(report, indent=2, sort_keys=True), allowed_root=args.allowed_root)
         print(json.dumps(report, indent=2, sort_keys=True))
         return 0
     for flag, val in (("--split-dir", args.split_dir), ("--raw-dir", args.raw_dir),
@@ -738,12 +900,17 @@ def main(argv: Optional[list[str]] = None) -> int:
         ap.error("--workers must be >= 1")
     if not 0.0 < args.sample_rate <= 1.0:
         ap.error("--sample-rate must be in (0, 1]")
+    default_stem = "report-sample" if args.sample_rate < 1.0 else "report-full"
+    stem = _validate_safe_segment(args.tag or default_stem, label="--tag")
+    out_root_real, json_file_real = _resolve_and_check_output_path(
+        args.out, stem, ".json", allowed_root=args.allowed_root
+    )
+    _, md_file_real = _resolve_and_check_output_path(
+        args.out, stem, ".md", allowed_root=args.allowed_root
+    )
     report = run(args)
-    out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
-    stem = args.tag or f"report-{report['mode']}"
-    (out / f"{stem}.json").write_text(json.dumps(report, indent=2, sort_keys=True), encoding="utf-8")
-    (out / f"{stem}.md").write_text(render_markdown(report), encoding="utf-8")
+    _write_report_atomic(out_root_real, json_file_real, json.dumps(report, indent=2, sort_keys=True), allowed_root=args.allowed_root)
+    _write_report_atomic(out_root_real, md_file_real, render_markdown(report), allowed_root=args.allowed_root)
     print(render_markdown(report))
     return 2 if report["errors"] else 0
 

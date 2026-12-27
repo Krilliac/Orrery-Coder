@@ -2197,9 +2197,113 @@ def invalidate_ocp_fp8_weight_scale_cache(model: nn.Module) -> int:
 
 
 @torch.no_grad()
-def refresh_ocp_fp8_weight_scales(model: nn.Module, *, force: bool = False) -> int:
+def _verify_ocp_fp8_module_weight_scale(mod: nn.Module) -> tuple[bool, bool]:
+    """Check finite `(scale, inv_scale)` consistency on one initialized tensorwise/rowwise ``OrreryFP8Linear``.
+
+    Non-mutating on live training buffers and cache state: snapshots existing buffers & cache fields before
+    calling ``mod.compute_or_get_weight_scale(return_inv=True)`` and restores them in ``finally`` so a stale,
+    missing, meta, or wrong-shape cached scale is reported as a mismatch instead of being silently overwritten.
+    Returns ``(checked, ok)``. Skips meta tensors, empty weights, and unsupported scale recipes.
+    """
+    if not getattr(mod, "_is_orrery_ocp_fp8_linear", False):
+        return False, True
+    if getattr(mod, "_fp8_recipe", None) not in ("tensorwise", "rowwise"):
+        return False, True
+    w = getattr(mod, "weight", None)
+    if w is None or w.device.type == "meta" or w.numel() == 0:
+        return False, True
+
+    use_cache = bool(getattr(mod, "cache_weight_scales", False))
+    old_cache_fp8_weights = bool(getattr(mod, "cache_fp8_weights", False))
+    cache = mod._weight_scale_cache
+    old_sw_raw = mod._buffers.get("_fp8_sw_buf")
+    old_inv_raw = mod._buffers.get("_fp8_inv_sw_buf")
+    old_wq_raw = mod._buffers.get("_fp8_wq_buf")
+    old_wtq_raw = mod._buffers.get("_fp8_wtq_buf")
+    old_sw_snap = old_sw_raw.detach().clone() if (old_sw_raw is not None and not old_sw_raw.is_meta) else old_sw_raw
+    old_inv_snap = old_inv_raw.detach().clone() if (old_inv_raw is not None and not old_inv_raw.is_meta) else old_inv_raw
+    prev_state = (
+        cache.weight_generation,
+        cache.hits,
+        cache.misses,
+        cache.invalidations,
+        cache.cached_sw,
+        cache.cached_inv_sw,
+        cache.cached_key,
+    )
+    try:
+        mod.cache_fp8_weights = False
+        fresh_sw, fresh_inv = mod.compute_or_get_weight_scale(return_inv=True)
+    finally:
+        mod.cache_fp8_weights = old_cache_fp8_weights
+        (
+            cache.weight_generation,
+            cache.hits,
+            cache.misses,
+            cache.invalidations,
+            cache.cached_sw,
+            cache.cached_inv_sw,
+            cache.cached_key,
+        ) = prev_state
+        if old_sw_raw is not None and not old_sw_raw.is_meta and old_sw_snap is not None:
+            old_sw_raw.copy_(old_sw_snap)
+        mod._buffers["_fp8_sw_buf"] = old_sw_raw
+        if old_inv_raw is not None and not old_inv_raw.is_meta and old_inv_snap is not None:
+            old_inv_raw.copy_(old_inv_snap)
+        mod._buffers["_fp8_inv_sw_buf"] = old_inv_raw
+        mod._buffers["_fp8_wq_buf"] = old_wq_raw
+        mod._buffers["_fp8_wtq_buf"] = old_wtq_raw
+
+    fresh_sw_f32 = fresh_sw.float()
+    fresh_inv_f32 = fresh_inv.float()
+    ok = bool(
+        torch.isfinite(fresh_sw_f32).all()
+        and torch.isfinite(fresh_inv_f32).all()
+        and bool((fresh_sw_f32 > 0).all())
+        and bool((fresh_inv_f32 > 0).all())
+        and fresh_sw_f32.shape == fresh_inv_f32.shape
+        and torch.allclose(
+            fresh_sw_f32 * fresh_inv_f32,
+            torch.ones_like(fresh_sw_f32),
+            rtol=1e-3,
+            atol=1e-5,
+        )
+    )
+    if ok and use_cache:
+        if (
+            old_sw_snap is None
+            or old_inv_snap is None
+            or old_sw_snap.is_meta
+            or old_inv_snap.is_meta
+            or tuple(old_sw_snap.shape) != tuple(fresh_sw_f32.shape)
+            or tuple(old_inv_snap.shape) != tuple(fresh_inv_f32.shape)
+        ):
+            ok = False
+        else:
+            old_sw_f32 = old_sw_snap.float()
+            old_inv_f32 = old_inv_snap.float()
+            ok = bool(
+                torch.isfinite(old_sw_f32).all()
+                and torch.isfinite(old_inv_f32).all()
+                and torch.allclose(old_sw_f32, fresh_sw_f32, rtol=1e-4, atol=1e-6)
+                and torch.allclose(old_inv_f32, fresh_inv_f32, rtol=1e-4, atol=1e-6)
+            )
+    mod._last_scale_check_checked = True
+    mod._last_scale_check_ok = ok
+    return True, ok
+
+
+@torch.no_grad()
+def refresh_ocp_fp8_weight_scales(
+    model: nn.Module,
+    *,
+    force: bool = False,
+    verify_weight_scales: bool = False,
+) -> int:
     """Eagerly compute and update fixed-shape non-persistent FP8 scale/weight cache buffers outside compiled blocks."""
     count = 0
+    checked_total = 0
+    mismatch_total = 0
     for mod in model.modules():
         if getattr(mod, "_is_orrery_ocp_fp8_linear", False) and mod.fp8_enabled:
             updated = False
@@ -2211,19 +2315,44 @@ def refresh_ocp_fp8_weight_scales(model: nn.Module, *, force: bool = False) -> i
             if getattr(mod, "cache_fp8_weights", False):
                 if mod.refresh_fp8_weight_cache(force=force):
                     updated = True
+            if verify_weight_scales:
+                checked, ok = _verify_ocp_fp8_module_weight_scale(mod)
+                if checked:
+                    checked_total += 1
+                    if not ok:
+                        mismatch_total += 1
             if updated:
                 count += 1
+    if verify_weight_scales:
+        model._last_refresh_scale_checked = checked_total
+        model._last_refresh_scale_mismatches = mismatch_total
     return count
 
 
-def get_ocp_fp8_weight_scale_cache_stats(model: nn.Module) -> dict[str, int]:
-    """Return aggregate ``{"hits", "misses", "invalidations", "modules"}`` across ``OrreryFP8Linear`` layers."""
+def get_ocp_fp8_weight_scale_cache_stats(
+    model: nn.Module,
+    *,
+    verify_weight_scales: bool = False,
+) -> dict[str, int]:
+    """Return aggregate cache stats (and optional opt-in scale consistency counts) across ``OrreryFP8Linear`` layers."""
     hits = 0
     misses = 0
     invalidations = 0
     modules = 0
+    scale_checked_layers = 0
+    scale_mismatch_layers = 0
     for mod in model.modules():
         if getattr(mod, "_is_orrery_ocp_fp8_linear", False):
+            if verify_weight_scales and mod.fp8_enabled:
+                checked, ok = _verify_ocp_fp8_module_weight_scale(mod)
+                if checked:
+                    scale_checked_layers += 1
+                    if not ok:
+                        scale_mismatch_layers += 1
+            elif getattr(mod, "_last_scale_check_checked", False):
+                scale_checked_layers += 1
+                if not getattr(mod, "_last_scale_check_ok", True):
+                    scale_mismatch_layers += 1
             cache = mod._weight_scale_cache
             hits += int(cache.hits)
             misses += int(cache.misses)
@@ -2234,6 +2363,8 @@ def get_ocp_fp8_weight_scale_cache_stats(model: nn.Module) -> dict[str, int]:
         "misses": misses,
         "invalidations": invalidations,
         "modules": modules,
+        "scale_checked_layers": scale_checked_layers,
+        "scale_mismatch_layers": scale_mismatch_layers,
     }
 
 

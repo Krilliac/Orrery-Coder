@@ -5910,6 +5910,33 @@ def fit_tree2_budget_controller(
     return validate_tree2_budget_controller_receipt(doc)
 
 
+def _require_finite_feature_vec(vec: Sequence[float], expected_len: int, *, label: str) -> np.ndarray:
+    """Validate exact length and finite non-bool float64 values for a TREE2 budget feature vector."""
+    if isinstance(vec, (str, bytes, bytearray, Mapping)):
+        raise ValueError(f"{label} must be a 1-D sequence of {expected_len} finite numbers, got {type(vec).__name__}")
+    try:
+        arr_obj = np.asarray(vec)
+    except Exception as exc:
+        raise ValueError(f"{label} could not be converted to a numeric vector: {exc}") from exc
+    if arr_obj.ndim != 1 or arr_obj.shape != (expected_len,):
+        raise ValueError(f"{label} must have exact shape ({expected_len},), got {arr_obj.shape}")
+    if arr_obj.dtype == np.dtype("bool"):
+        raise ValueError(f"{label} must not contain boolean values")
+    out = np.empty(expected_len, dtype=np.float64)
+    for i in range(expected_len):
+        val = vec[i] if isinstance(vec, Sequence) else arr_obj[i].item()
+        if isinstance(val, (bool, np.bool_)):
+            raise ValueError(f"{label}[{i}] must not be bool")
+        try:
+            fv = float(val)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"{label}[{i}] is not a finite float: {val!r}") from exc
+        if not math.isfinite(fv):
+            raise ValueError(f"{label}[{i}] must be finite, got {val!r}")
+        out[i] = fv
+    return out
+
+
 def predict_tree2_budget_expected_tau(
     controller_doc: Mapping[str, Any],
     primary_9f: Sequence[float],
@@ -5923,25 +5950,41 @@ def predict_tree2_budget_expected_tau(
 ) -> tuple[float, float, float, float]:
     """Predict ``E[tau(B)]`` for ``B in {1, 2, 3, 4}`` using the validated 96-byte controller."""
     validated = validate_tree2_budget_controller_receipt(controller_doc)
-    if isinstance(temperature, bool) or not math.isfinite(float(temperature)) or float(temperature) < 0.0:
+    if isinstance(temperature, (bool, np.bool_)):
         raise ValueError(f"temperature must be finite and >= 0, got {temperature!r}")
+    try:
+        temp = float(temperature)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"temperature must be finite and >= 0, got {temperature!r}") from exc
+    if not math.isfinite(temp) or temp < 0.0:
+        raise ValueError(f"temperature must be finite and >= 0, got {temperature!r}")
+    p_vec = _require_finite_feature_vec(primary_9f, 9, label="primary_9f")
+    s_vec = _require_finite_feature_vec(sibling_3f, 3, label="sibling_3f")
+    c_vec = p_vec if child_primary_9f is None else _require_finite_feature_vec(child_primary_9f, 9, label="child_primary_9f")
     w_f32 = np.frombuffer(
         base64.b64decode(validated["payload_b64"].encode("ascii"), validate=True), dtype="<f4"
     ).reshape(2, 12).astype(np.float64)
-    row = w_f32[1] if float(temperature) > 0.0 else w_f32[0]
+    row = w_f32[1] if temp > 0.0 else w_f32[0]
     w_pc = row[:9]
     w_sb = row[9:]
 
-    def _sig(w: np.ndarray, vec: Sequence[float]) -> float:
-        v = np.asarray(vec, dtype=np.float64)
-        z = float(np.clip(float(w @ v), -60.0, 60.0))
-        return 1.0 / (1.0 + math.exp(-z))
+    def _sig(w: np.ndarray, v: np.ndarray, *, label: str) -> float:
+        dot = float(w @ v)
+        if not math.isfinite(dot):
+            raise ValueError(f"Non-finite TREE2 budget dot product for {label}: {dot!r}")
+        z = float(np.clip(dot, -60.0, 60.0))
+        prob = 1.0 / (1.0 + math.exp(-z))
+        if not math.isfinite(prob):
+            raise ValueError(f"Non-finite TREE2 budget acceptance probability for {label}: {prob!r}")
+        return prob
 
-    a = _sig(w_pc, primary_9f) if has_primary else 0.0
-    b = (1.0 - a) * _sig(w_sb, sibling_3f) if has_sibling else 0.0
-    c_vec = primary_9f if child_primary_9f is None else child_primary_9f
-    c = a * _sig(w_pc, c_vec) if has_child else 0.0
-    return (1.0, 1.0 + a, 1.0 + a + b, 1.0 + a + b + c)
+    a = _sig(w_pc, p_vec, label="primary_9f") if has_primary else 0.0
+    b = (1.0 - a) * _sig(w_sb, s_vec, label="sibling_3f") if has_sibling else 0.0
+    c = a * _sig(w_pc, c_vec, label="child_primary_9f") if has_child else 0.0
+    expected_tau = (1.0, 1.0 + a, 1.0 + a + b, 1.0 + a + b + c)
+    if not all(math.isfinite(val) for val in expected_tau):
+        raise ValueError(f"Non-finite TREE2 expected acceptance values: {expected_tau!r}")
+    return expected_tau
 
 
 def select_tree2_budget(
@@ -5965,8 +6008,21 @@ def select_tree2_budget(
     Stochastic decoding (``T > 0``) dynamically maximizes ``E[tau(B)] / (price[B-1] + overhead_us)``.
     """
     validated = validate_tree2_budget_controller_receipt(controller_doc)
-    temp = float(temperature)
-    if isinstance(overhead_us, bool) or not math.isfinite(float(overhead_us)) or float(overhead_us) < 0.0:
+    if isinstance(temperature, (bool, np.bool_)):
+        raise ValueError(f"temperature must be finite and >= 0, got {temperature!r}")
+    try:
+        temp = float(temperature)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"temperature must be finite and >= 0, got {temperature!r}") from exc
+    if not math.isfinite(temp) or temp < 0.0:
+        raise ValueError(f"temperature must be finite and >= 0, got {temperature!r}")
+    if isinstance(overhead_us, (bool, np.bool_)):
+        raise ValueError(f"overhead_us must be finite and >= 0, got {overhead_us!r}")
+    try:
+        ov_us = float(overhead_us)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"overhead_us must be finite and >= 0, got {overhead_us!r}") from exc
+    if not math.isfinite(ov_us) or ov_us < 0.0:
         raise ValueError(f"overhead_us must be finite and >= 0, got {overhead_us!r}")
     prices = _validate_price_profile(
         validated["price_profile"] if price_profile is None else price_profile, label="price_profile"
@@ -5981,6 +6037,8 @@ def select_tree2_budget(
         has_sibling=has_sibling,
         has_child=has_child,
     )
+    if not all(math.isfinite(val) for val in expected_tau):
+        raise ValueError(f"Non-finite TREE2 expected acceptance values: {expected_tau!r}")
     use_dynamic = (temp > 0.0) or (
         validated["greedy_dynamic_opt_in"] if allow_dynamic_greedy is None else bool(allow_dynamic_greedy)
     )
@@ -5988,7 +6046,9 @@ def select_tree2_budget(
         chosen = int(validated["greedy_fixed_budget"])
         policy = "fixed_greedy_b2" if chosen == 2 else f"fixed_greedy_b{chosen}"
     else:
-        scores = [expected_tau[j] / (prices[j] + float(overhead_us)) for j in range(4)]
+        scores = [expected_tau[j] / (prices[j] + ov_us) for j in range(4)]
+        if not all(math.isfinite(s) for s in scores):
+            raise ValueError(f"Non-finite TREE2 budget utility scores: {scores!r}")
         best_j = max(range(4), key=lambda j: scores[j])  # Python max keeps first index on ties -> smallest B
         chosen = best_j + 1
         policy = "dynamic_stochastic" if temp > 0.0 else "dynamic_greedy_opt_in"
@@ -5997,7 +6057,7 @@ def select_tree2_budget(
         "policy": policy,
         "expected_tau": expected_tau,
         "prices_us": prices,
-        "overhead_us": float(overhead_us),
+        "overhead_us": ov_us,
         "temperature": temp,
     }
 
@@ -6458,47 +6518,58 @@ def eval_repopack_decl_carry(
             "prior_file_hits": 0,
             "recommended": recommend_richgate_mode_for_stream([]),
         }
-    ordered_files = windows[0]
-    packed_ids: list[int] = []
-    file_spans: list[tuple[str, int, int]] = []
-    for f_idx, (rel_path, text) in enumerate(ordered_files):
-        if f_idx > 0:
-            packed_ids.append(int(file_sep_id))
-        f_toks = [int(t) for t in tokenize_fn(text)]
-        start = len(packed_ids)
-        packed_ids.extend(f_toks)
-        file_spans.append((rel_path, start, len(packed_ids)))
-
-    ring = DeclarationSymbolRing(ring_pieces, file_sep_id=int(file_sep_id))
+    total_files = 0
+    total_tokens_with_sep = 0
     decl_hits = 0
     prior_hits = 0
     consumer_hits = 0
-    for f_idx, (_rel_path, start, end) in enumerate(file_spans):
-        if mode in ("reset_at_file", "cold"):
-            ring = DeclarationSymbolRing(ring_pieces, file_sep_id=int(file_sep_id))
-        elif f_idx > 0:
-            ring.consume(int(file_sep_id))
-        for pos in range(start, end):
-            if mode == "cold":
+    file_order: list[str] = []
+    recommended: dict[str, Any] = recommend_richgate_mode_for_stream([], file_sep_id=file_sep_id)
+    for ordered_files in windows:
+        packed_ids: list[int] = []
+        file_spans: list[tuple[str, int, int]] = []
+        for f_idx, (rel_path, text) in enumerate(ordered_files):
+            if f_idx > 0:
+                packed_ids.append(int(file_sep_id))
+            f_toks = [int(t) for t in tokenize_fn(text)]
+            start = len(packed_ids)
+            packed_ids.extend(f_toks)
+            file_spans.append((rel_path, start, len(packed_ids)))
+
+        ring = DeclarationSymbolRing(ring_pieces, file_sep_id=int(file_sep_id))
+        for f_idx, (_rel_path, start, end) in enumerate(file_spans):
+            if mode in ("reset_at_file", "cold"):
                 ring = DeclarationSymbolRing(ring_pieces, file_sep_id=int(file_sep_id))
-            sig = ring.query()
-            if sig.hit:
-                decl_hits += 1
-                if sig.prior:
-                    prior_hits += 1
-                if f_idx > 0:
-                    consumer_hits += 1
-            ring.consume(packed_ids[pos])
+            elif f_idx > 0:
+                ring.consume(int(file_sep_id))
+            for pos in range(start, end):
+                if mode == "cold":
+                    ring = DeclarationSymbolRing(ring_pieces, file_sep_id=int(file_sep_id))
+                sig = ring.query()
+                if sig.hit:
+                    decl_hits += 1
+                    if sig.prior:
+                        prior_hits += 1
+                    if f_idx > 0:
+                        consumer_hits += 1
+                ring.consume(packed_ids[pos])
+        total_files += len(ordered_files)
+        total_tokens_with_sep += len(packed_ids)
+        file_order.extend(fp for fp, _, _ in file_spans)
+        if not recommended.get("is_multifile_repo_pack"):
+            win_rec = recommend_richgate_mode_for_stream(packed_ids, file_sep_id=file_sep_id)
+            if win_rec.get("is_multifile_repo_pack"):
+                recommended = win_rec
     return {
         "mode": mode,
         "windows": len(windows),
-        "files": len(ordered_files),
-        "tokens_with_sep": len(packed_ids),
+        "files": total_files,
+        "tokens_with_sep": total_tokens_with_sep,
         "decl_hits": decl_hits,
         "prior_file_hits": prior_hits,
         "consumer_decl_hits": consumer_hits,
-        "file_order": [fp for fp, _, _ in file_spans],
-        "recommended": recommend_richgate_mode_for_stream(packed_ids, file_sep_id=file_sep_id),
+        "file_order": file_order,
+        "recommended": recommended,
     }
 
 

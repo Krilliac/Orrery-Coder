@@ -1147,6 +1147,8 @@ def evaluate_packing(
     occurrences: Sequence[tuple[int, int, int, int, float]],
     imports: Sequence[tuple[int, int]],
     info: dict[str, Any],
+    *,
+    include_next_fit_baseline: bool = False,
 ) -> dict[str, Any]:
     """Evaluate window fill, overflow count, rare-identifier recall, and import satisfaction."""
     cap = int(info["capacity"])
@@ -1173,7 +1175,7 @@ def evaluate_packing(
     causal_bytes = sum(k for a, b, _, k, _ in occurrences if before(a, b))
     pct = lambda num, den: round(100.0 * num / den, 6) if den else 0.0
 
-    return {
+    result: dict[str, Any] = {
         "windows": len(rows),
         "source_bytes": int(info["source_bytes"]),
         "unit_tokens": sum(sizes),
@@ -1201,6 +1203,35 @@ def evaluate_packing(
         "fill_pct": pct(sum(loads), cap * len(rows)) if rows else 0.0,
         "estimated_bpb_saved_vs_no_cross_file": round((2.10 / src_bytes) * causal_bytes, 9),
     }
+    if include_next_fit_baseline:
+        result["next_fit_baseline"] = _evaluate_next_fit_baseline(
+            sizes, arcs, occurrences, imports, info
+        )
+    return result
+
+
+def _evaluate_next_fit_baseline(
+    sizes: Sequence[int],
+    arcs: Sequence[Arc],
+    occurrences: Sequence[tuple[int, int, int, int, float]],
+    imports: Sequence[tuple[int, int]],
+    info: dict[str, Any],
+) -> dict[str, Any]:
+    """Run sequential ``next_fit`` in extracted unit order and score it with ``evaluate_packing``."""
+    cap = _integer(info["capacity"], "capacity", minimum=1)
+    reserve = _integer(info["reserved_per_window"], "reserved_per_window", minimum=0)
+    room = cap - reserve
+    if room < 1:
+        raise ValueError(f"usable room after reserve must be >= 1, got {room} (capacity={cap}, reserve={reserve})")
+    size_list = [_integer(sz, f"sizes[{i}]", minimum=1) for i, sz in enumerate(sizes)]
+    order = list(range(len(size_list)))
+    nf_rows = next_fit(order, size_list, room)
+    baseline = evaluate_packing(nf_rows, size_list, arcs, occurrences, imports, info)
+    baseline["policy"] = "next_fit"
+    baseline["capacity"] = cap
+    baseline["reserved_per_window"] = reserve
+    baseline["usable_room"] = room
+    return baseline
 
 
 REPO_TOPOPACK_MANIFEST_SCHEMA = "orrery_repo_topopack_manifest_v1"
@@ -1230,6 +1261,7 @@ def build_repo_topopack_manifest(
     reserve: int | None = None,
     passes: int = 2,
     radius: int = 8,
+    order_policy: str = "causal_v1",
 ) -> tuple[list[int], dict[str, Any]]:
     """Build a causally ordered multi-file token stream plus versioned ``orrery_repo_topopack_manifest_v1``.
 
@@ -1280,6 +1312,12 @@ def build_repo_topopack_manifest(
         passes=passes,
         radius=radius,
     )
+    if order_policy == "cohesive_causal_v2":
+        windows = cohesive_windows_v2(scanned, windows)
+    elif order_policy == "language_aware":
+        windows = language_aware_windows(scanned, windows)
+    elif order_policy != "causal_v1":
+        raise ValueError(f"unknown order policy: {order_policy!r}")
     units = scanned["units"]
     unit_texts = scanned["unit_texts"]
     flat_order = [u for row in windows for u in row]
@@ -1458,6 +1496,231 @@ def verify_repo_topopack_manifest(manifest: dict[str, Any], packed_tokens: Seque
     }
 
 
+# Literal module specifiers only. Linear O(n) single-pass scanner (zero regex backtracking).
+def _scan_ts_tokens_v2(text: str) -> list[str]:
+    tokens: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n:
+            nxt = text[i + 1]
+            if nxt == "/":
+                j = text.find("\n", i + 2)
+                i = n if j < 0 else j + 1
+                continue
+            if nxt == "*":
+                j = text.find("*/", i + 2)
+                i = n if j < 0 else j + 2
+                continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+            j = i + 1
+            while j < n:
+                c = text[j]
+                if c == "\\":
+                    j += 2
+                    continue
+                if c == quote:
+                    j += 1
+                    break
+                j += 1
+            tokens.append(text[i:j])
+            i = j
+            continue
+        if ch.isalnum() or ch == "_" or ch == "$":
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] == "_" or text[j] == "$"):
+                j += 1
+            tokens.append(text[i:j])
+            i = j
+            continue
+        tokens.append(ch)
+        i += 1
+    return tokens
+
+
+def _ts_links_v2(path, text, paths):
+    tokens = _scan_ts_tokens_v2(text)
+    tokens += [""] * 3
+    for i, op in enumerate(tokens):
+        if op not in ("import", "export", "require"):
+            continue
+        j = i + 1
+        if op == "require":
+            if tokens[j] != "(":
+                continue
+            j += 1
+        if not (len(tokens[j]) >= 2 and tokens[j][0] in ("'", '"') and tokens[j][-1] == tokens[j][0]):
+            if op == "require" or tokens[j] == "(" or tokens[j].startswith(("'", '"')):
+                continue
+            # Statements need not have semicolons. Stop at the next statement.
+            while tokens[j] not in ("from", ";", "", "import", "export"):
+                j += 1
+            if tokens[j] != "from":
+                continue
+            clause = tokens[i + 1 : j]
+            j += 1
+        else:
+            clause = []
+        tok_spec = tokens[j]
+        if not (len(tok_spec) >= 2 and tok_spec[0] in ("'", '"') and tok_spec[-1] == tok_spec[0]):
+            continue
+        spec = tok_spec[1:-1]
+        if not spec.startswith("."):
+            continue
+        stem = posixpath.normpath(posixpath.join(posixpath.dirname(path), spec))
+        if stem.endswith((".js", ".jsx")):
+            stem = posixpath.splitext(stem)[0]
+        provider = next((stem + suffix for suffix in
+                         ("", ".ts", ".tsx", "/index.ts", "/index.tsx")
+                         if stem + suffix in paths), None)
+        if not provider or provider == path:
+            continue
+        names = []
+        if "{" in clause:
+            parts = " ".join(clause[clause.index("{") + 1 :]).split("}")[0].split(",")
+            for part in parts:
+                item = part.split()
+                if item and not (item[0] == "type" and len(item) > 1 and item[1] != "as"):
+                    names.append((item[0], item[-1]))
+        typed = (clause[:1] == ["type"] and len(clause) > 1) or (
+            clause[:1] == ["{"] and not names and len(clause) > 2)
+        kind = "type" if typed else "barrel" if op == "export" else "value"
+        yield provider, kind, names, "*" in clause
+
+
+def cohesive_edges_v2(scanned):
+    """Return hard edges and the classified evidence. Never infer a TS import from a local name."""
+    paths = [u[0] for u in scanned["units"]]
+    if len(set(paths)) != len(paths):
+        raise ValueError("cohesive_edges_v2 requires whole files")
+    by_path = {p: i for i, p in enumerate(paths)}
+    ts = {i for i, p in enumerate(paths) if p.endswith((".ts", ".tsx"))}
+    hard = []
+    evidence = []
+    exports = defaultdict(list)
+    imports = []
+    for e in scanned["arcs"]:
+        if e.target not in ts:
+            hard.append(e)
+        elif e.feature[0] == "name":
+            evidence.append((e.source, e.target, "unverified_name"))
+    for i in sorted(ts):
+        for path, kind, names, star in _ts_links_v2(paths[i], scanned["unit_texts"][i], by_path):
+            j = by_path[path]
+            evidence.append((j, i, kind))
+            if kind == "barrel":
+                exports[i].append((j, names, star))
+            elif kind == "value":
+                imports.append((j, i, names))
+    # Named value imports can bypass re-export chains. Ambiguous stars stay soft.
+    # Keep direct imports of a module's own definitions. No reverse edge through a barrel.
+    for provider, consumer, names in imports:
+        targets = set()
+        if not names or provider not in exports:
+            targets.add(provider)
+        for name, _ in names:
+            pending = [(provider, name)]
+            seen = set()
+            while pending:
+                p, symbol = pending.pop()
+                if (p, symbol) in seen:
+                    continue
+                seen.add((p, symbol))
+                links = [(q, src) for q, pairs, _ in exports.get(p, ())
+                         for src, dest in pairs if dest == symbol]
+                if not links:
+                    stars = [q for q, _, star in exports.get(p, ()) if star]
+                    if len(stars) == 1:
+                        links = [(stars[0], symbol)]
+                if links:
+                    pending.extend(links)
+                else:
+                    targets.add(p)
+        for source in sorted(targets - {consumer}):
+            hard.append(Arc(source, consumer, 4.0, ("value", paths[source])))
+            if source != provider:
+                evidence.append((source, consumer, "via_barrel"))
+    return hard, evidence
+
+
+def cohesive_causal_v2(vertices, arcs, paths):
+    """Kahn frontier over SCCs, longest shared path prefix first, then lexical path."""
+    vertices = list(vertices)
+    if len(set(vertices)) != len(vertices):
+        raise ValueError("duplicate vertex")
+    out = {v: {} for v in vertices}
+    kept = []
+    for edge in arcs:
+        a, b, w = edge.source, edge.target, float(edge.weight)
+        if a not in out or b not in out or not math.isfinite(w) or w < 0:
+            raise ValueError("invalid arc")
+        if a != b and w:
+            out[a][b] = out[a].get(b, 0.0) + w
+            kept.append(edge)
+    components = _tarjan(vertices, out)
+    owner = {v: k for k, comp in enumerate(components) for v in comp}
+    internal = [[] for _ in components]
+    children = [set() for _ in components]
+    degree = [0] * len(components)
+    for edge in kept:
+        a, b = owner[edge.source], owner[edge.target]
+        if a == b:
+            internal[a].append(edge)
+        elif b not in children[a]:
+            children[a].add(b)
+            degree[b] += 1
+    for k, comp in enumerate(components):
+        if len(comp) > 1:
+            components[k] = causal_order(sorted(comp, key=lambda v: paths[v]), internal[k])
+    ready = {k for k, d in enumerate(degree) if not d}
+    result = []
+    while ready:
+        last = paths[result[-1]] if result else ""
+
+        def priority(k):
+            path = paths[components[k][0]]
+            common = posixpath.commonprefix((last, path))
+            return (-common.count("/"), -len(common), path, k)
+
+        k = min(ready, key=priority)
+        ready.remove(k)
+        result.extend(components[k])
+        for child in children[k]:
+            degree[child] -= 1
+            if not degree[child]:
+                ready.add(child)
+    return result
+
+
+def cohesive_windows_v2(scanned, windows):
+    """Preserve v1 membership, separator accounting and split-file behavior."""
+    paths = [u[0] for u in scanned["units"]]
+    if len(set(paths)) != len(paths):
+        return windows
+    edges, _ = cohesive_edges_v2(scanned)
+    owner = {v: k for k, row in enumerate(windows) for v in row}
+    inside = [[] for _ in windows]
+    for edge in edges:
+        k = owner[edge.source]
+        if owner[edge.target] == k:
+            inside[k].append(edge)
+    return [cohesive_causal_v2(row, local, paths) for row, local in zip(windows, inside)]
+
+
+def language_aware_windows(scanned, windows):
+    """Exploratory opt-in. Only fully TypeScript windows switch from v1."""
+    if not any(path.endswith((".ts", ".tsx")) for path, _ in scanned["units"]):
+        return windows
+    candidates = cohesive_windows_v2(scanned, windows)
+    return [candidate if all(scanned["units"][v][0].endswith((".ts", ".tsx")) for v in row)
+            else row for row, candidate in zip(windows, candidates)]
+
+
 def order_repo_files(
     files: Sequence[tuple[str, str]],
     *,
@@ -1468,6 +1731,7 @@ def order_repo_files(
     reserve: int | None = None,
     passes: int = 2,
     radius: int = 8,
+    order_policy: str = "causal_v1",
 ) -> list[list[tuple[str, str]]]:
     """Pack in-memory ``(rel_posix_path, text)`` files into causally ordered windows."""
     if not files:
@@ -1488,6 +1752,12 @@ def order_repo_files(
         passes=passes,
         radius=radius,
     )
+    if order_policy == "cohesive_causal_v2":
+        windows = cohesive_windows_v2(scanned, windows)
+    elif order_policy == "language_aware":
+        windows = language_aware_windows(scanned, windows)
+    elif order_policy != "causal_v1":
+        raise ValueError(f"unknown order policy: {order_policy!r}")
     units = scanned["units"]
     unit_texts = scanned["unit_texts"]
     return [[(units[u][0], unit_texts[u]) for u in row] for row in windows]
@@ -1580,6 +1850,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--allowed-root", type=Path, required=True, help="Allowed root directory for path confinement")
     parser.add_argument("--repo-name", default=None, help="Optional repo label for scan metadata")
     parser.add_argument("--evaluate-packing", action="store_true", help="Pack units and emit packing evaluation metrics")
+    parser.add_argument(
+        "--include-next-fit-baseline",
+        action="store_true",
+        help="Under --evaluate-packing, also evaluate sequential next_fit baseline in original unit order.",
+    )
+    parser.add_argument(
+        "--order-policy",
+        choices=("causal_v1", "cohesive_causal_v2", "language_aware"),
+        default="causal_v1",
+        help="Window ordering policy (default: causal_v1; language_aware switches all-TS/TSX windows to cohesive_causal_v2).",
+    )
     parser.add_argument("--emit-arcs", action="store_true", help="Include serialized unit and arc inventory in output")
     parser.add_argument("--report-json", type=Path, default=None, help="Optional atomic JSON report output path")
     parser.add_argument("--capacity", type=int, default=8192)
@@ -1652,6 +1933,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             passes=args.passes,
             radius=args.radius,
         )
+        if args.order_policy == "cohesive_causal_v2":
+            rows = cohesive_windows_v2(scanned, rows)
+        elif args.order_policy == "language_aware":
+            rows = language_aware_windows(scanned, rows)
         metrics = evaluate_packing(
             rows,
             scanned["sizes"],
@@ -1659,6 +1944,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             scanned["occurrences"],
             scanned["imports"],
             info,
+            include_next_fit_baseline=bool(args.include_next_fit_baseline),
         )
         total_weight = math.fsum(e.weight for e in arcs)
         forward_ratio = round(metrics["forward_weight"] / total_weight, 6) if total_weight > 0 else 0.0
@@ -1671,6 +1957,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         metrics["forward_dep_ratio"] = forward_ratio
         metrics["cross_chunk_arc_recall"] = cross_chunk_recall
         report["packing"] = metrics
+        if "next_fit_baseline" in metrics:
+            report["next_fit_baseline"] = metrics["next_fit_baseline"]
 
     if args.report_json is not None:
         _assert_no_symlink_or_reparse_chain(args.report_json, label="report_json", allowed_root=root_real)
