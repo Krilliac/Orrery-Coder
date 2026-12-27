@@ -34,6 +34,7 @@ from orrery.export_gguf import (
     GGML_TYPE_Q8_0,
     LLAMA_FTYPE_MOSTLY_Q4_0,
     export_orrery_to_gguf,
+    gguf_tensor_names,
     read_gguf_header,
 )
 from orrery.path_confinement import (
@@ -48,6 +49,9 @@ _STREAM_CHUNK_BYTES = 1 << 20
 _COPY_CHUNK_BYTES = 4 * 1024 * 1024
 _MAX_DATA_PKL_BYTES = 64 * 1024 * 1024
 _MAX_CONFIG_BYTES = 1 << 20
+_MAX_CHECKPOINT_SCAN_DIRS = 256
+_MAX_CHECKPOINT_SCAN_ENTRIES = 4096
+_CHECKPOINT_FILENAME_RE = re.compile(r"\Astate\.step(\d+)\.pt\Z")
 _SONDER_ALIAS_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _FORBIDDEN_ALIAS_SUFFIXES = (".gguf", ".json", ".toml")
 _WINDOWS_RESERVED_DEVICE_NAMES = frozenset(
@@ -801,7 +805,10 @@ def stage_sonder_model_dir_bundle(
 def _read_confined_regular_text(file_path: str, *, root_pfx: str, label: str) -> str:
     if not file_path.startswith(root_pfx):
         raise ValueError(f"{label} escapes allowed_root")
-    st_l = os.lstat(file_path)
+    try:
+        st_l = os.lstat(file_path)
+    except FileNotFoundError:
+        raise FileNotFoundError(f"Missing {label}") from None
     if stat.S_ISLNK(st_l.st_mode) or (int(getattr(st_l, "st_file_attributes", 0) or 0) & REPARSE_FLAG):
         raise ValueError(f"Refusing symlink/reparse in {label}")
     if not stat.S_ISREG(st_l.st_mode):
@@ -827,6 +834,20 @@ def _read_confined_regular_text(file_path: str, *, root_pfx: str, label: str) ->
     if len(raw) > _MAX_CONFIG_BYTES:
         raise ValueError(f"{label} exceeded size cap during read")
     return raw.decode("utf-8")
+
+
+def _lstat_confined_dir(dir_path: str, *, root_pfx: str, label: str) -> os.stat_result:
+    if not dir_path.startswith(root_pfx):
+        raise ValueError(f"{label} escapes allowed_root")
+    try:
+        st_l = os.lstat(dir_path)
+    except FileNotFoundError:
+        raise FileNotFoundError(f"Missing {label}") from None
+    if stat.S_ISLNK(st_l.st_mode) or (int(getattr(st_l, "st_file_attributes", 0) or 0) & REPARSE_FLAG):
+        raise ValueError(f"Refusing symlink/reparse in {label}")
+    if not stat.S_ISDIR(st_l.st_mode):
+        raise ValueError(f"{label} must be a directory")
+    return st_l
 
 
 def _lstat_confined_regular_file(file_path: str, *, root_pfx: str, label: str) -> os.stat_result:
@@ -979,6 +1000,8 @@ def verify_sonder_model_dir_bundle(
             raise ValueError("Invalid sonder_infer_args: must start with 'serve'")
         if any(arg.startswith(pfx) for arg in infer_args for pfx in _PROTECTED_INFER_FLAGS):
             raise ValueError("Invalid sonder_infer_args: '='-form override forbidden for protected flag")
+        if "--model-dir" in infer_args:
+            raise ValueError("Invalid sonder_infer_args: '--model-dir' override forbidden")
         if "--no-mmap" not in infer_args:
             raise ValueError("Invalid sonder_infer_args: missing required '--no-mmap' flag")
         if _require_single_arg_value(infer_args, "--backend") != "llamacpp":
@@ -1112,7 +1135,10 @@ def verify_sonder_model_dir_bundle(
 def _read_confined_config(config_path: str, *, root_pfx: str) -> dict[str, Any]:
     if not config_path.startswith(root_pfx):
         raise ValueError("base_config_path escapes allowed_root")
-    st_l = os.lstat(config_path)
+    try:
+        st_l = os.lstat(config_path)
+    except FileNotFoundError:
+        raise FileNotFoundError("Missing base_config_path") from None
     if stat.S_ISLNK(st_l.st_mode) or (int(getattr(st_l, "st_file_attributes", 0) or 0) & REPARSE_FLAG):
         raise ValueError("Refusing symlink/reparse in base_config_path")
     if not stat.S_ISREG(st_l.st_mode):
@@ -1121,14 +1147,215 @@ def _read_confined_config(config_path: str, *, root_pfx: str) -> dict[str, Any]:
         raise ValueError(f"base_config_path ({st_l.st_size} bytes) exceeds cap ({_MAX_CONFIG_BYTES})")
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(config_path, flags)
-    with os.fdopen(fd, "rb") as fh:
-        raw = fh.read(_MAX_CONFIG_BYTES + 1)
+    try:
+        st_f = os.fstat(fd)
+        if not stat.S_ISREG(st_f.st_mode):
+            raise ValueError("base_config_path must be a regular file")
+        if st_l.st_ino != 0 and (st_f.st_dev != st_l.st_dev or st_f.st_ino != st_l.st_ino):
+            raise ValueError("TOCTOU mismatch while opening base_config_path")
+        if int(st_f.st_size) > _MAX_CONFIG_BYTES:
+            raise ValueError(f"base_config_path ({st_f.st_size} bytes) exceeds cap ({_MAX_CONFIG_BYTES})")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(_MAX_CONFIG_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
     if len(raw) > _MAX_CONFIG_BYTES:
         raise ValueError("base_config_path exceeded size cap during read")
     doc = json.loads(raw.decode("utf-8"))
     if not isinstance(doc, dict):
         raise ValueError("base_config_path must contain a JSON object")
     return doc
+
+
+def _is_symlink_or_reparse_stat(st_obj: os.stat_result) -> bool:
+    return stat.S_ISLNK(st_obj.st_mode) or bool(
+        int(getattr(st_obj, "st_file_attributes", 0) or 0) & REPARSE_FLAG
+    )
+
+
+def find_latest_checkpoint_metadata(
+    run_dir: Path | str,
+    *,
+    allowed_root: Path | str,
+) -> dict[str, Any]:
+    """Read-only zero-mmap inspector returning metadata for the latest ``state.step*.pt`` checkpoint."""
+    with ScopedNoMmapGuard():
+        root_real, root_pfx, root_nc, root_pfx_nc = resolve_root_dir(allowed_root, label="allowed_root")
+
+        assert_no_symlink_or_reparse_chain(run_dir, label="run_dir", allowed_root=root_real)
+        resolved_run_dir = reanchor_under_root(
+            run_dir, root_real, root_pfx, root_nc, root_pfx_nc, label="run_dir"
+        )
+        if not resolved_run_dir.startswith(root_pfx):
+            raise ValueError("run_dir escapes allowed_root")
+        run_dir_parent = os.path.dirname(resolved_run_dir)
+        if run_dir_parent != root_real and not run_dir_parent.startswith(root_pfx):
+            raise ValueError("run_dir parent escapes allowed_root")
+        _lstat_confined_dir(resolved_run_dir, root_pfx=root_pfx, label="run_dir")
+
+        dirs_to_scan: list[str] = [resolved_run_dir]
+        seen_dirs: set[str] = {os.path.normcase(resolved_run_dir)}
+        scanned_entries = 0
+
+        def _collect_child_dirs(parent_dir: str, *, label_prefix: str) -> None:
+            nonlocal scanned_entries
+            if not parent_dir.startswith(root_pfx):
+                raise ValueError(f"{label_prefix} escapes allowed_root")
+            with os.scandir(parent_dir) as it:
+                names: list[str] = []
+                for entry in it:
+                    scanned_entries += 1
+                    if scanned_entries > _MAX_CHECKPOINT_SCAN_ENTRIES:
+                        raise ValueError(
+                            f"Checkpoint scan exceeded entry cap ({_MAX_CHECKPOINT_SCAN_ENTRIES})"
+                        )
+                    names.append(entry.name)
+            for name in sorted(names):
+                if name in (".", "..") or "\x00" in name or "/" in name or "\\" in name:
+                    continue
+                raw_child = os.path.join(parent_dir, name)
+                if not raw_child.startswith(root_pfx):
+                    raise ValueError(f"{label_prefix}/{name} escapes allowed_root")
+                try:
+                    st_pre = os.lstat(raw_child)
+                except FileNotFoundError:
+                    continue
+                if _is_symlink_or_reparse_stat(st_pre) or not stat.S_ISDIR(st_pre.st_mode):
+                    continue
+                child_label = f"{label_prefix}/{name}"
+                assert_no_symlink_or_reparse_chain(raw_child, label=child_label, allowed_root=root_real)
+                child_dir = reanchor_under_root(
+                    raw_child, root_real, root_pfx, root_nc, root_pfx_nc, label=child_label
+                )
+                if not child_dir.startswith(root_pfx):
+                    raise ValueError(f"{child_label} escapes allowed_root")
+                _lstat_confined_dir(child_dir, root_pfx=root_pfx, label=child_label)
+                child_nc = os.path.normcase(child_dir)
+                if child_nc not in seen_dirs:
+                    if len(dirs_to_scan) >= _MAX_CHECKPOINT_SCAN_DIRS:
+                        raise ValueError(
+                            f"Checkpoint scan exceeded directory cap ({_MAX_CHECKPOINT_SCAN_DIRS})"
+                        )
+                    seen_dirs.add(child_nc)
+                    dirs_to_scan.append(child_dir)
+
+        _collect_child_dirs(resolved_run_dir, label_prefix="run_dir")
+
+        runs_subdir_raw = os.path.join(resolved_run_dir, "runs")
+        if runs_subdir_raw.startswith(root_pfx):
+            try:
+                st_runs_pre = os.lstat(runs_subdir_raw)
+            except FileNotFoundError:
+                st_runs_pre = None
+            if (
+                st_runs_pre is not None
+                and not _is_symlink_or_reparse_stat(st_runs_pre)
+                and stat.S_ISDIR(st_runs_pre.st_mode)
+            ):
+                assert_no_symlink_or_reparse_chain(runs_subdir_raw, label="run_dir/runs", allowed_root=root_real)
+                runs_subdir = reanchor_under_root(
+                    runs_subdir_raw, root_real, root_pfx, root_nc, root_pfx_nc, label="run_dir/runs"
+                )
+                if not runs_subdir.startswith(root_pfx):
+                    raise ValueError("run_dir/runs escapes allowed_root")
+                _lstat_confined_dir(runs_subdir, root_pfx=root_pfx, label="run_dir/runs")
+                _collect_child_dirs(runs_subdir, label_prefix="run_dir/runs")
+
+        candidates: list[tuple[int, int, str, str, os.stat_result]] = []
+        for scan_dir in dirs_to_scan:
+            if not scan_dir.startswith(root_pfx):
+                raise ValueError("Checkpoint scan directory escapes allowed_root")
+            _lstat_confined_dir(scan_dir, root_pfx=root_pfx, label="checkpoint_scan_dir")
+            with os.scandir(scan_dir) as it:
+                entry_names: list[str] = []
+                for entry in it:
+                    scanned_entries += 1
+                    if scanned_entries > _MAX_CHECKPOINT_SCAN_ENTRIES:
+                        raise ValueError(
+                            f"Checkpoint scan exceeded entry cap ({_MAX_CHECKPOINT_SCAN_ENTRIES})"
+                        )
+                    entry_names.append(entry.name)
+            for entry_name in sorted(entry_names):
+                match = _CHECKPOINT_FILENAME_RE.fullmatch(entry_name)
+                if match is None:
+                    continue
+                if "\x00" in entry_name or "/" in entry_name or "\\" in entry_name:
+                    continue
+                raw_cand = os.path.join(scan_dir, entry_name)
+                if not raw_cand.startswith(root_pfx):
+                    raise ValueError(f"{entry_name} escapes allowed_root")
+                try:
+                    st_pre = os.lstat(raw_cand)
+                except FileNotFoundError:
+                    continue
+                if _is_symlink_or_reparse_stat(st_pre) or not stat.S_ISREG(st_pre.st_mode):
+                    continue
+                assert_no_symlink_or_reparse_chain(raw_cand, label=entry_name, allowed_root=root_real)
+                cand_path = reanchor_under_root(
+                    raw_cand, root_real, root_pfx, root_nc, root_pfx_nc, label=entry_name
+                )
+                if not cand_path.startswith(root_pfx):
+                    raise ValueError(f"{entry_name} escapes allowed_root")
+                st_cand = _lstat_confined_regular_file(cand_path, root_pfx=root_pfx, label=entry_name)
+                rel_posix = os.path.relpath(cand_path, resolved_run_dir).replace("\\", "/")
+                candidates.append((int(match.group(1)), int(st_cand.st_mtime_ns), rel_posix, cand_path, st_cand))
+
+        if not candidates:
+            raise FileNotFoundError("No state.step*.pt checkpoints found in run_dir")
+
+        candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+        _step_name, _mtime_ns, latest_rel_posix, latest_pt, st_latest = candidates[-1]
+        if not latest_pt.startswith(root_pfx):
+            raise ValueError("Latest checkpoint escapes allowed_root")
+        assert_no_symlink_or_reparse_chain(latest_pt, label="latest_checkpoint", allowed_root=root_real)
+        st_latest = _lstat_confined_regular_file(latest_pt, root_pfx=root_pfx, label="latest_checkpoint")
+
+        with StreamingPtZipStore(latest_pt) as pt_store:
+            tensor_keys = list(pt_store.keys())
+            mapped_gguf_tensor_count: int | None = None
+            if isinstance(pt_store.model_config, dict):
+                try:
+                    cfg_dict = dict(pt_store.model_config)
+                    cfg_dict.pop("__recorded__", None)
+                    cfg_dict.setdefault("model_type", "orrery")
+                    if cfg_dict.get("model_type") != "orrery":
+                        raise ValueError("Non-orrery model_config")
+                    if not (
+                        cfg_dict.get("prelude_layer_types")
+                        or cfg_dict.get("trunk_layer_types")
+                        or cfg_dict.get("coda_layer_types")
+                    ):
+                        cfg_dict = OrreryConfig(**cfg_dict).to_dict()
+                    mapped_gguf_tensor_count = sum(
+                        len(gguf_tensor_names(k, cfg_dict)) for k in tensor_keys
+                    )
+                except (ValueError, TypeError, KeyError, OverflowError):
+                    mapped_gguf_tensor_count = None
+
+            opened_count = len(pt_store.opened_storage_keys)
+            if opened_count != 0:
+                raise RuntimeError(
+                    f"Zero-payload invariant violated: opened {opened_count} storage entries"
+                )
+            return {
+                "ok": True,
+                "schema": "orrery_checkpoint_metadata_inspection_v1",
+                "checkpoint_filename": Path(latest_pt).name,
+                "relative_path": latest_rel_posix,
+                "candidate_count": len(candidates),
+                "file_size_bytes": int(st_latest.st_size),
+                "step": int(pt_store.step),
+                "tokens_seen": int(pt_store.tokens_seen),
+                "run_id": pt_store.run_id,
+                "tokenizer_sha256": pt_store.tokenizer_sha256,
+                "manifest_sha256": pt_store.manifest_sha256,
+                "tensor_count": len(tensor_keys),
+                "mapped_gguf_tensor_count": mapped_gguf_tensor_count,
+                "has_model_config": pt_store.model_config is not None,
+                "opened_storage_entries": opened_count,
+            }
 
 
 def export_checkpoint_to_cpu_gguf(
@@ -1343,20 +1570,24 @@ def export_checkpoint_to_cpu_gguf(
 
 
 _CLI_PATH_REDACT_RE = re.compile(
-    r"(?:[A-Za-z]:[\\/][^\s'\"]*|\\\\[^\s'\"]+|(?<![A-Za-z0-9_:/])/(?:[^\s'\"]+))"
+    r"(?:(?<![A-Za-z])[A-Za-z]:[\\/][^\s'\"]*|\\\\[^\s'\"]+|(?<![A-Za-z0-9_:/])/(?:[^\s'\"]+))"
 )
 
 
-def _format_sanitized_verify_error(exc: BaseException) -> str:
+def _format_sanitized_verify_error(
+    exc: BaseException,
+    *,
+    prefix: str = "Bundle verification failed",
+) -> str:
     if isinstance(exc, RecursionError):
-        return "Bundle verification failed (RecursionError): nesting depth exceeded"
+        return f"{prefix} (RecursionError): nesting depth exceeded"
     if isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError):
         detail = exc.strerror or "OS error"
-        return f"Bundle verification failed ({type(exc).__name__}): {detail}"
+        return f"{prefix} ({type(exc).__name__}): {detail}"
     msg = str(exc) or type(exc).__name__
     msg = _CLI_PATH_REDACT_RE.sub("<path>", msg)
     msg = msg.replace("\r", " ").replace("\n", " ").strip()
-    return f"Bundle verification failed ({type(exc).__name__}): {msg[:240]}"
+    return f"{prefix} ({type(exc).__name__}): {msg[:240]}"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1372,6 +1603,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-configure-chat", action="store_true")
     p.add_argument("--write-sonder-model-dir", type=Path, default=None)
     p.add_argument("--verify-sonder-model-dir", type=Path, default=None)
+    p.add_argument("--find-latest-checkpoint", type=Path, default=None)
     p.add_argument("--sonder-model-alias", type=str, default="orrery")
     p.add_argument("--sonder-context-length", type=int, default=16384)
     args = p.parse_args(argv)
@@ -1379,6 +1611,7 @@ def main(argv: list[str] | None = None) -> int:
         conflicts = [
             flag
             for flag, val in (
+                ("--find-latest-checkpoint", args.find_latest_checkpoint),
                 ("--state", args.state),
                 ("--tokenizer", args.tokenizer),
                 ("--out", args.out),
@@ -1395,6 +1628,7 @@ def main(argv: list[str] | None = None) -> int:
                 allowed_root=args.allowed_root,
                 alias=args.sonder_model_alias,
             )
+            out_json = json.dumps(report)
         except (
             ValueError,
             FileNotFoundError,
@@ -1407,7 +1641,52 @@ def main(argv: list[str] | None = None) -> int:
         ) as exc:
             print(_format_sanitized_verify_error(exc), file=sys.stderr)
             return 2
-        print(json.dumps(report))
+        print(out_json)
+        return 0
+    if args.find_latest_checkpoint is not None:
+        conflicts = [
+            flag
+            for flag, val in (
+                ("--verify-sonder-model-dir", args.verify_sonder_model_dir),
+                ("--state", args.state),
+                ("--tokenizer", args.tokenizer),
+                ("--out", args.out),
+                ("--base-config", args.base_config),
+                ("--write-sonder-model-dir", args.write_sonder_model_dir),
+            )
+            if val is not None
+        ]
+        if conflicts:
+            p.error(f"--find-latest-checkpoint cannot be combined with {', '.join(conflicts)}")
+        try:
+            report = find_latest_checkpoint_metadata(
+                args.find_latest_checkpoint,
+                allowed_root=args.allowed_root,
+            )
+            out_json = json.dumps(report)
+        except (
+            ValueError,
+            FileNotFoundError,
+            RuntimeError,
+            OSError,
+            zipfile.BadZipFile,
+            zipfile.LargeZipFile,
+            pickle.UnpicklingError,
+            struct.error,
+            EOFError,
+            TypeError,
+            KeyError,
+            tomllib.TOMLDecodeError,
+            json.JSONDecodeError,
+            RecursionError,
+            OverflowError,
+        ) as exc:
+            print(
+                _format_sanitized_verify_error(exc, prefix="Checkpoint inspection failed"),
+                file=sys.stderr,
+            )
+            return 2
+        print(out_json)
         return 0
     missing = [
         flag

@@ -86,6 +86,7 @@ from orrery import formats  # noqa: E402
 from orrery.artifact_paths import REDACTED_DIAGNOSTIC, portable_path, portable_value  # noqa: E402
 from orrery.artifact_paths import redacted_tail as _redacted_tail  # noqa: E402
 from orrery.bpb import bpb as bits_per_byte  # noqa: E402
+from orrery.dataset_files import heldout_file_path, repository_id  # noqa: E402
 from orrery.document_prompts import (  # noqa: E402
     document_prompt_body,
     encode_document_prompt,
@@ -268,10 +269,11 @@ def build_anchor(shard_manifest: Path, out_dir: Path, *, languages: Optional[Seq
     doc_sources: list[dict[str, Any]] = []
     per_language: dict[str, Any] = {}
     for lang in langs:
-        fname = heldout.get(f"heldout_{lang}.jsonl")
+        logical_name = f"heldout_{lang}.jsonl"
+        fname = heldout.get(logical_name)
         if not fname:
             raise BaselineError(f"{shard_manifest}: no held-out file for {lang}")
-        src = shard_manifest.parent / fname
+        src = heldout_file_path(shard_manifest.parent, manifest, logical_name)
         want = heldout_sha.get(fname)
         got = sha256_file(src)
         if not want or got != want:
@@ -297,12 +299,16 @@ def build_anchor(shard_manifest: Path, out_dir: Path, *, languages: Optional[Seq
         chars = 0
         n_bytes = 0
         taken = 0
+        unique_repos: set[str] = set()
         for _key, index, row in candidates:
             if chars >= chars_per_language:
                 break
             path = row.get("path") or ""
             if not isinstance(path, str):
                 raise BaselineError(f"{fname} line {index}: path is not a string")
+            repo_key = repository_id(row.get("repo"))
+            if repo_key is not None:
+                unique_repos.add(repo_key)
             # the hashed row holds document content only, so the anchor id depends on content and order, never on
             # where a document sat in the held-out file; its location is kept in the manifest (doc_sources)
             doc = {"lang": lang, "path": path, "text": row["text"], "sha1": row.get("sha1"), "repo": row.get("repo"),
@@ -316,7 +322,7 @@ def build_anchor(shard_manifest: Path, out_dir: Path, *, languages: Optional[Seq
             raise BaselineError(f"{lang}: no held-out document of 1..{max_doc_chars} characters")
         per_language[lang] = {"docs": taken, "chars": chars, "text_utf8_bytes": n_bytes, "candidates": len(candidates),
                               "skipped_too_long": too_long, "skipped_empty": empty, "source_file": fname,
-                              "source_sha256": got}
+                              "source_sha256": got, "unique_repos": len(unique_repos)}
     docs_text = "\n".join(lines) + "\n"
     docs_sha = sha256_bytes(docs_text.encode("utf-8"))
     anchor_manifest = {
