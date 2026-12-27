@@ -1,0 +1,689 @@
+"""Streaming zero-mmap, zero-optimizer PyTorch ``.pt`` -> mixed Q4_0/Q8_0 CPU GGUF exporter."""
+from __future__ import annotations
+
+import argparse
+import builtins
+import collections
+import io
+import json
+import os
+import pathlib
+import pickle
+import secrets
+import stat
+import sys
+import tempfile
+import threading
+import zipfile
+from collections.abc import KeysView
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import torch
+from transformers import PreTrainedTokenizerFast
+
+from orrery.configuration_orrery import OrreryConfig
+from orrery.data_pipeline import compute_tokenizer_sha256
+from orrery.export_gguf import (
+    GGML_TYPE_F32,
+    GGML_TYPE_Q4_0,
+    GGML_TYPE_Q8_0,
+    LLAMA_FTYPE_MOSTLY_Q4_0,
+    export_orrery_to_gguf,
+    read_gguf_header,
+)
+from orrery.path_confinement import (
+    REPARSE_FLAG,
+    assert_no_symlink_or_reparse_chain,
+    reanchor_under_root,
+    resolve_root_dir,
+)
+from orrery.posttrain_code import configure_chat_tokenizer
+
+_STREAM_CHUNK_BYTES = 1 << 20
+_MAX_DATA_PKL_BYTES = 64 * 1024 * 1024
+_MAX_CONFIG_BYTES = 1 << 20
+
+_NO_MMAP_LOCK = threading.Lock()
+_NO_MMAP_HOOK_INSTALLED = False
+_NO_MMAP_PROCESS_WIDE = False
+_NO_MMAP_TLS = threading.local()
+
+
+def _no_mmap_audit_hook(event: str, _args: tuple[Any, ...]) -> None:
+    if event == "mmap.__new__":
+        if _NO_MMAP_PROCESS_WIDE or getattr(_NO_MMAP_TLS, "depth", 0) > 0:
+            raise RuntimeError("FORBIDDEN: mmap.__new__ attempted during zero-mmap export")
+
+
+def _ensure_no_mmap_audit_hook() -> None:
+    global _NO_MMAP_HOOK_INSTALLED
+    if _NO_MMAP_HOOK_INSTALLED:
+        return
+    with _NO_MMAP_LOCK:
+        if not _NO_MMAP_HOOK_INSTALLED:
+            sys.addaudithook(_no_mmap_audit_hook)
+            _NO_MMAP_HOOK_INSTALLED = True
+
+
+def install_process_no_mmap_hook() -> None:
+    """Install the single audit hook and enforce zero ``mmap.__new__`` process-wide."""
+    global _NO_MMAP_PROCESS_WIDE
+    _ensure_no_mmap_audit_hook()
+    _NO_MMAP_PROCESS_WIDE = True
+
+
+class ScopedNoMmapGuard:
+    """Thread-scoped context manager forbidding ``mmap.__new__`` without poisoning unrelated tests."""
+
+    def __enter__(self) -> ScopedNoMmapGuard:
+        _ensure_no_mmap_audit_hook()
+        _NO_MMAP_TLS.depth = int(getattr(_NO_MMAP_TLS, "depth", 0)) + 1
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        depth = int(getattr(_NO_MMAP_TLS, "depth", 0))
+        _NO_MMAP_TLS.depth = max(0, depth - 1)
+
+
+@dataclass(frozen=True)
+class _LazyStorageRef:
+    storage_key: str
+    dtype: torch.dtype
+    elem_count: int
+    location: str
+
+
+@dataclass(frozen=True)
+class _LazyTensorRef:
+    storage: _LazyStorageRef
+    storage_offset: int
+    shape: tuple[int, ...]
+    stride: tuple[int, ...]
+
+
+def _validate_nonneg_int(val: Any, *, label: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise ValueError(f"Invalid {label}: expected non-negative int, got {val!r}")
+    return val
+
+
+def _validate_storage_key(raw_key: Any) -> str:
+    if not isinstance(raw_key, str) or not raw_key or "\x00" in raw_key:
+        raise ValueError(f"Invalid storage key in checkpoint metadata: {raw_key!r}")
+    if "/" in raw_key or "\\" in raw_key or ".." in Path(raw_key).parts or raw_key in (".", ".."):
+        raise ValueError(f"Unsafe storage key in checkpoint metadata: {raw_key!r}")
+    return raw_key
+
+
+def _expected_contiguous_strides(shape: tuple[int, ...]) -> tuple[int, ...]:
+    if not shape:
+        return ()
+    strides = [1] * len(shape)
+    for i in range(len(shape) - 2, -1, -1):
+        strides[i] = strides[i + 1] * shape[i + 1]
+    return tuple(strides)
+
+
+def _rebuild_lazy_tensor_v2(
+    storage: Any,
+    storage_offset: int,
+    size: Any,
+    stride: Any,
+    _requires_grad: bool = False,
+    _backward_hooks: Any = None,
+    _metadata: Any = None,
+) -> _LazyTensorRef:
+    if not isinstance(storage, _LazyStorageRef):
+        raise pickle.UnpicklingError(f"Unexpected storage object in tensor rebuild: {type(storage).__name__}")
+    off = _validate_nonneg_int(storage_offset, label="storage_offset")
+    dims = tuple(_validate_nonneg_int(d, label="tensor dimension") for d in size)
+    if any(isinstance(s, bool) or not isinstance(s, int) for s in stride):
+        raise ValueError(f"Invalid tensor stride entries: {stride!r}")
+    strides = tuple(int(s) for s in stride)
+    if len(strides) != len(dims):
+        raise ValueError(f"Tensor shape {dims} and stride {strides} rank mismatch")
+    return _LazyTensorRef(storage=storage, storage_offset=off, shape=dims, stride=strides)
+
+
+def _rebuild_lazy_tensor(
+    storage: Any,
+    storage_offset: int,
+    size: Any,
+    stride: Any,
+) -> _LazyTensorRef:
+    return _rebuild_lazy_tensor_v2(storage, storage_offset, size, stride)
+
+
+class _InertStorageSentinel:
+    """Non-instantiable sentinel blocking pickle REDUCE calls on ``torch.*Storage``."""
+
+    __slots__ = ()
+
+    def __new__(cls, *_args: Any, **_kwargs: Any) -> Any:
+        raise pickle.UnpicklingError(f"Direct instantiation of storage global {cls.__name__} is disallowed")
+
+
+def _make_storage_sentinel(name: str) -> type:
+    return type(name, (_InertStorageSentinel,), {"__slots__": ()})
+
+
+_SENTINEL_FLOAT_STORAGE = _make_storage_sentinel("FloatStorage")
+_SENTINEL_BFLOAT16_STORAGE = _make_storage_sentinel("BFloat16Storage")
+_SENTINEL_HALF_STORAGE = _make_storage_sentinel("HalfStorage")
+_SENTINEL_LONG_STORAGE = _make_storage_sentinel("LongStorage")
+_SENTINEL_INT_STORAGE = _make_storage_sentinel("IntStorage")
+_SENTINEL_SHORT_STORAGE = _make_storage_sentinel("ShortStorage")
+_SENTINEL_CHAR_STORAGE = _make_storage_sentinel("CharStorage")
+_SENTINEL_BYTE_STORAGE = _make_storage_sentinel("ByteStorage")
+_SENTINEL_BOOL_STORAGE = _make_storage_sentinel("BoolStorage")
+
+_STORAGE_DTYPE_MAP: dict[Any, torch.dtype] = {
+    _SENTINEL_FLOAT_STORAGE: torch.float32,
+    _SENTINEL_BFLOAT16_STORAGE: torch.bfloat16,
+    _SENTINEL_HALF_STORAGE: torch.float16,
+    _SENTINEL_LONG_STORAGE: torch.int64,
+    _SENTINEL_INT_STORAGE: torch.int32,
+    _SENTINEL_SHORT_STORAGE: torch.int16,
+    _SENTINEL_CHAR_STORAGE: torch.int8,
+    _SENTINEL_BYTE_STORAGE: torch.uint8,
+    _SENTINEL_BOOL_STORAGE: torch.bool,
+}
+
+_ALLOWED_PICKLE_GLOBALS: dict[tuple[str, str], Any] = {
+    ("torch._utils", "_rebuild_tensor_v2"): _rebuild_lazy_tensor_v2,
+    ("torch._utils", "_rebuild_tensor"): _rebuild_lazy_tensor,
+    ("torch", "FloatStorage"): _SENTINEL_FLOAT_STORAGE,
+    ("torch", "BFloat16Storage"): _SENTINEL_BFLOAT16_STORAGE,
+    ("torch", "HalfStorage"): _SENTINEL_HALF_STORAGE,
+    ("torch", "LongStorage"): _SENTINEL_LONG_STORAGE,
+    ("torch", "IntStorage"): _SENTINEL_INT_STORAGE,
+    ("torch", "ShortStorage"): _SENTINEL_SHORT_STORAGE,
+    ("torch", "CharStorage"): _SENTINEL_CHAR_STORAGE,
+    ("torch", "ByteStorage"): _SENTINEL_BYTE_STORAGE,
+    ("torch", "BoolStorage"): _SENTINEL_BOOL_STORAGE,
+    ("collections", "OrderedDict"): collections.OrderedDict,
+    ("builtins", "dict"): builtins.dict,
+    ("builtins", "set"): builtins.set,
+    ("builtins", "frozenset"): builtins.frozenset,
+    ("builtins", "slice"): builtins.slice,
+    ("pathlib", "PosixPath"): pathlib.PosixPath,
+    ("pathlib", "WindowsPath"): pathlib.WindowsPath,
+}
+
+
+class _RestrictedMetaUnpickler(pickle.Unpickler):
+    """Fail-closed unpickler for PyTorch ZIP ``data.pkl`` metadata with strict global allowlist."""
+
+    def find_class(self, module: str, name: str) -> Any:
+        key = (module, name)
+        if key not in _ALLOWED_PICKLE_GLOBALS:
+            raise pickle.UnpicklingError(f"Disallowed global in checkpoint metadata: {module}.{name}")
+        return _ALLOWED_PICKLE_GLOBALS[key]
+
+    def persistent_load(self, saved_id: Any) -> _LazyStorageRef:
+        if not isinstance(saved_id, tuple) or len(saved_id) < 5 or saved_id[0] != "storage":
+            raise pickle.UnpicklingError(f"Disallowed persistent_load payload in checkpoint: {saved_id!r}")
+        storage_type, raw_key, location, raw_elem_count = saved_id[1], saved_id[2], saved_id[3], saved_id[4]
+        dtype = _STORAGE_DTYPE_MAP.get(storage_type)
+        if dtype is None:
+            raise pickle.UnpicklingError(f"Disallowed storage type in checkpoint metadata: {storage_type!r}")
+        storage_key = _validate_storage_key(raw_key)
+        elem_count = _validate_nonneg_int(raw_elem_count, label="elem_count")
+        return _LazyStorageRef(
+            storage_key=storage_key,
+            dtype=dtype,
+            elem_count=elem_count,
+            location=str(location),
+        )
+
+
+def _strip_orig_mod(key: str) -> str:
+    return ".".join(part for part in key.split(".") if part != "_orig_mod")
+
+
+def _collect_storage_keys(obj: Any, out: set[str]) -> None:
+    if isinstance(obj, _LazyTensorRef):
+        out.add(obj.storage.storage_key)
+    elif isinstance(obj, dict):
+        for val in obj.values():
+            _collect_storage_keys(val, out)
+    elif isinstance(obj, (list, tuple, set, frozenset)):
+        for item in obj:
+            _collect_storage_keys(item, out)
+
+
+def _read_zip_exact(zf: zipfile.ZipFile, entry_name: str, byte_offset: int, need_bytes: int) -> bytearray:
+    buf = bytearray(need_bytes)
+    mv = memoryview(buf)
+    with zf.open(entry_name, "r") as stream:
+        remaining_skip = byte_offset
+        while remaining_skip > 0:
+            chunk = stream.read(min(_STREAM_CHUNK_BYTES, remaining_skip))
+            if not chunk:
+                raise EOFError(f"Unexpected EOF skipping {entry_name!r} at offset {byte_offset}")
+            remaining_skip -= len(chunk)
+        written = 0
+        while written < need_bytes:
+            chunk = stream.read(min(_STREAM_CHUNK_BYTES, need_bytes - written))
+            if not chunk:
+                raise EOFError(f"Unexpected EOF reading {entry_name!r}: got {written}/{need_bytes} bytes")
+            mv[written : written + len(chunk)] = chunk
+            written += len(chunk)
+    return buf
+
+
+class StreamingPtZipStore:
+    """Zero-mmap lazy ZIP reader for ``model_state_dict`` inside a PyTorch ``.pt`` archive."""
+
+    def __init__(self, pt_path: Path | str):
+        self.pt_path = Path(pt_path)
+        self._zf: zipfile.ZipFile | None = zipfile.ZipFile(self.pt_path, mode="r")
+        self._refs: dict[str, _LazyTensorRef] = {}
+        self._model_storage_keys: set[str] = set()
+        self.optimizer_storage_keys: set[str] = set()
+        self.opened_storage_keys: set[str] = set()
+        self._prefix = ""
+
+        try:
+            names = self._zf.namelist()
+            pkl_entries = [n for n in names if n == "data.pkl" or n.endswith("/data.pkl")]
+            if len(pkl_entries) != 1:
+                raise ValueError(f"Expected exactly 1 data.pkl in {self.pt_path.name}, found {len(pkl_entries)}")
+            pkl_name = pkl_entries[0]
+            if ".." in Path(pkl_name).parts or pkl_name.startswith(("/", "\\")):
+                raise ValueError(f"Unsafe data.pkl entry path in archive: {pkl_name!r}")
+            self._prefix = pkl_name[: -len("data.pkl")]
+            pkl_info = self._zf.getinfo(pkl_name)
+            if pkl_info.file_size > _MAX_DATA_PKL_BYTES:
+                raise ValueError(f"Checkpoint data.pkl ({pkl_info.file_size} bytes) exceeds cap ({_MAX_DATA_PKL_BYTES})")
+            with self._zf.open(pkl_name, "r") as pf:
+                pkl_bytes = pf.read(_MAX_DATA_PKL_BYTES + 1)
+            if len(pkl_bytes) > _MAX_DATA_PKL_BYTES:
+                raise ValueError("Checkpoint data.pkl exceeded size cap while reading")
+            payload = _RestrictedMetaUnpickler(io.BytesIO(pkl_bytes)).load()
+            if not isinstance(payload, dict):
+                raise ValueError(f"Expected dict root in checkpoint metadata, got {type(payload).__name__}")
+            raw_sd = payload.get("model_state_dict")
+            if not isinstance(raw_sd, dict) or not raw_sd:
+                raise ValueError("Checkpoint is missing a non-empty 'model_state_dict'")
+            for raw_k, ref in raw_sd.items():
+                if not isinstance(raw_k, str) or not isinstance(ref, _LazyTensorRef):
+                    raise ValueError(f"Invalid entry in model_state_dict: {raw_k!r}")
+                clean_k = _strip_orig_mod(raw_k)
+                if clean_k in self._refs:
+                    raise ValueError(f"Duplicate key in model_state_dict after _orig_mod stripping: {clean_k!r}")
+                self._refs[clean_k] = ref
+                self._model_storage_keys.add(ref.storage.storage_key)
+
+            _collect_storage_keys(payload.get("optimizer_state_dict"), self.optimizer_storage_keys)
+
+            self.step = int(payload.get("step", 0) or 0)
+            self.tokens_seen = int(payload.get("tokens_seen", 0) or 0)
+            self.tokenizer_sha256 = str(payload.get("tokenizer_sha256") or "")
+            self.manifest_sha256 = str(payload.get("manifest_sha256") or "")
+            extra = payload.get("extra") if isinstance(payload.get("extra"), dict) else {}
+            self.extra: dict[str, Any] = extra
+            self.run_id = str(extra.get("run_id") or "")
+            run_cfg = extra.get("run_config") if isinstance(extra.get("run_config"), dict) else {}
+            model_cfg = run_cfg.get("model_config")
+            self.model_config: dict[str, Any] | None = dict(model_cfg) if isinstance(model_cfg, dict) else None
+            doc_start = extra.get("document_start")
+            self.document_start: dict[str, Any] | None = dict(doc_start) if isinstance(doc_start, dict) else None
+            loader_sd = payload.get("loader_state_dict")
+            if isinstance(loader_sd, dict) and loader_sd.get("doc_shuffle"):
+                raw_bos = loader_sd.get("bos_id")
+                self.shuffled_start_id: int | None = int(raw_bos) if raw_bos is not None else None
+            else:
+                self.shuffled_start_id = None
+        except BaseException:
+            self.close()
+            raise
+
+    def __enter__(self) -> StreamingPtZipStore:
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.close()
+
+    def __contains__(self, key: str) -> bool:
+        return key in self._refs
+
+    def keys(self) -> KeysView[str]:
+        return self._refs.keys()
+
+    def shape(self, key: str) -> tuple[int, ...]:
+        return self._refs[key].shape
+
+    def _entry_for_ref(self, ref: _LazyTensorRef) -> tuple[str, zipfile.ZipInfo, int]:
+        if self._zf is None:
+            raise RuntimeError("StreamingPtZipStore is already closed")
+        sk = ref.storage.storage_key
+        if sk in self.optimizer_storage_keys and sk not in self._model_storage_keys:
+            raise RuntimeError(f"Refusing to open optimizer storage entry: {sk!r}")
+        entry_name = f"{self._prefix}data/{sk}"
+        info = self._zf.getinfo(entry_name)
+        itemsize = torch.empty((), dtype=ref.storage.dtype).element_size()
+        expected_bytes = ref.storage.elem_count * itemsize
+        if info.file_size < expected_bytes:
+            raise ValueError(
+                f"Storage entry {entry_name!r} is truncated: {info.file_size} < {expected_bytes} bytes"
+            )
+        return entry_name, info, itemsize
+
+    def get(self, key: str) -> torch.Tensor:
+        ref = self._refs[key]
+        expected_strides = _expected_contiguous_strides(ref.shape)
+        for dim, st, exp in zip(ref.shape, ref.stride, expected_strides):
+            if dim > 1 and st != exp:
+                raise ValueError(f"Non-contiguous tensor {key!r}: shape={ref.shape}, stride={ref.stride}")
+        numel = 1
+        for d in ref.shape:
+            numel *= d
+        if ref.storage_offset + numel > ref.storage.elem_count:
+            raise ValueError(
+                f"Tensor {key!r} exceeds storage bounds: "
+                f"{ref.storage_offset} + {numel} > {ref.storage.elem_count}"
+            )
+        if numel == 0:
+            return torch.empty(ref.shape, dtype=ref.storage.dtype)
+        entry_name, _info, itemsize = self._entry_for_ref(ref)
+        self.opened_storage_keys.add(ref.storage.storage_key)
+        buf = _read_zip_exact(self._zf, entry_name, ref.storage_offset * itemsize, numel * itemsize)  # type: ignore[arg-type]
+        return torch.frombuffer(buf, dtype=ref.storage.dtype, count=numel).reshape(ref.shape)
+
+    def get_row_slice(self, key: str, start: int, end: int) -> torch.Tensor:
+        ref = self._refs[key]
+        if len(ref.shape) < 2:
+            raise ValueError(f"get_row_slice requires >=2D tensor, got {key!r} shape {ref.shape}")
+        if isinstance(start, bool) or isinstance(end, bool) or not (0 <= start <= end <= ref.shape[0]):
+            raise ValueError(f"Invalid row slice [{start}:{end}] for {key!r} shape {ref.shape}")
+        expected_strides = _expected_contiguous_strides(ref.shape)
+        for dim, st, exp in zip(ref.shape[1:], ref.stride[1:], expected_strides[1:]):
+            if dim > 1 and st != exp:
+                raise ValueError(f"Non-contiguous inner dims for {key!r}: shape={ref.shape}, stride={ref.stride}")
+        row_count = end - start
+        if (ref.shape[0] > 1 or row_count > 1) and ref.stride[0] != expected_strides[0]:
+            raise ValueError(f"Non-contiguous row stride for {key!r}: shape={ref.shape}, stride={ref.stride}")
+        row_elems = expected_strides[0]
+        slice_elems = row_count * row_elems
+        elem_offset = ref.storage_offset + start * row_elems
+        if elem_offset + slice_elems > ref.storage.elem_count:
+            raise ValueError(
+                f"Row slice [{start}:{end}] of {key!r} exceeds storage bounds: "
+                f"{elem_offset} + {slice_elems} > {ref.storage.elem_count}"
+            )
+        out_shape = (row_count,) + ref.shape[1:]
+        if slice_elems == 0:
+            return torch.empty(out_shape, dtype=ref.storage.dtype)
+        entry_name, _info, itemsize = self._entry_for_ref(ref)
+        self.opened_storage_keys.add(ref.storage.storage_key)
+        buf = _read_zip_exact(self._zf, entry_name, elem_offset * itemsize, slice_elems * itemsize)  # type: ignore[arg-type]
+        return torch.frombuffer(buf, dtype=ref.storage.dtype, count=slice_elems).reshape(out_shape)
+
+    def close(self) -> None:
+        zf = self._zf
+        self._zf = None
+        if zf is not None:
+            zf.close()
+        self._refs.clear()
+
+
+def _write_json_atomic_confined(target_path: str, payload: dict[str, Any], *, root_pfx: str) -> None:
+    if not target_path.startswith(root_pfx):
+        raise ValueError("Receipt path escapes allowed_root")
+    target = Path(target_path)
+    nonce = f"{os.getpid()}-{secrets.token_hex(4)}"
+    tmp_str = os.path.abspath(str(target.with_name(f"{target.name}.{nonce}.tmp")))
+    if not tmp_str.startswith(root_pfx):
+        raise ValueError("Receipt temp path escapes allowed_root")
+    data = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+    flags = (
+        os.O_CREAT
+        | os.O_EXCL
+        | os.O_WRONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    fd = os.open(tmp_str, flags, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("Receipt temp target is not a regular file")
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    try:
+        os.replace(tmp_str, target_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_str)
+        except OSError:
+            pass
+        raise
+
+
+def _read_confined_config(config_path: str, *, root_pfx: str) -> dict[str, Any]:
+    if not config_path.startswith(root_pfx):
+        raise ValueError("base_config_path escapes allowed_root")
+    st_l = os.lstat(config_path)
+    if stat.S_ISLNK(st_l.st_mode) or (int(getattr(st_l, "st_file_attributes", 0) or 0) & REPARSE_FLAG):
+        raise ValueError("Refusing symlink/reparse in base_config_path")
+    if not stat.S_ISREG(st_l.st_mode):
+        raise ValueError("base_config_path must be a regular file")
+    if int(st_l.st_size) > _MAX_CONFIG_BYTES:
+        raise ValueError(f"base_config_path ({st_l.st_size} bytes) exceeds cap ({_MAX_CONFIG_BYTES})")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(config_path, flags)
+    with os.fdopen(fd, "rb") as fh:
+        raw = fh.read(_MAX_CONFIG_BYTES + 1)
+    if len(raw) > _MAX_CONFIG_BYTES:
+        raise ValueError("base_config_path exceeded size cap during read")
+    doc = json.loads(raw.decode("utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError("base_config_path must contain a JSON object")
+    return doc
+
+
+def export_checkpoint_to_cpu_gguf(
+    state_path: Path | str,
+    tokenizer_dir: Path | str,
+    out_gguf_path: Path | str,
+    *,
+    allowed_root: Path | str,
+    configure_chat: bool = True,
+    base_config_path: Path | str | None = None,
+    role: str = "chat",
+    model_name: str | None = None,
+) -> dict[str, Any]:
+    """Export a PyTorch ``.pt`` checkpoint directly to a mixed Q4_0/Q8_0 CPU GGUF with zero mmap."""
+    root_real, root_pfx, root_nc, root_pfx_nc = resolve_root_dir(allowed_root, label="allowed_root")
+
+    assert_no_symlink_or_reparse_chain(state_path, label="state_path", allowed_root=root_real)
+    resolved_state = reanchor_under_root(
+        state_path, root_real, root_pfx, root_nc, root_pfx_nc, label="state_path"
+    )
+    if not resolved_state.startswith(root_pfx):
+        raise ValueError("state_path escapes allowed_root")
+
+    assert_no_symlink_or_reparse_chain(tokenizer_dir, label="tokenizer_dir", allowed_root=root_real)
+    resolved_tok_dir = reanchor_under_root(
+        tokenizer_dir, root_real, root_pfx, root_nc, root_pfx_nc, label="tokenizer_dir"
+    )
+    if not resolved_tok_dir.startswith(root_pfx):
+        raise ValueError("tokenizer_dir escapes allowed_root")
+
+    assert_no_symlink_or_reparse_chain(out_gguf_path, label="out_gguf_path", allowed_root=root_real)
+    resolved_out_gguf = reanchor_under_root(
+        out_gguf_path, root_real, root_pfx, root_nc, root_pfx_nc, label="out_gguf_path"
+    )
+    if not resolved_out_gguf.startswith(root_pfx):
+        raise ValueError("out_gguf_path escapes allowed_root")
+    out_parent = os.path.dirname(resolved_out_gguf)
+    if out_parent != root_real and not out_parent.startswith(root_pfx):
+        raise ValueError("out_gguf_path parent escapes allowed_root")
+
+    resolved_base_cfg: str | None = None
+    if base_config_path is not None:
+        assert_no_symlink_or_reparse_chain(base_config_path, label="base_config_path", allowed_root=root_real)
+        resolved_base_cfg = reanchor_under_root(
+            base_config_path, root_real, root_pfx, root_nc, root_pfx_nc, label="base_config_path"
+        )
+        if not resolved_base_cfg.startswith(root_pfx):
+            raise ValueError("base_config_path escapes allowed_root")
+
+    receipt_path = os.path.abspath(f"{resolved_out_gguf}.receipt.json")
+    if not receipt_path.startswith(root_pfx):
+        raise ValueError("receipt_path escapes allowed_root")
+    assert_no_symlink_or_reparse_chain(receipt_path, label="receipt_path", allowed_root=root_real)
+
+    if not os.path.isfile(resolved_state):
+        raise FileNotFoundError(f"Checkpoint state file not found: {Path(resolved_state).name}")
+    if not os.path.isdir(resolved_tok_dir):
+        raise FileNotFoundError(f"Tokenizer directory not found: {Path(resolved_tok_dir).name}")
+
+    with ScopedNoMmapGuard(), StreamingPtZipStore(resolved_state) as pt_store:
+        tok_sha = compute_tokenizer_sha256(Path(resolved_tok_dir))
+        if pt_store.tokenizer_sha256 and tok_sha != pt_store.tokenizer_sha256:
+            raise ValueError(
+                f"Tokenizer SHA-256 mismatch: checkpoint={pt_store.tokenizer_sha256}, tokenizer={tok_sha}"
+            )
+
+        if resolved_base_cfg is not None:
+            config = _read_confined_config(resolved_base_cfg, root_pfx=root_pfx)
+        elif pt_store.model_config is not None:
+            config = dict(pt_store.model_config)
+            config.pop("__recorded__", None)
+        else:
+            raise ValueError(
+                "Missing model configuration: provide base_config_path or checkpoint extra.run_config.model_config"
+            )
+
+        config.setdefault("model_type", "orrery")
+        if config.get("model_type") != "orrery":
+            raise ValueError(f"Expected model_type='orrery', got {config.get('model_type')!r}")
+        if not (
+            config.get("prelude_layer_types")
+            or config.get("trunk_layer_types")
+            or config.get("coda_layer_types")
+        ):
+            config = OrreryConfig(**config).to_dict()
+
+        tok = PreTrainedTokenizerFast.from_pretrained(resolved_tok_dir, local_files_only=True)
+        if configure_chat:
+            configure_chat_tokenizer(tok, True)
+            if tok.bos_token_id is None or tok.eos_token_id is None:
+                raise ValueError("Configured chat tokenizer must define bos_token_id and eos_token_id")
+            config["bos_token_id"] = int(tok.bos_token_id)
+            config["eos_token_id"] = int(tok.eos_token_id)
+            ds = config.get("document_start")
+            if isinstance(ds, dict) and ds.get("kind") == "bos" and ds.get("id") != int(tok.bos_token_id):
+                config["document_start"] = {**ds, "id": int(tok.bos_token_id)}
+        elif pt_store.document_start is not None and "document_start" not in config:
+            config["document_start"] = dict(pt_store.document_start)
+
+        if len(tok) != int(config["vocab_size"]):
+            raise ValueError(
+                f"Tokenizer vocab size ({len(tok)}) does not match config vocab_size ({config['vocab_size']})"
+            )
+
+        os.makedirs(out_parent, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=out_parent) as stage_str:
+            stage_dir = Path(stage_str)
+            cfg_out = os.path.abspath(str(stage_dir / "config.json"))
+            if not cfg_out.startswith(root_pfx):
+                raise ValueError("Staging config.json escapes allowed_root")
+            Path(cfg_out).write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+            tok.save_pretrained(stage_dir)
+            export_res = export_orrery_to_gguf(
+                stage_dir,
+                Path(resolved_out_gguf),
+                outtype="q4_q8_cpu",
+                model_name=model_name or Path(resolved_state).stem,
+                role=role,
+                write_modelfile=False,
+                tensor_store=pt_store,
+                source_step=pt_store.step,
+                allowed_root=Path(root_real),
+            )
+
+        hdr = read_gguf_header(Path(resolved_out_gguf))
+        if hdr["version"] != 3:
+            raise RuntimeError(f"GGUF verification failed: expected version 3, got {hdr['version']}")
+        if hdr["tensor_count"] != export_res["tensor_count"]:
+            raise RuntimeError(
+                f"GGUF verification failed: tensor_count {hdr['tensor_count']} != {export_res['tensor_count']}"
+            )
+        if hdr["metadata"].get("general.file_type") != LLAMA_FTYPE_MOSTLY_Q4_0:
+            raise RuntimeError(
+                f"GGUF verification failed: general.file_type={hdr['metadata'].get('general.file_type')!r} "
+                f"!= {LLAMA_FTYPE_MOSTLY_Q4_0}"
+            )
+        if hdr["metadata"].get("orrery.training.source_step") != int(pt_store.step):
+            raise RuntimeError(
+                f"GGUF verification failed: orrery.training.source_step="
+                f"{hdr['metadata'].get('orrery.training.source_step')!r} != {int(pt_store.step)}"
+            )
+
+        tensors = hdr["tensors"].values()
+        q4_count = sum(1 for t in tensors if t["type"] == GGML_TYPE_Q4_0)
+        q8_count = sum(1 for t in tensors if t["type"] == GGML_TYPE_Q8_0)
+        f32_count = sum(1 for t in tensors if t["type"] == GGML_TYPE_F32)
+
+        receipt: dict[str, Any] = {
+            "schema": "orrery_cpu_gguf_export_receipt_v1",
+            "state_file": Path(resolved_state).name,
+            "tokenizer_dir": Path(resolved_tok_dir).name,
+            "output_file": Path(resolved_out_gguf).name,
+            "step": int(pt_store.step),
+            "tokens_seen": int(pt_store.tokens_seen),
+            "run_id": pt_store.run_id,
+            "tokenizer_sha256": tok_sha,
+            "manifest_sha256": pt_store.manifest_sha256,
+            "bos_token_id": int(hdr["metadata"]["tokenizer.ggml.bos_token_id"]),
+            "eos_token_id": int(hdr["metadata"]["tokenizer.ggml.eos_token_id"]),
+            "tensor_count": int(hdr["tensor_count"]),
+            "kv_count": int(hdr["kv_count"]),
+            "file_size_bytes": int(export_res["file_size_bytes"]),
+            "q4_tensor_count": q4_count,
+            "q8_tensor_count": q8_count,
+            "f32_tensor_count": f32_count,
+            "header_verified": True,
+        }
+        _write_json_atomic_confined(receipt_path, receipt, root_pfx=root_pfx)
+        return receipt
+
+
+def main(argv: list[str] | None = None) -> int:
+    install_process_no_mmap_hook()
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--state", type=Path, required=True)
+    p.add_argument("--tokenizer", type=Path, required=True)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--allowed-root", type=Path, required=True)
+    p.add_argument("--base-config", type=Path, default=None)
+    p.add_argument("--role", choices=["auto", "chat", "base"], default="chat")
+    p.add_argument("--name", type=str, default=None)
+    p.add_argument("--no-configure-chat", action="store_true")
+    args = p.parse_args(argv)
+    receipt = export_checkpoint_to_cpu_gguf(
+        args.state,
+        args.tokenizer,
+        args.out,
+        allowed_root=args.allowed_root,
+        configure_chat=not args.no_configure_chat,
+        base_config_path=args.base_config,
+        role=args.role,
+        model_name=args.name,
+    )
+    print(json.dumps(receipt))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -78,11 +78,14 @@ GGUF_TYPE_FLOAT64 = 12
 # GGML tensor quantization types (ggml.h)
 GGML_TYPE_F32 = 0
 GGML_TYPE_F16 = 1
+GGML_TYPE_Q4_0 = 2
+GGML_TYPE_Q8_0 = 8
 GGML_TYPE_BF16 = 30
 
 # llama_ftype (llama.h -> general.file_type)
 LLAMA_FTYPE_ALL_F32 = 0
 LLAMA_FTYPE_MOSTLY_F16 = 1
+LLAMA_FTYPE_MOSTLY_Q4_0 = 2
 LLAMA_FTYPE_MOSTLY_BF16 = 32
 
 # llama_token_type (llama-vocab.h)
@@ -108,6 +111,7 @@ OUTTYPE_MAP = {
     "f32": (GGML_TYPE_F32, LLAMA_FTYPE_ALL_F32),
     "f16": (GGML_TYPE_F16, LLAMA_FTYPE_MOSTLY_F16),
     "bf16": (GGML_TYPE_BF16, LLAMA_FTYPE_MOSTLY_BF16),
+    "q4_q8_cpu": (GGML_TYPE_Q8_0, LLAMA_FTYPE_MOSTLY_Q4_0),
 }
 
 
@@ -119,6 +123,68 @@ def _align_up(offset: int, alignment: int = GGUF_DEFAULT_ALIGNMENT) -> int:
 def _pack_string(s: str) -> bytes:
     raw = s.encode("utf-8")
     return struct.pack("<Q", len(raw)) + raw
+
+
+def quantize_q8_0_bytes(tensor: torch.Tensor) -> bytes:
+    """Quantize a tensor to GGML Q8_0 (32-element blocks: ``<f2`` scale + 32 ``int8``, 34 bytes/block)."""
+    t = tensor.detach().cpu().to(torch.float32)
+    if t.numel() > 0 and not bool(torch.isfinite(t).all().item()):
+        raise ValueError("Q8_0 quantization requires finite tensor values")
+    x = t.contiguous().numpy().reshape(-1)
+    if x.size % 32 != 0:
+        raise ValueError(f"Q8_0 quantization requires numel divisible by 32, got {x.size}")
+    if x.size == 0:
+        return b""
+    blocks = x.reshape(-1, 32)
+    amax = np.max(np.abs(blocks), axis=1)
+    d = (amax / 127.0).astype("<f2")
+    d_f32 = d.astype(np.float32)
+    inv_d = np.divide(1.0, d_f32, out=np.zeros_like(d_f32), where=d_f32 != 0.0)
+    qs = np.clip(np.rint(blocks * inv_d[:, None]), -128, 127).astype(np.int8)
+    out = np.empty(blocks.shape[0], dtype=[("d", "<f2"), ("qs", "i1", (32,))])
+    out["d"] = d
+    out["qs"] = qs
+    return out.tobytes()
+
+
+def quantize_q4_0_bytes(tensor: torch.Tensor) -> bytes:
+    """Quantize a tensor to GGML Q4_0 (32-element blocks: ``<f2`` scale + 16 packed nibble bytes, 18 bytes/block)."""
+    t = tensor.detach().cpu().to(torch.float32)
+    if t.numel() > 0 and not bool(torch.isfinite(t).all().item()):
+        raise ValueError("Q4_0 quantization requires finite tensor values")
+    x = t.contiguous().numpy().reshape(-1)
+    if x.size % 32 != 0:
+        raise ValueError(f"Q4_0 quantization requires numel divisible by 32, got {x.size}")
+    if x.size == 0:
+        return b""
+    blocks = x.reshape(-1, 32)
+    idx = np.argmax(np.abs(blocks), axis=1)
+    max_signed = blocks[np.arange(blocks.shape[0]), idx]
+    d = (max_signed / -8.0).astype("<f2")
+    d_f32 = d.astype(np.float32)
+    inv_d = np.divide(1.0, d_f32, out=np.zeros_like(d_f32), where=d_f32 != 0.0)
+    xi = np.clip(np.trunc(blocks * inv_d[:, None] + 8.5), 0, 15).astype(np.uint8)
+    packed = (xi[:, :16] | (xi[:, 16:] << 4)).astype(np.uint8)
+    out = np.empty(blocks.shape[0], dtype=[("d", "<f2"), ("qs", "u1", (16,))])
+    out["d"] = d
+    out["qs"] = packed
+    return out.tobytes()
+
+
+def _select_tensor_ggml_type(
+    gguf_name: str,
+    pytorch_shape: tuple[int, ...],
+    requested_type: int,
+    outtype_key: str,
+) -> int:
+    """Select per-tensor GGML dtype for ``outtype='q4_q8_cpu'`` (leaving F32 tensors untouched)."""
+    if outtype_key != "q4_q8_cpu" or requested_type == GGML_TYPE_F32:
+        return requested_type
+    if len(pytorch_shape) < 2 or int(pytorch_shape[-1]) % 32 != 0:
+        return GGML_TYPE_F32
+    if ".ffn_" in gguf_name and ("_exps." in gguf_name or "_shexp." in gguf_name):
+        return GGML_TYPE_Q4_0
+    return GGML_TYPE_Q8_0
 
 
 def _tensor_to_ggml_bytes(tensor: torch.Tensor, ggml_type: int) -> bytes:
@@ -134,6 +200,10 @@ def _tensor_to_ggml_bytes(tensor: torch.Tensor, ggml_type: int) -> bytes:
         # Pure-PyTorch bfloat16 bit view (zero external ml_dtypes dependency)
         arr = t.to(torch.bfloat16).contiguous().view(torch.uint16).numpy().astype("<u2", copy=False)
         return arr.tobytes()
+    if ggml_type == GGML_TYPE_Q8_0:
+        return quantize_q8_0_bytes(t)
+    if ggml_type == GGML_TYPE_Q4_0:
+        return quantize_q4_0_bytes(t)
     raise ValueError(f"Unsupported output ggml_type={ggml_type}")
 
 
@@ -141,6 +211,11 @@ _GGML_ITEM_BYTES = {
     GGML_TYPE_F32: 4,
     GGML_TYPE_F16: 2,
     GGML_TYPE_BF16: 2,
+}
+
+_GGML_BLOCK_SPEC: dict[int, tuple[int, int]] = {
+    GGML_TYPE_Q4_0: (32, 18),
+    GGML_TYPE_Q8_0: (32, 34),
 }
 
 
@@ -202,14 +277,23 @@ class GGUFWriter:
     ) -> None:
         if len(pytorch_shape) == 0 or len(pytorch_shape) > 4:
             raise ValueError(f"Tensor {name!r} has unsupported rank {len(pytorch_shape)}")
-        if ggml_type not in _GGML_ITEM_BYTES:
-            raise ValueError(f"Unsupported output ggml_type={ggml_type}")
         # PyTorch C-contiguous shape (d_{k-1}, ..., d_0) maps to GGML ne = (d_0, ..., d_{k-1})
         ggml_dims = tuple(int(d) for d in reversed(pytorch_shape))
         numel = 1
         for d in pytorch_shape:
             numel *= int(d)
-        nbytes = numel * _GGML_ITEM_BYTES[ggml_type]
+        if ggml_type in _GGML_ITEM_BYTES:
+            nbytes = numel * _GGML_ITEM_BYTES[ggml_type]
+        elif ggml_type in _GGML_BLOCK_SPEC:
+            block_elems, block_bytes = _GGML_BLOCK_SPEC[ggml_type]
+            if int(pytorch_shape[-1]) % block_elems != 0 or numel % block_elems != 0:
+                raise ValueError(
+                    f"Tensor {name!r} shape {pytorch_shape} is not divisible by block size {block_elems} "
+                    f"for ggml_type={ggml_type}"
+                )
+            nbytes = (numel // block_elems) * block_bytes
+        else:
+            raise ValueError(f"Unsupported output ggml_type={ggml_type}")
         self._tensors.append(
             _TensorRecord(name=name, ggml_dims=ggml_dims, ggml_type=ggml_type, nbytes=nbytes, producer=producer)
         )
@@ -1177,6 +1261,8 @@ def export_orrery_to_gguf(
     tree2_budget_receipt: Path | None = None,
     tree2_lazy_pregate_receipt: Path | None = None,
     allowed_root: Path | None = None,
+    tensor_store: Any | None = None,
+    source_step: int | None = None,
 ) -> dict[str, Any]:
     """Export an Orrery HF checkpoint directory to a GGUF v3 file.
 
@@ -1258,7 +1344,8 @@ def export_orrery_to_gguf(
         arch = "qwen3"
 
     tok_payload = _load_tokenizer_payload(ckpt_dir, vocab_size=vocab_size, cfg=cfg, role=role)
-    store = _CheckpointTensorStore(ckpt_dir)
+    owns_store = tensor_store is None
+    store = _CheckpointTensorStore(ckpt_dir) if owns_store else tensor_store
 
     try:
         if any(key.endswith(".ffn.hero_alpha") for key in store.keys()):  # noqa: SIM118
@@ -1295,6 +1382,8 @@ def export_orrery_to_gguf(
         writer.add_uint32("general.alignment", GGUF_DEFAULT_ALIGNMENT)
         writer.add_string("orrery.model_type", "orrery")
         writer.add_bool("orrery.loop_cond_folded", loop_cond_folded)
+        if source_step is not None:
+            writer.add_int32("orrery.training.source_step", int(source_step))
 
         # --- Architecture hyperparameters ---
         writer.add_uint32(f"{arch}.context_length", max_pos)
@@ -1349,11 +1438,13 @@ def export_orrery_to_gguf(
         kv_dim = num_kv_heads * head_dim
 
         def _add_store_tensor(gguf_name: str, store_key: str, ggml_type: int) -> None:
+            t_shape = store.shape(store_key)
+            eff_type = _select_tensor_ggml_type(gguf_name, t_shape, ggml_type, outtype_key)
             writer.add_lazy_tensor(
                 gguf_name,
-                store.shape(store_key),
-                ggml_type,
-                lambda k=store_key, dt=ggml_type: _tensor_to_ggml_bytes(store.get(k), dt),
+                t_shape,
+                eff_type,
+                lambda k=store_key, dt=eff_type: _tensor_to_ggml_bytes(store.get(k), dt),
             )
 
         def _add_sliced_store_tensor(
@@ -1361,11 +1452,12 @@ def export_orrery_to_gguf(
         ) -> None:
             full_shape = store.shape(store_key)
             slice_shape = (end - start,) + full_shape[1:]
+            eff_type = _select_tensor_ggml_type(gguf_name, slice_shape, ggml_type, outtype_key)
             writer.add_lazy_tensor(
                 gguf_name,
                 slice_shape,
-                ggml_type,
-                lambda k=store_key, s=start, e=end, dt=ggml_type: _tensor_to_ggml_bytes(
+                eff_type,
+                lambda k=store_key, s=start, e=end, dt=eff_type: _tensor_to_ggml_bytes(
                     store.get_row_slice(k, s, e), dt
                 ),
             )
@@ -1373,28 +1465,36 @@ def export_orrery_to_gguf(
         def _add_stacked_experts(gguf_name: str, keys: list[str], ggml_type: int) -> None:
             first_shape = store.shape(keys[0])
             stacked_shape = (len(keys),) + first_shape
+            eff_type = _select_tensor_ggml_type(gguf_name, stacked_shape, ggml_type, outtype_key)
 
-            def _produce(ks: list[str] = keys, dt: int = ggml_type) -> bytes:
+            def _produce(ks: list[str] = keys, dt: int = eff_type) -> bytes:
                 # Stream expert-by-expert into contiguous stacked bytes without holding full 3D copy
                 return b"".join(_tensor_to_ggml_bytes(store.get(k), dt) for k in ks)
 
-            writer.add_lazy_tensor(gguf_name, stacked_shape, ggml_type, _produce)
+            writer.add_lazy_tensor(gguf_name, stacked_shape, eff_type, _produce)
 
         def _add_stacked_sliced_experts(
             gguf_name: str, keys: list[str], start: int, end: int, ggml_type: int
         ) -> None:
             first_shape = store.shape(keys[0])
             stacked_shape = (len(keys), end - start) + first_shape[1:]
+            eff_type = _select_tensor_ggml_type(gguf_name, stacked_shape, ggml_type, outtype_key)
 
-            def _produce(ks: list[str] = keys, s: int = start, e: int = end, dt: int = ggml_type) -> bytes:
+            def _produce(ks: list[str] = keys, s: int = start, e: int = end, dt: int = eff_type) -> bytes:
                 return b"".join(_tensor_to_ggml_bytes(store.get_row_slice(k, s, e), dt) for k in ks)
 
-            writer.add_lazy_tensor(gguf_name, stacked_shape, ggml_type, _produce)
+            writer.add_lazy_tensor(gguf_name, stacked_shape, eff_type, _produce)
 
-        writer.add_tensor("token_embd.weight", embed_w, weight_ggml_type)
+        embed_type = _select_tensor_ggml_type(
+            "token_embd.weight", tuple(int(d) for d in embed_w.shape), weight_ggml_type, outtype_key
+        )
+        writer.add_tensor("token_embd.weight", embed_w, embed_type)
         _add_store_tensor("output_norm.weight", "model.norm.weight", GGML_TYPE_F32)
         if lm_head_w is not None:
-            writer.add_tensor("output.weight", lm_head_w, weight_ggml_type)
+            out_type = _select_tensor_ggml_type(
+                "output.weight", tuple(int(d) for d in lm_head_w.shape), weight_ggml_type, outtype_key
+            )
+            writer.add_tensor("output.weight", lm_head_w, out_type)
 
         value_lambdas: dict[int, float | list[float]] = {}
         for il, (prefix, _) in enumerate(layers):
@@ -2382,7 +2482,8 @@ def export_orrery_to_gguf(
 
         return result
     finally:
-        store.close()
+        if owns_store:
+            store.close()
 
 
 def read_gguf_header(path: Path) -> dict[str, Any]:
