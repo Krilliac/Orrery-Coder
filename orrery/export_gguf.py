@@ -2503,8 +2503,20 @@ def export_orrery_to_gguf(
             store.close()
 
 
-def read_gguf_header(path: Path) -> dict[str, Any]:
-    """Minimal pure-Python GGUF v2/v3 header parser for verification & unit tests."""
+_MAX_GGUF_STR_BYTES = 16 * 1024 * 1024
+_MAX_GGUF_KV_COUNT = 65_536
+_MAX_GGUF_TENSOR_COUNT = 65_536
+_MAX_GGUF_TENSOR_DIMS = 8
+_MAX_GGUF_ARRAY_COUNT = 1_048_576
+_MAX_GGUF_ALIGNMENT = 1 << 20
+
+
+def read_gguf_header(path: Path, *, stream: Any | None = None) -> dict[str, Any]:
+    """Minimal pure-Python GGUF v2/v3 header parser for verification & unit tests.
+
+    When ``stream`` is supplied, reads directly from that already-opened binary stream
+    (avoiding a second path-based ``open()`` and any TOCTOU window).
+    """
     scalar_fmts: dict[int, tuple[str, int]] = {
         GGUF_TYPE_UINT8: ("<B", 1),
         GGUF_TYPE_INT8: ("<b", 1),
@@ -2519,29 +2531,45 @@ def read_gguf_header(path: Path) -> dict[str, Any]:
         GGUF_TYPE_FLOAT64: ("<d", 8),
     }
 
-    with Path(path).open("rb") as f:
-        magic = f.read(4)
+    def _parse(f: Any) -> dict[str, Any]:
+        def read_exact(n: int) -> bytes:
+            if n < 0:
+                raise ValueError("Invalid negative GGUF read length")
+            raw = f.read(n)
+            if len(raw) != n:
+                raise ValueError("Truncated GGUF header")
+            return raw
+
+        magic = read_exact(4)
         if magic != GGUF_MAGIC:
             raise ValueError(f"Not a GGUF file (magic={magic!r})")
-        version, n_tensors, n_kv = struct.unpack("<IQQ", f.read(20))
+        version, n_tensors, n_kv = struct.unpack("<IQQ", read_exact(20))
+        if n_kv > _MAX_GGUF_KV_COUNT:
+            raise ValueError(f"GGUF kv_count ({n_kv}) exceeds limit ({_MAX_GGUF_KV_COUNT})")
+        if n_tensors > _MAX_GGUF_TENSOR_COUNT:
+            raise ValueError(f"GGUF tensor_count ({n_tensors}) exceeds limit ({_MAX_GGUF_TENSOR_COUNT})")
 
         def read_str() -> str:
-            (n,) = struct.unpack("<Q", f.read(8))
-            return f.read(n).decode("utf-8")
+            (n,) = struct.unpack("<Q", read_exact(8))
+            if n > _MAX_GGUF_STR_BYTES:
+                raise ValueError(f"GGUF string length ({n}) exceeds limit ({_MAX_GGUF_STR_BYTES})")
+            return read_exact(n).decode("utf-8")
 
         def read_scalar(vt: int) -> Any:
             fmt, sz = scalar_fmts[vt]
-            val = struct.unpack(fmt, f.read(sz))[0]
+            val = struct.unpack(fmt, read_exact(sz))[0]
             return bool(val) if vt == GGUF_TYPE_BOOL else val
 
         kv: dict[str, Any] = {}
         for _ in range(n_kv):
             key = read_str()
-            (vt,) = struct.unpack("<I", f.read(4))
+            (vt,) = struct.unpack("<I", read_exact(4))
             if vt == GGUF_TYPE_STRING:
                 kv[key] = read_str()
             elif vt == GGUF_TYPE_ARRAY:
-                item_vt, count = struct.unpack("<IQ", f.read(12))
+                item_vt, count = struct.unpack("<IQ", read_exact(12))
+                if count > _MAX_GGUF_ARRAY_COUNT:
+                    raise ValueError(f"GGUF array count ({count}) exceeds limit ({_MAX_GGUF_ARRAY_COUNT})")
                 if item_vt == GGUF_TYPE_STRING:
                     kv[key] = [read_str() for _ in range(count)]
                 else:
@@ -2552,22 +2580,37 @@ def read_gguf_header(path: Path) -> dict[str, Any]:
         tensors: dict[str, dict[str, Any]] = {}
         for _ in range(n_tensors):
             name = read_str()
-            (n_dims,) = struct.unpack("<I", f.read(4))
-            dims = list(struct.unpack(f"<{n_dims}Q", f.read(8 * n_dims)))
-            ggml_type, offset = struct.unpack("<IQ", f.read(12))
+            (n_dims,) = struct.unpack("<I", read_exact(4))
+            if n_dims > _MAX_GGUF_TENSOR_DIMS:
+                raise ValueError(f"GGUF tensor rank ({n_dims}) exceeds limit ({_MAX_GGUF_TENSOR_DIMS})")
+            dims = list(struct.unpack(f"<{n_dims}Q", read_exact(8 * n_dims)))
+            ggml_type, offset = struct.unpack("<IQ", read_exact(12))
             tensors[name] = {"dims": dims, "type": ggml_type, "offset": offset}
 
-        alignment = int(kv.get("general.alignment", GGUF_DEFAULT_ALIGNMENT))
+        alignment = kv.get("general.alignment", GGUF_DEFAULT_ALIGNMENT)
+        if (
+            isinstance(alignment, bool)
+            or not isinstance(alignment, int)
+            or alignment <= 0
+            or alignment > _MAX_GGUF_ALIGNMENT
+            or (alignment & (alignment - 1)) != 0
+        ):
+            raise ValueError(f"Invalid GGUF general.alignment: {alignment!r}")
         data_offset = _align_up(f.tell(), alignment)
 
-    return {
-        "version": version,
-        "tensor_count": n_tensors,
-        "kv_count": n_kv,
-        "data_offset": data_offset,
-        "metadata": kv,
-        "tensors": tensors,
-    }
+        return {
+            "version": version,
+            "tensor_count": n_tensors,
+            "kv_count": n_kv,
+            "data_offset": data_offset,
+            "metadata": kv,
+            "tensors": tensors,
+        }
+
+    if stream is not None:
+        return _parse(stream)
+    with Path(path).open("rb") as f:
+        return _parse(f)
 
 
 def _read_config_json_bounded(

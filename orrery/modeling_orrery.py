@@ -11297,6 +11297,30 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
     def set_output_embeddings(self, new_embeddings: nn.Linear):
         self.lm_head = new_embeddings
 
+    def replace_token_embeddings(
+        self,
+        input_embeddings: nn.Embedding | None = None,
+        output_embeddings: nn.Linear | None = None,
+        *,
+        retie: bool = True,
+    ) -> tuple[nn.Embedding, nn.Linear]:
+        """Replace input and/or output token embedding layers and optionally re-tie weights."""
+        if input_embeddings is not None:
+            if not isinstance(input_embeddings, nn.Embedding):
+                raise TypeError(
+                    f"Expected nn.Embedding for input_embeddings, got {type(input_embeddings).__name__}"
+                )
+            self.set_input_embeddings(input_embeddings)
+        if output_embeddings is not None:
+            if not isinstance(output_embeddings, nn.Linear):
+                raise TypeError(
+                    f"Expected nn.Linear for output_embeddings, got {type(output_embeddings).__name__}"
+                )
+            self.set_output_embeddings(output_embeddings)
+        if retie and getattr(self.config, "tie_word_embeddings", True):
+            self.tie_weights()
+        return self.get_input_embeddings(), self.get_output_embeddings()
+
     def freeze_for_expert(
         self,
         expert_idx: int,

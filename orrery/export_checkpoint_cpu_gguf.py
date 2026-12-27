@@ -12,9 +12,11 @@ import pickle
 import re
 import secrets
 import stat
+import struct
 import sys
 import tempfile
 import threading
+import tomllib
 import zipfile
 from collections.abc import KeysView
 from dataclasses import dataclass
@@ -129,17 +131,51 @@ def _validate_bounded_int(val: Any, *, label: str, min_val: int, max_val: int) -
     return val
 
 
+def _validate_pos_int(val: Any, *, label: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+        raise ValueError(f"Invalid {label}: expected positive int, got {val!r}")
+    return val
+
+
+_PROTECTED_INFER_FLAGS = (
+    "--backend=",
+    "--device=",
+    "--gpu-layers=",
+    "--no-mmap=",
+    "--host=",
+    "--port=",
+    "--model=",
+    "--context-length=",
+    "--model-dir=",
+)
+
+
+def _reject_json_constant(const_name: str) -> Any:
+    del const_name
+    raise ValueError("Non-finite JSON constant in bundle manifest")
+
+
+def _require_single_arg_value(args_list: list[str], flag: str) -> str:
+    indices = [i for i, arg in enumerate(args_list) if arg == flag]
+    if len(indices) != 1:
+        raise ValueError(f"Invalid sonder_infer_args: expected {flag} exactly once, found {len(indices)}")
+    idx = indices[0]
+    if idx + 1 >= len(args_list):
+        raise ValueError(f"Invalid sonder_infer_args: missing value after {flag}")
+    return args_list[idx + 1]
+
+
 def _validate_sonder_model_alias(alias: str) -> str:
     if not isinstance(alias, str) or not alias or "\x00" in alias:
-        raise ValueError(f"Invalid sonder model alias: {alias!r}")
+        raise ValueError("Invalid sonder model alias")
     if "/" in alias or "\\" in alias or ".." in alias or alias.startswith(".") or alias.endswith("."):
-        raise ValueError(f"Invalid sonder model alias: {alias!r}")
+        raise ValueError("Invalid sonder model alias")
     if not _SONDER_ALIAS_RE.fullmatch(alias):
-        raise ValueError(f"Invalid sonder model alias: {alias!r}")
+        raise ValueError("Invalid sonder model alias")
     if alias.split(".", 1)[0].upper() in _WINDOWS_RESERVED_DEVICE_NAMES:
-        raise ValueError(f"Invalid sonder model alias (reserved device name): {alias!r}")
+        raise ValueError("Invalid sonder model alias (reserved device name)")
     if alias.lower().endswith(_FORBIDDEN_ALIAS_SUFFIXES):
-        raise ValueError(f"Invalid sonder model alias suffix: {alias!r}")
+        raise ValueError("Invalid sonder model alias suffix")
     return alias
 
 
@@ -762,6 +798,317 @@ def stage_sonder_model_dir_bundle(
         return bundle_info
 
 
+def _read_confined_regular_text(file_path: str, *, root_pfx: str, label: str) -> str:
+    if not file_path.startswith(root_pfx):
+        raise ValueError(f"{label} escapes allowed_root")
+    st_l = os.lstat(file_path)
+    if stat.S_ISLNK(st_l.st_mode) or (int(getattr(st_l, "st_file_attributes", 0) or 0) & REPARSE_FLAG):
+        raise ValueError(f"Refusing symlink/reparse in {label}")
+    if not stat.S_ISREG(st_l.st_mode):
+        raise ValueError(f"{label} must be a regular file")
+    if int(st_l.st_size) > _MAX_CONFIG_BYTES:
+        raise ValueError(f"{label} ({st_l.st_size} bytes) exceeds cap ({_MAX_CONFIG_BYTES})")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(file_path, flags)
+    try:
+        st_f = os.fstat(fd)
+        if not stat.S_ISREG(st_f.st_mode):
+            raise ValueError(f"{label} must be a regular file")
+        if st_l.st_ino != 0 and (st_f.st_dev != st_l.st_dev or st_f.st_ino != st_l.st_ino):
+            raise ValueError(f"TOCTOU mismatch while opening {label}")
+        if int(st_f.st_size) > _MAX_CONFIG_BYTES:
+            raise ValueError(f"{label} ({st_f.st_size} bytes) exceeds cap ({_MAX_CONFIG_BYTES})")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(_MAX_CONFIG_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > _MAX_CONFIG_BYTES:
+        raise ValueError(f"{label} exceeded size cap during read")
+    return raw.decode("utf-8")
+
+
+def _lstat_confined_regular_file(file_path: str, *, root_pfx: str, label: str) -> os.stat_result:
+    if not file_path.startswith(root_pfx):
+        raise ValueError(f"{label} escapes allowed_root")
+    try:
+        st_l = os.lstat(file_path)
+    except FileNotFoundError:
+        raise FileNotFoundError(f"Missing bundle file: {label}") from None
+    if stat.S_ISLNK(st_l.st_mode) or (int(getattr(st_l, "st_file_attributes", 0) or 0) & REPARSE_FLAG):
+        raise ValueError(f"Refusing symlink/reparse in {label}")
+    if not stat.S_ISREG(st_l.st_mode):
+        raise ValueError(f"{label} must be a regular file")
+    return st_l
+
+
+def _read_gguf_header_checked(
+    file_path: str, *, label: str, root_pfx: str
+) -> tuple[dict[str, Any], os.stat_result]:
+    if not file_path.startswith(root_pfx):
+        raise ValueError(f"{label} escapes allowed_root")
+    st_l = _lstat_confined_regular_file(file_path, root_pfx=root_pfx, label=label)
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(file_path, flags)
+    try:
+        st_f = os.fstat(fd)
+        if not stat.S_ISREG(st_f.st_mode):
+            raise ValueError(f"{label} must be a regular file")
+        if st_l.st_ino != 0 and (st_f.st_dev != st_l.st_dev or st_f.st_ino != st_l.st_ino):
+            raise ValueError(f"TOCTOU mismatch while opening {label}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            try:
+                hdr = read_gguf_header(Path(file_path), stream=fh)
+            except (struct.error, KeyError, EOFError, ZeroDivisionError, OverflowError, UnicodeDecodeError):
+                raise ValueError(f"Corrupt GGUF header in {label}") from None
+            return hdr, st_f
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def verify_sonder_model_dir_bundle(
+    model_dir: Path | str,
+    *,
+    allowed_root: Path | str,
+    alias: str = "orrery",
+) -> dict[str, Any]:
+    """Read-only zero-mmap integrity & loopback-security validator for a staged Sonder ``--model-dir`` bundle."""
+    with ScopedNoMmapGuard():
+        safe_alias = _validate_sonder_model_alias(alias)
+        root_real, root_pfx, root_nc, root_pfx_nc = resolve_root_dir(allowed_root, label="allowed_root")
+
+        assert_no_symlink_or_reparse_chain(model_dir, label="model_dir", allowed_root=root_real)
+        resolved_model_dir = reanchor_under_root(
+            model_dir, root_real, root_pfx, root_nc, root_pfx_nc, label="model_dir"
+        )
+        if not resolved_model_dir.startswith(root_pfx):
+            raise ValueError("model_dir escapes allowed_root")
+        model_dir_parent = os.path.dirname(resolved_model_dir)
+        if model_dir_parent != root_real and not model_dir_parent.startswith(root_pfx):
+            raise ValueError("model_dir parent escapes allowed_root")
+
+        try:
+            st_dir = os.lstat(resolved_model_dir)
+        except FileNotFoundError:
+            raise FileNotFoundError("Missing model_dir") from None
+        if stat.S_ISLNK(st_dir.st_mode) or (int(getattr(st_dir, "st_file_attributes", 0) or 0) & REPARSE_FLAG):
+            raise ValueError("Refusing symlink/reparse in model_dir")
+        if not stat.S_ISDIR(st_dir.st_mode):
+            raise ValueError("model_dir must be a directory")
+
+        gguf_name = f"{safe_alias}.gguf"
+        manifest_name = f"{safe_alias}.sonder_bundle.json"
+        toml_name = f"sonder_cpu_{safe_alias}.toml"
+
+        raw_manifest_target = os.path.join(resolved_model_dir, manifest_name)
+        assert_no_symlink_or_reparse_chain(raw_manifest_target, label=manifest_name, allowed_root=root_real)
+        manifest_target = reanchor_under_root(
+            raw_manifest_target, root_real, root_pfx, root_nc, root_pfx_nc, label=manifest_name
+        )
+        if not manifest_target.startswith(root_pfx):
+            raise ValueError(f"{manifest_name} escapes allowed_root")
+
+        raw_gguf_target = os.path.join(resolved_model_dir, gguf_name)
+        assert_no_symlink_or_reparse_chain(raw_gguf_target, label=gguf_name, allowed_root=root_real)
+        gguf_target = reanchor_under_root(
+            raw_gguf_target, root_real, root_pfx, root_nc, root_pfx_nc, label=gguf_name
+        )
+        if not gguf_target.startswith(root_pfx):
+            raise ValueError(f"{gguf_name} escapes allowed_root")
+
+        raw_alias_target = os.path.join(resolved_model_dir, safe_alias)
+        assert_no_symlink_or_reparse_chain(raw_alias_target, label=safe_alias, allowed_root=root_real)
+        alias_target = reanchor_under_root(
+            raw_alias_target, root_real, root_pfx, root_nc, root_pfx_nc, label=safe_alias
+        )
+        if not alias_target.startswith(root_pfx):
+            raise ValueError(f"{safe_alias} escapes allowed_root")
+
+        raw_toml_target = os.path.join(resolved_model_dir, toml_name)
+        assert_no_symlink_or_reparse_chain(raw_toml_target, label=toml_name, allowed_root=root_real)
+        toml_target = reanchor_under_root(
+            raw_toml_target, root_real, root_pfx, root_nc, root_pfx_nc, label=toml_name
+        )
+        if not toml_target.startswith(root_pfx):
+            raise ValueError(f"{toml_name} escapes allowed_root")
+
+        _lstat_confined_regular_file(manifest_target, root_pfx=root_pfx, label=manifest_name)
+        st_gguf_l = _lstat_confined_regular_file(gguf_target, root_pfx=root_pfx, label=gguf_name)
+        st_alias_l = _lstat_confined_regular_file(alias_target, root_pfx=root_pfx, label=safe_alias)
+        _lstat_confined_regular_file(toml_target, root_pfx=root_pfx, label=toml_name)
+
+        # 1. Manifest integrity
+        manifest_text = _read_confined_regular_text(manifest_target, root_pfx=root_pfx, label=manifest_name)
+        manifest = json.loads(manifest_text, parse_constant=_reject_json_constant)
+        if not isinstance(manifest, dict):
+            raise ValueError("Bundle manifest must be a JSON object")
+        if manifest.get("schema") != "orrery_sonder_model_bundle_v1":
+            raise ValueError(f"Invalid manifest schema: {manifest.get('schema')!r}")
+        if manifest.get("alias") != safe_alias:
+            raise ValueError("Manifest alias mismatch")
+        if manifest.get("gguf_filename") != gguf_name:
+            raise ValueError("Manifest gguf_filename mismatch")
+        if "hardlinked" in manifest and not isinstance(manifest["hardlinked"], bool):
+            raise ValueError("Invalid manifest hardlinked: expected bool")
+        manifest_hardlinked = bool(manifest.get("hardlinked", False))
+
+        step_i = _validate_nonneg_int(manifest.get("step"), label="step")
+        tokens_i = _validate_nonneg_int(manifest.get("tokens_seen"), label="tokens_seen")
+        manifest_size = _validate_pos_int(manifest.get("file_size_bytes"), label="file_size_bytes")
+        manifest_tensors = _validate_pos_int(manifest.get("tensor_count"), label="tensor_count")
+        ctx_i = _validate_bounded_int(
+            manifest.get("recommended_context_length"),
+            label="recommended_context_length",
+            min_val=1024,
+            max_val=262144,
+        )
+        num_ctx_i = _validate_bounded_int(
+            manifest.get("recommended_sonder_num_ctx"),
+            label="recommended_sonder_num_ctx",
+            min_val=512,
+            max_val=ctx_i,
+        )
+
+        infer_args = manifest.get("sonder_infer_args")
+        if not isinstance(infer_args, list) or not infer_args or not all(isinstance(a, str) for a in infer_args):
+            raise ValueError("Invalid sonder_infer_args: expected non-empty list of strings")
+        if infer_args[0] != "serve":
+            raise ValueError("Invalid sonder_infer_args: must start with 'serve'")
+        if any(arg.startswith(pfx) for arg in infer_args for pfx in _PROTECTED_INFER_FLAGS):
+            raise ValueError("Invalid sonder_infer_args: '='-form override forbidden for protected flag")
+        if "--no-mmap" not in infer_args:
+            raise ValueError("Invalid sonder_infer_args: missing required '--no-mmap' flag")
+        if _require_single_arg_value(infer_args, "--backend") != "llamacpp":
+            raise ValueError("Invalid sonder_infer_args: --backend must be 'llamacpp'")
+        if _require_single_arg_value(infer_args, "--device") != "cpu":
+            raise ValueError("Invalid sonder_infer_args: --device must be 'cpu'")
+        if _require_single_arg_value(infer_args, "--gpu-layers") != "0":
+            raise ValueError("Invalid sonder_infer_args: --gpu-layers must be '0'")
+        if _require_single_arg_value(infer_args, "--host") != "127.0.0.1":
+            raise ValueError("Invalid sonder_infer_args: --host must be '127.0.0.1'")
+        if _require_single_arg_value(infer_args, "--model") != safe_alias:
+            raise ValueError("Invalid sonder_infer_args: --model must match alias")
+        if _require_single_arg_value(infer_args, "--context-length") != str(ctx_i):
+            raise ValueError("Invalid sonder_infer_args: --context-length must match recommended_context_length")
+        port_raw = _require_single_arg_value(infer_args, "--port")
+        if not port_raw.isascii() or not port_raw.isdigit() or (len(port_raw) > 1 and port_raw.startswith("0")):
+            raise ValueError("Invalid sonder_infer_args --port")
+        infer_port_i = _validate_bounded_int(int(port_raw), label="infer_port", min_val=1, max_val=65535)
+
+        runtime_env = manifest.get("sonder_runtime_env")
+        if not isinstance(runtime_env, dict):
+            raise ValueError("Invalid sonder_runtime_env: expected JSON object")
+        expected_infer_url = f"http://127.0.0.1:{infer_port_i}"
+        if runtime_env.get("SONDER_MODEL_BACKEND") != "sonder-inference":
+            raise ValueError("Invalid sonder_runtime_env: SONDER_MODEL_BACKEND must be 'sonder-inference'")
+        if runtime_env.get("SONDER_INFERENCE_MODEL") != safe_alias:
+            raise ValueError("Invalid sonder_runtime_env: SONDER_INFERENCE_MODEL must match alias")
+        if runtime_env.get("SONDER_INFERENCE_BASE_URL") != expected_infer_url:
+            raise ValueError("Invalid sonder_runtime_env: SONDER_INFERENCE_BASE_URL must match loopback infer_port")
+
+        # 2. Dual-GGUF byte-size & header parity (zero mmap, fd-validated TOCTOU guard)
+        if int(st_gguf_l.st_size) <= 0 or int(st_alias_l.st_size) <= 0:
+            raise ValueError("Bundle GGUF files must be non-empty")
+        if int(st_gguf_l.st_size) != int(st_alias_l.st_size):
+            raise ValueError(
+                f"Bundle GGUF size mismatch: {gguf_name}={st_gguf_l.st_size} != {safe_alias}={st_alias_l.st_size}"
+            )
+        if int(st_alias_l.st_size) != manifest_size:
+            raise ValueError(
+                f"Bundle GGUF size mismatch against manifest: disk={st_alias_l.st_size} != manifest={manifest_size}"
+            )
+
+        hdr_gguf, st_gguf = _read_gguf_header_checked(gguf_target, label=gguf_name, root_pfx=root_pfx)
+        hdr_alias, st_alias = _read_gguf_header_checked(alias_target, label=safe_alias, root_pfx=root_pfx)
+        if int(st_gguf.st_size) != manifest_size or int(st_alias.st_size) != manifest_size:
+            raise ValueError("Bundle GGUF size changed during verification")
+        if hdr_gguf.get("version") != 3 or hdr_alias.get("version") != 3:
+            raise ValueError(
+                f"Bundle GGUF version must be 3: {gguf_name}={hdr_gguf.get('version')!r}, "
+                f"{safe_alias}={hdr_alias.get('version')!r}"
+            )
+        gguf_tc = int(hdr_gguf.get("tensor_count", 0))
+        alias_tc = int(hdr_alias.get("tensor_count", 0))
+        if gguf_tc != manifest_tensors or alias_tc != manifest_tensors:
+            raise ValueError(
+                f"Bundle GGUF tensor_count mismatch: {gguf_name}={gguf_tc}, {safe_alias}={alias_tc}, "
+                f"manifest={manifest_tensors}"
+            )
+        if int(hdr_gguf.get("kv_count", -1)) != int(hdr_alias.get("kv_count", -2)):
+            raise ValueError("Bundle GGUF kv_count mismatch between .gguf and extensionless alias")
+        if hdr_gguf.get("tensors") != hdr_alias.get("tensors"):
+            raise ValueError("Bundle GGUF tensor metadata mismatch between .gguf and extensionless alias")
+
+        actual_hardlinked = bool(
+            st_alias.st_dev == st_gguf.st_dev
+            and st_alias.st_ino == st_gguf.st_ino
+            and st_alias.st_ino != 0
+        )
+
+        # 3. TOML parse & loopback security sanity
+        toml_text = _read_confined_regular_text(toml_target, root_pfx=root_pfx, label=toml_name)
+        parsed = tomllib.loads(toml_text)
+        if type(parsed.get("schema_version")) is not int or parsed["schema_version"] != 1:
+            raise ValueError(f"Invalid TOML schema_version: {parsed.get('schema_version')!r}")
+
+        server_tbl = parsed.get("server")
+        if not isinstance(server_tbl, dict):
+            raise ValueError("TOML missing [server] table")
+        if server_tbl.get("host") != "127.0.0.1":
+            raise ValueError(f"TOML server.host must be loopback '127.0.0.1', got {server_tbl.get('host')!r}")
+        runtime_port_i = _validate_bounded_int(
+            server_tbl.get("port"), label="server.port", min_val=1, max_val=65535
+        )
+        if runtime_port_i == infer_port_i:
+            raise ValueError(f"TOML server.port ({runtime_port_i}) must differ from infer_port ({infer_port_i})")
+
+        inference_tbl = parsed.get("inference")
+        if not isinstance(inference_tbl, dict):
+            raise ValueError("TOML missing [inference] table")
+        if inference_tbl.get("url") != expected_infer_url:
+            raise ValueError("TOML inference.url must match http://127.0.0.1:<infer_port>")
+        if inference_tbl.get("allow_remote") is not False:
+            raise ValueError("TOML inference.allow_remote must be false")
+
+        ollama_tbl = parsed.get("ollama")
+        if not isinstance(ollama_tbl, dict):
+            raise ValueError("TOML missing [ollama] table")
+        if ollama_tbl.get("allow_remote") is not False:
+            raise ValueError("TOML ollama.allow_remote must be false")
+        if not isinstance(ollama_tbl.get("workers"), list) or ollama_tbl["workers"] != []:
+            raise ValueError("TOML ollama.workers must be an empty list")
+
+        features_tbl = parsed.get("features")
+        if not isinstance(features_tbl, dict):
+            raise ValueError("TOML missing [features] table")
+        if features_tbl.get("cloud") is not False:
+            raise ValueError("TOML features.cloud must be false")
+        if features_tbl.get("npu") is not False:
+            raise ValueError("TOML features.npu must be false")
+
+        return {
+            "ok": True,
+            "schema": "orrery_sonder_model_bundle_verification_v1",
+            "alias": safe_alias,
+            "gguf_filename": gguf_name,
+            "toml_filename": toml_name,
+            "step": step_i,
+            "tokens_seen": tokens_i,
+            "file_size_bytes": int(st_alias.st_size),
+            "tensor_count": alias_tc,
+            "kv_count": int(hdr_alias["kv_count"]),
+            "recommended_context_length": ctx_i,
+            "recommended_sonder_num_ctx": num_ctx_i,
+            "infer_port": infer_port_i,
+            "runtime_port": runtime_port_i,
+            "hardlinked": actual_hardlinked,
+            "manifest_hardlinked": manifest_hardlinked,
+        }
+
+
 def _read_confined_config(config_path: str, *, root_pfx: str) -> dict[str, Any]:
     if not config_path.startswith(root_pfx):
         raise ValueError("base_config_path escapes allowed_root")
@@ -995,21 +1342,84 @@ def export_checkpoint_to_cpu_gguf(
         return receipt
 
 
+_CLI_PATH_REDACT_RE = re.compile(
+    r"(?:[A-Za-z]:[\\/][^\s'\"]*|\\\\[^\s'\"]+|(?<![A-Za-z0-9_:/])/(?:[^\s'\"]+))"
+)
+
+
+def _format_sanitized_verify_error(exc: BaseException) -> str:
+    if isinstance(exc, RecursionError):
+        return "Bundle verification failed (RecursionError): nesting depth exceeded"
+    if isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError):
+        detail = exc.strerror or "OS error"
+        return f"Bundle verification failed ({type(exc).__name__}): {detail}"
+    msg = str(exc) or type(exc).__name__
+    msg = _CLI_PATH_REDACT_RE.sub("<path>", msg)
+    msg = msg.replace("\r", " ").replace("\n", " ").strip()
+    return f"Bundle verification failed ({type(exc).__name__}): {msg[:240]}"
+
+
 def main(argv: list[str] | None = None) -> int:
     install_process_no_mmap_hook()
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--state", type=Path, required=True)
-    p.add_argument("--tokenizer", type=Path, required=True)
-    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--state", type=Path, default=None)
+    p.add_argument("--tokenizer", type=Path, default=None)
+    p.add_argument("--out", type=Path, default=None)
     p.add_argument("--allowed-root", type=Path, required=True)
     p.add_argument("--base-config", type=Path, default=None)
     p.add_argument("--role", choices=["auto", "chat", "base"], default="chat")
     p.add_argument("--name", type=str, default=None)
     p.add_argument("--no-configure-chat", action="store_true")
     p.add_argument("--write-sonder-model-dir", type=Path, default=None)
+    p.add_argument("--verify-sonder-model-dir", type=Path, default=None)
     p.add_argument("--sonder-model-alias", type=str, default="orrery")
     p.add_argument("--sonder-context-length", type=int, default=16384)
     args = p.parse_args(argv)
+    if args.verify_sonder_model_dir is not None:
+        conflicts = [
+            flag
+            for flag, val in (
+                ("--state", args.state),
+                ("--tokenizer", args.tokenizer),
+                ("--out", args.out),
+                ("--base-config", args.base_config),
+                ("--write-sonder-model-dir", args.write_sonder_model_dir),
+            )
+            if val is not None
+        ]
+        if conflicts:
+            p.error(f"--verify-sonder-model-dir cannot be combined with {', '.join(conflicts)}")
+        try:
+            report = verify_sonder_model_dir_bundle(
+                args.verify_sonder_model_dir,
+                allowed_root=args.allowed_root,
+                alias=args.sonder_model_alias,
+            )
+        except (
+            ValueError,
+            FileNotFoundError,
+            RuntimeError,
+            OSError,
+            tomllib.TOMLDecodeError,
+            json.JSONDecodeError,
+            RecursionError,
+            OverflowError,
+        ) as exc:
+            print(_format_sanitized_verify_error(exc), file=sys.stderr)
+            return 2
+        print(json.dumps(report))
+        return 0
+    missing = [
+        flag
+        for flag, val in (
+            ("--state", args.state),
+            ("--tokenizer", args.tokenizer),
+            ("--out", args.out),
+        )
+        if val is None
+    ]
+    if missing:
+        p.error(f"the following arguments are required: {', '.join(missing)}")
     receipt = export_checkpoint_to_cpu_gguf(
         args.state,
         args.tokenizer,
