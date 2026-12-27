@@ -11321,6 +11321,27 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
             self.tie_weights()
         return self.get_input_embeddings(), self.get_output_embeddings()
 
+    def resize_token_embeddings(
+        self,
+        new_num_tokens: int | None = None,
+        pad_to_multiple_of: int | None = None,
+        mean_resizing: bool = True,
+    ) -> nn.Embedding:
+        """Resize token embeddings and commit updated layers via ``replace_token_embeddings``."""
+        model_embeds = super().resize_token_embeddings(
+            new_num_tokens=new_num_tokens,
+            pad_to_multiple_of=pad_to_multiple_of,
+            mean_resizing=mean_resizing,
+        )
+        if new_num_tokens is None and pad_to_multiple_of is None:
+            return model_embeds
+        in_emb, _out_emb = self.replace_token_embeddings(
+            input_embeddings=model_embeds,
+            output_embeddings=self.get_output_embeddings(),
+            retie=True,
+        )
+        return in_emb
+
     def freeze_for_expert(
         self,
         expert_idx: int,

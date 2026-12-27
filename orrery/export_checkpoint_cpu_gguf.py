@@ -51,6 +51,8 @@ _MAX_DATA_PKL_BYTES = 64 * 1024 * 1024
 _MAX_CONFIG_BYTES = 1 << 20
 _MAX_CHECKPOINT_SCAN_DIRS = 256
 _MAX_CHECKPOINT_SCAN_ENTRIES = 4096
+_MAX_METADATA_STR_CHARS = 256
+_MAX_HASH_STR_CHARS = 128
 _CHECKPOINT_FILENAME_RE = re.compile(r"\Astate\.step(\d+)\.pt\Z")
 _SONDER_ALIAS_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _FORBIDDEN_ALIAS_SUFFIXES = (".gguf", ".json", ".toml")
@@ -348,12 +350,28 @@ def _read_zip_exact(zf: zipfile.ZipFile, entry_name: str, byte_offset: int, need
     return buf
 
 
+def _validate_metadata_str(raw: Any, *, label: str, max_chars: int) -> str:
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ValueError(f"Checkpoint metadata {label!r} must be a string, got {type(raw).__name__}")
+    if len(raw) > max_chars:
+        raise ValueError(
+            f"Checkpoint metadata {label!r} length ({len(raw)}) exceeds cap ({max_chars})"
+        )
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise ValueError(f"Checkpoint metadata {label!r} contains forbidden control characters")
+    return raw
+
+
 class StreamingPtZipStore:
     """Zero-mmap lazy ZIP reader for ``model_state_dict`` inside a PyTorch ``.pt`` archive."""
 
-    def __init__(self, pt_path: Path | str):
+    def __init__(self, pt_path: Path | str, *, expected_stat: os.stat_result | None = None):
         self.pt_path = Path(pt_path)
-        self._zf: zipfile.ZipFile | None = zipfile.ZipFile(self.pt_path, mode="r")
+        self._fh: Any = None
+        self._zf: zipfile.ZipFile | None = None
+        self.file_size_bytes: int = 0
         self._refs: dict[str, _LazyTensorRef] = {}
         self._model_storage_keys: set[str] = set()
         self.optimizer_storage_keys: set[str] = set()
@@ -361,6 +379,34 @@ class StreamingPtZipStore:
         self._prefix = ""
 
         try:
+            pt_str = os.fspath(self.pt_path)
+            st_pre = expected_stat if expected_stat is not None else os.lstat(pt_str)
+            if _is_symlink_or_reparse_stat(st_pre):
+                raise ValueError(f"Refusing symlink/reparse in checkpoint: {self.pt_path.name}")
+            if not stat.S_ISREG(st_pre.st_mode):
+                raise ValueError(f"Checkpoint path must be a regular file: {self.pt_path.name}")
+            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(pt_str, flags)
+            try:
+                st_fd = os.fstat(fd)
+                if not stat.S_ISREG(st_fd.st_mode):
+                    raise ValueError(f"Checkpoint file descriptor is not a regular file: {self.pt_path.name}")
+                if (st_pre.st_ino == 0) != (st_fd.st_ino == 0):
+                    raise ValueError("Checkpoint file changed during open (TOCTOU detected)")
+                if st_pre.st_ino != 0 and st_fd.st_ino != 0:
+                    if (st_fd.st_dev, st_fd.st_ino) != (st_pre.st_dev, st_pre.st_ino) or (
+                        st_fd.st_size != st_pre.st_size
+                    ):
+                        raise ValueError("Checkpoint file changed during open (TOCTOU detected)")
+                elif st_fd.st_size != st_pre.st_size:
+                    raise ValueError("Checkpoint file changed during open (TOCTOU detected)")
+                self.file_size_bytes = int(st_fd.st_size)
+                self._fh = os.fdopen(fd, "rb")
+                fd = -1
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+            self._zf = zipfile.ZipFile(self._fh, mode="r")
             names = self._zf.namelist()
             pkl_entries = [n for n in names if n == "data.pkl" or n.endswith("/data.pkl")]
             if len(pkl_entries) != 1:
@@ -395,11 +441,23 @@ class StreamingPtZipStore:
 
             self.step = int(payload.get("step", 0) or 0)
             self.tokens_seen = int(payload.get("tokens_seen", 0) or 0)
-            self.tokenizer_sha256 = str(payload.get("tokenizer_sha256") or "")
-            self.manifest_sha256 = str(payload.get("manifest_sha256") or "")
+            self.tokenizer_sha256 = _validate_metadata_str(
+                payload.get("tokenizer_sha256"),
+                label="tokenizer_sha256",
+                max_chars=_MAX_HASH_STR_CHARS,
+            )
+            self.manifest_sha256 = _validate_metadata_str(
+                payload.get("manifest_sha256"),
+                label="manifest_sha256",
+                max_chars=_MAX_HASH_STR_CHARS,
+            )
             extra = payload.get("extra") if isinstance(payload.get("extra"), dict) else {}
             self.extra: dict[str, Any] = extra
-            self.run_id = str(extra.get("run_id") or "")
+            self.run_id = _validate_metadata_str(
+                extra.get("run_id"),
+                label="run_id",
+                max_chars=_MAX_METADATA_STR_CHARS,
+            )
             run_cfg = extra.get("run_config") if isinstance(extra.get("run_config"), dict) else {}
             model_cfg = run_cfg.get("model_config")
             self.model_config: dict[str, Any] | None = dict(model_cfg) if isinstance(model_cfg, dict) else None
@@ -499,9 +557,15 @@ class StreamingPtZipStore:
     def close(self) -> None:
         zf = self._zf
         self._zf = None
-        if zf is not None:
-            zf.close()
-        self._refs.clear()
+        fh = self._fh
+        self._fh = None
+        try:
+            if zf is not None:
+                zf.close()
+        finally:
+            if fh is not None:
+                fh.close()
+            self._refs.clear()
 
 
 def _write_bytes_atomic_confined(target_path: str, data: bytes, *, root_pfx: str, label: str) -> None:
@@ -547,7 +611,7 @@ def _write_bytes_atomic_confined(target_path: str, data: bytes, *, root_pfx: str
 def _write_json_atomic_confined(target_path: str, payload: dict[str, Any], *, root_pfx: str) -> None:
     if not target_path.startswith(root_pfx):
         raise ValueError("Receipt path escapes allowed_root")
-    data = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+    data = (json.dumps(payload, indent=2, allow_nan=False) + "\n").encode("utf-8")
     _write_bytes_atomic_confined(target_path, data, root_pfx=root_pfx, label="JSON artifact")
 
 
@@ -1197,6 +1261,7 @@ def find_latest_checkpoint_metadata(
 
         dirs_to_scan: list[str] = [resolved_run_dir]
         seen_dirs: set[str] = {os.path.normcase(resolved_run_dir)}
+        dir_entries_cache: dict[str, list[str]] = {}
         scanned_entries = 0
 
         def _collect_child_dirs(parent_dir: str, *, label_prefix: str) -> None:
@@ -1212,7 +1277,9 @@ def find_latest_checkpoint_metadata(
                             f"Checkpoint scan exceeded entry cap ({_MAX_CHECKPOINT_SCAN_ENTRIES})"
                         )
                     names.append(entry.name)
-            for name in sorted(names):
+            sorted_names = sorted(names)
+            dir_entries_cache[os.path.normcase(parent_dir)] = sorted_names
+            for name in sorted_names:
                 if name in (".", "..") or "\x00" in name or "/" in name or "\\" in name:
                     continue
                 raw_child = os.path.join(parent_dir, name)
@@ -1268,16 +1335,21 @@ def find_latest_checkpoint_metadata(
             if not scan_dir.startswith(root_pfx):
                 raise ValueError("Checkpoint scan directory escapes allowed_root")
             _lstat_confined_dir(scan_dir, root_pfx=root_pfx, label="checkpoint_scan_dir")
-            with os.scandir(scan_dir) as it:
-                entry_names: list[str] = []
-                for entry in it:
-                    scanned_entries += 1
-                    if scanned_entries > _MAX_CHECKPOINT_SCAN_ENTRIES:
-                        raise ValueError(
-                            f"Checkpoint scan exceeded entry cap ({_MAX_CHECKPOINT_SCAN_ENTRIES})"
-                        )
-                    entry_names.append(entry.name)
-            for entry_name in sorted(entry_names):
+            cached_names = dir_entries_cache.get(os.path.normcase(scan_dir))
+            if cached_names is not None:
+                entry_names = cached_names
+            else:
+                with os.scandir(scan_dir) as it:
+                    raw_names: list[str] = []
+                    for entry in it:
+                        scanned_entries += 1
+                        if scanned_entries > _MAX_CHECKPOINT_SCAN_ENTRIES:
+                            raise ValueError(
+                                f"Checkpoint scan exceeded entry cap ({_MAX_CHECKPOINT_SCAN_ENTRIES})"
+                            )
+                        raw_names.append(entry.name)
+                entry_names = sorted(raw_names)
+            for entry_name in entry_names:
                 match = _CHECKPOINT_FILENAME_RE.fullmatch(entry_name)
                 if match is None:
                     continue
@@ -1312,7 +1384,7 @@ def find_latest_checkpoint_metadata(
         assert_no_symlink_or_reparse_chain(latest_pt, label="latest_checkpoint", allowed_root=root_real)
         st_latest = _lstat_confined_regular_file(latest_pt, root_pfx=root_pfx, label="latest_checkpoint")
 
-        with StreamingPtZipStore(latest_pt) as pt_store:
+        with StreamingPtZipStore(latest_pt, expected_stat=st_latest) as pt_store:
             tensor_keys = list(pt_store.keys())
             mapped_gguf_tensor_count: int | None = None
             if isinstance(pt_store.model_config, dict):
@@ -1345,7 +1417,7 @@ def find_latest_checkpoint_metadata(
                 "checkpoint_filename": Path(latest_pt).name,
                 "relative_path": latest_rel_posix,
                 "candidate_count": len(candidates),
-                "file_size_bytes": int(st_latest.st_size),
+                "file_size_bytes": int(pt_store.file_size_bytes),
                 "step": int(pt_store.step),
                 "tokens_seen": int(pt_store.tokens_seen),
                 "run_id": pt_store.run_id,
@@ -1431,12 +1503,14 @@ def export_checkpoint_to_cpu_gguf(
         if sonder_parent != root_real and not sonder_parent.startswith(root_pfx):
             raise ValueError("sonder_model_dir parent escapes allowed_root")
 
-    if not os.path.isfile(resolved_state):
-        raise FileNotFoundError(f"Checkpoint state file not found: {Path(resolved_state).name}")
+    try:
+        st_state = _lstat_confined_regular_file(resolved_state, root_pfx=root_pfx, label="state_path")
+    except FileNotFoundError:
+        raise FileNotFoundError(f"Checkpoint state file not found: {Path(resolved_state).name}") from None
     if not os.path.isdir(resolved_tok_dir):
         raise FileNotFoundError(f"Tokenizer directory not found: {Path(resolved_tok_dir).name}")
 
-    with ScopedNoMmapGuard(), StreamingPtZipStore(resolved_state) as pt_store:
+    with ScopedNoMmapGuard(), StreamingPtZipStore(resolved_state, expected_stat=st_state) as pt_store:
         tok_sha = compute_tokenizer_sha256(Path(resolved_tok_dir))
         if pt_store.tokenizer_sha256 and tok_sha != pt_store.tokenizer_sha256:
             raise ValueError(
@@ -1492,7 +1566,7 @@ def export_checkpoint_to_cpu_gguf(
             cfg_out = os.path.abspath(str(stage_dir / "config.json"))
             if not cfg_out.startswith(root_pfx):
                 raise ValueError("Staging config.json escapes allowed_root")
-            Path(cfg_out).write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+            Path(cfg_out).write_text(json.dumps(config, indent=2, allow_nan=False) + "\n", encoding="utf-8")
             tok.save_pretrained(stage_dir)
             export_res = export_orrery_to_gguf(
                 stage_dir,
@@ -1628,7 +1702,7 @@ def main(argv: list[str] | None = None) -> int:
                 allowed_root=args.allowed_root,
                 alias=args.sonder_model_alias,
             )
-            out_json = json.dumps(report)
+            out_json = json.dumps(report, allow_nan=False)
         except (
             ValueError,
             FileNotFoundError,
@@ -1663,7 +1737,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.find_latest_checkpoint,
                 allowed_root=args.allowed_root,
             )
-            out_json = json.dumps(report)
+            out_json = json.dumps(report, allow_nan=False)
         except (
             ValueError,
             FileNotFoundError,
@@ -1699,20 +1773,44 @@ def main(argv: list[str] | None = None) -> int:
     ]
     if missing:
         p.error(f"the following arguments are required: {', '.join(missing)}")
-    receipt = export_checkpoint_to_cpu_gguf(
-        args.state,
-        args.tokenizer,
-        args.out,
-        allowed_root=args.allowed_root,
-        configure_chat=not args.no_configure_chat,
-        base_config_path=args.base_config,
-        role=args.role,
-        model_name=args.name,
-        sonder_model_dir=args.write_sonder_model_dir,
-        sonder_model_alias=args.sonder_model_alias,
-        sonder_context_length=args.sonder_context_length,
-    )
-    print(json.dumps(receipt))
+    try:
+        receipt = export_checkpoint_to_cpu_gguf(
+            args.state,
+            args.tokenizer,
+            args.out,
+            allowed_root=args.allowed_root,
+            configure_chat=not args.no_configure_chat,
+            base_config_path=args.base_config,
+            role=args.role,
+            model_name=args.name,
+            sonder_model_dir=args.write_sonder_model_dir,
+            sonder_model_alias=args.sonder_model_alias,
+            sonder_context_length=args.sonder_context_length,
+        )
+        out_json = json.dumps(receipt, allow_nan=False)
+    except (
+        ValueError,
+        FileNotFoundError,
+        RuntimeError,
+        OSError,
+        zipfile.BadZipFile,
+        zipfile.LargeZipFile,
+        pickle.UnpicklingError,
+        struct.error,
+        EOFError,
+        TypeError,
+        KeyError,
+        tomllib.TOMLDecodeError,
+        json.JSONDecodeError,
+        RecursionError,
+        OverflowError,
+    ) as exc:
+        print(
+            _format_sanitized_verify_error(exc, prefix="Export failed"),
+            file=sys.stderr,
+        )
+        return 2
+    print(out_json)
     return 0
 
 

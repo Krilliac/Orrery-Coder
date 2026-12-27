@@ -1523,6 +1523,8 @@ def generate_v3_tree_search(
     pad_token_id: Any = None,
     seed: int = 42,
     return_details: bool = False,
+    enable_span_proposals: bool = False,
+    span_gate_threshold: float = 0.5,
     **generate_kwargs,
 ) -> torch.LongTensor | tuple[torch.LongTensor, dict[str, Any]]:
     """100% unassisted statement-level critic tree search for Orrery-v3."""
@@ -1546,6 +1548,60 @@ def generate_v3_tree_search(
     model.eval()
     try:
         with torch.no_grad():
+            def _attach_span_proposals(
+                out_seq: torch.Tensor,
+                seq_mask: torch.Tensor,
+                details: dict[str, Any],
+            ) -> dict[str, Any]:
+                if not enable_span_proposals:
+                    return details
+                delta_head = getattr(model, "delta_head", None)
+                if not isinstance(delta_head, SpanDeltaHead) or out_seq.shape[1] < 1:
+                    details["span_proposals"] = {"enabled": False, "proposals_evaluated": 0}
+                    return details
+                out_backbone = model.model(
+                    input_ids=out_seq,
+                    attention_mask=seq_mask,
+                    use_cache=False,
+                    return_dict=True,
+                )
+                h_norm, _k_all, _ids_all, kv_mask, _past = delta_head.prepare_copy_context(
+                    out_backbone.last_hidden_state,
+                    out_seq,
+                    cur_mask=seq_mask,
+                    use_cache=False,
+                )
+                kv_bool = kv_mask.to(dtype=torch.bool)
+                q_len = int(h_norm.shape[1])
+                q_pos = torch.arange(q_len, device=h_norm.device, dtype=torch.long)
+                k_idx = torch.arange(kv_bool.shape[1], device=h_norm.device, dtype=torch.long).view(1, 1, -1)
+                causal_valid = (k_idx <= q_pos.view(1, q_len, 1)) & kv_bool.view(kv_bool.shape[0], 1, -1)
+                row_has_valid = causal_valid.any(dim=-1)
+                if bool(row_has_valid.all().item()):
+                    details["span_proposals"] = delta_head.evaluate_proposals(
+                        h_norm,
+                        h_norm,
+                        kv_bool,
+                        q_pos,
+                        enable_span_proposals=True,
+                        gate_threshold=span_gate_threshold,
+                    )
+                else:
+                    valid_q_mask = row_has_valid.all(dim=0)
+                    if bool(valid_q_mask.any().item()):
+                        valid_q_pos = torch.nonzero(valid_q_mask, as_tuple=False).squeeze(-1)
+                        details["span_proposals"] = delta_head.evaluate_proposals(
+                            h_norm[:, valid_q_pos, :],
+                            h_norm,
+                            kv_bool,
+                            valid_q_pos,
+                            enable_span_proposals=True,
+                            gate_threshold=span_gate_threshold,
+                        )
+                    else:
+                        details["span_proposals"] = {"enabled": False, "proposals_evaluated": 0}
+                return details
+
             if max_new_tokens <= 0 or k == 1 or getattr(model, "mental_compiler_head", None) is None:
                 seq = model.generate(
                     input_ids=input_ids,
@@ -1560,7 +1616,14 @@ def generate_v3_tree_search(
                     seq = input_ids
                 if not return_details:
                     return seq
-                return seq, {"k": 1, "branches": 0, "early_exits": 1}
+                seq_mask = torch.ones(seq.shape, dtype=torch.bool, device=seq.device)
+                if attention_mask is not None and attention_mask.shape[0] == seq.shape[0]:
+                    prefix_len = min(int(attention_mask.shape[1]), int(seq.shape[1]))
+                    seq_mask[:, :prefix_len] = attention_mask[:, :prefix_len].to(
+                        device=seq.device, dtype=torch.bool
+                    )
+                details_fb: dict[str, Any] = {"k": 1, "branches": 0, "early_exits": 1}
+                return seq, _attach_span_proposals(seq, seq_mask, details_fb)
 
             bsz = input_ids.shape[0]
             rows_out: list[torch.Tensor] = []
@@ -1673,7 +1736,11 @@ def generate_v3_tree_search(
                 out_batch[b, : row.shape[0]] = row
             if not return_details:
                 return out_batch
-            return out_batch, (rows_meta[0] if bsz == 1 else {"rows": rows_meta})
+            seq_mask = torch.zeros(out_batch.shape, dtype=torch.bool, device=out_batch.device)
+            for b, row in enumerate(rows_out):
+                seq_mask[b, : row.shape[0]] = True
+            details_out: dict[str, Any] = rows_meta[0] if bsz == 1 else {"rows": rows_meta}
+            return out_batch, _attach_span_proposals(out_batch, seq_mask, details_out)
     finally:
         if was_training:
             model.train()

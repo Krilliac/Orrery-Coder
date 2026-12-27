@@ -244,12 +244,14 @@ def preference_loss(
     simpo_gamma: float = 0.5,
 ):
     if loss_type == "simpo":
-        if chosen_lengths is None or rejected_lengths is None:
-            raise ValueError("SimPO requires chosen_lengths and rejected_lengths")
-        chosen_avg = chosen / chosen_lengths.to(device=chosen.device, dtype=torch.float32).clamp(min=1.0)
-        rejected_avg = rejected / rejected_lengths.to(device=rejected.device, dtype=torch.float32).clamp(min=1.0)
-        margin = beta * (chosen_avg - rejected_avg) - simpo_gamma
-        return -F.logsigmoid(margin), margin
+        return simpo_loss(
+            chosen,
+            rejected,
+            chosen_lengths,
+            rejected_lengths,
+            beta=beta,
+            gamma=simpo_gamma,
+        )
     if loss_type != "dpo":
         raise ValueError(f"Unsupported preference loss_type={loss_type!r}")
     if reference_chosen is None or reference_rejected is None:
@@ -260,15 +262,12 @@ def preference_loss(
 
 def simpo_loss(chosen, rejected, chosen_lengths, rejected_lengths, beta: float, gamma: float = 0.5):
     """Reference-free length-normalized SimPO preference loss (arXiv:2405.14734)."""
-    return preference_loss(
-        chosen,
-        rejected,
-        beta=beta,
-        loss_type="simpo",
-        chosen_lengths=chosen_lengths,
-        rejected_lengths=rejected_lengths,
-        simpo_gamma=gamma,
-    )
+    if chosen_lengths is None or rejected_lengths is None:
+        raise ValueError("SimPO requires chosen_lengths and rejected_lengths")
+    chosen_avg = chosen / chosen_lengths.to(device=chosen.device, dtype=torch.float32).clamp(min=1.0)
+    rejected_avg = rejected / rejected_lengths.to(device=rejected.device, dtype=torch.float32).clamp(min=1.0)
+    margin = beta * (chosen_avg - rejected_avg) - gamma
+    return -F.logsigmoid(margin), margin
 
 
 def score_pairs(

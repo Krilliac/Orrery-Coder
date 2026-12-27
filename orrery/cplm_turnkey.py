@@ -3311,7 +3311,7 @@ def inspect_runtime_execution_protocol(
     even when ``ORRERY_EXEC_ISOLATION`` is set; pass ``probe_live_backend=True`` to query the
     live isolation backend (or supply an explicit ``adapter`` callable).
     """
-    from orrery.exec_isolation import isolation_counters
+    from orrery.exec_isolation import isolation_counters, seccomp_policy_summary
     from orrery.execution_guard import inspect_selected_backend_capabilities
     from orrery.tool_protocol import tool_protocol_summary
 
@@ -3340,6 +3340,7 @@ def inspect_runtime_execution_protocol(
         "schema": "orrery_runtime_execution_protocol_v1",
         "execution_backend": exec_backend,
         "isolation_counters": isolation_counters(),
+        "seccomp_policy": seccomp_policy_summary(),
         "tool_protocol": tool_protocol_summary(),
     }
 
