@@ -116,6 +116,8 @@ def test_g1_g7_import_hygiene_and_publication_home_path_clean(cloud_module: Any)
     src_path = Path(bkp.__file__).resolve()
     reg_path = FACTORY_DIR / "v5" / "sources" / "wikimedia_wikipedia_en.json"
     this_test = Path(__file__).resolve()
+    gitattributes = (REPO_ROOT / ".gitattributes").read_text(encoding="utf-8")
+    assert "*.json text eol=lf" in gitattributes.splitlines(), ".gitattributes must pin *.json text eol=lf for Windows checkouts"
     for target in (src_path, reg_path, this_test):
         raw = target.read_bytes()
         assert b"\r" not in raw, f"CR byte found in {target.name}"
