@@ -1,4 +1,6 @@
+.gitattributes text eol=lf
 *.py text eol=lf
+*.json text eol=lf
 checkpoints/** -text
 notices/** -text
 /orrery-round11/** -text
