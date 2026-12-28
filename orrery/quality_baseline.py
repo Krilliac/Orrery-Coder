@@ -1013,7 +1013,7 @@ def isolation_scope(settings: ExecSettings):
 
 def toolchain(exec_lang: str, settings: ExecSettings) -> Any:
     with isolation_scope(settings):
-        return RM.ex.execution_toolchains(allow_unsandboxed_exec=settings.allow_unsandboxed_exec)[exec_lang]
+        return RM.ex.toolchain_status(exec_lang, allow_unsandboxed_exec=settings.allow_unsandboxed_exec)
 
 
 def _run_programs(items: Sequence[tuple[str, str]], settings: ExecSettings, *, trusted: bool) -> list[Any]:

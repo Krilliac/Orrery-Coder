@@ -95,6 +95,9 @@ def main(argv: Optional[list[str]] = None, lister=ss.hub_lister) -> int:
                                              max_docs=a.max_docs, stats=stats):
                     fh.write(json.dumps(doc, ensure_ascii=False) + "\n")
                     n += 1
+            partial = ss.partial_files(state)
+            partial_docs = sum(record["docs"] for record in partial.values())
+            print(f"partial files={len(partial)}, emitted docs={partial_docs}", file=sys.stderr)
         print(f"wrote {n} docs to {out}; stats {stats}", file=sys.stderr)
         return 0
     except (ss.SpecError, ss.StateMismatchError) as exc:

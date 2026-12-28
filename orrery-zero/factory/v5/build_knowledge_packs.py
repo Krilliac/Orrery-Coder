@@ -2209,8 +2209,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     preset = KNOWLEDGE_PACK_PRESETS[args.pack]
-    proof = build_pack_from_preset(
-        preset,
+    build_kwargs = dict(
         out_dir=args.out_dir,
         tokenizer_dir=args.tokenizer_dir,
         eval_dir=args.eval_dir,
@@ -2221,9 +2220,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         val_target_tokens=args.val_target_tokens,
         min_free_bytes=int(args.min_free_bytes),
         seed=int(args.seed),
-        revision_override=args.revision,
         source_revisions=source_revs,
     )
+    if args.pack == "wikipedia_en_full":
+        source = _resolve_active_sources(
+            preset,
+            revision_override=args.revision,
+            source_revisions=source_revs,
+            sources_override=None,
+        )[0]
+        proof = build_wikipedia_pack(revision=source.revision, **build_kwargs)
+    else:
+        proof = build_pack_from_preset(preset, revision_override=args.revision, **build_kwargs)
     print(
         _json_dumps(
             {
