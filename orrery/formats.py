@@ -283,9 +283,6 @@ def build_file_document(path: str, code: str) -> str:
 # Tool calls
 # --------------------------------------------------------------------------------------------------------------
 
-_TOOL_CALL_RE = re.compile(re.escape(TOOL_CALL_OPEN) + r"\s*(.*?)\s*" + re.escape(TOOL_CALL_CLOSE), re.DOTALL)
-_TOOL_CALL_OPEN_RE = re.compile(re.escape(TOOL_CALL_OPEN))
-
 
 # train_lm's default tokenizer registers 64 specials (``<|reserved_18|>`` .. ``<|reserved_41|>`` beyond the 40 fixed
 # names), and any ``<|name|>`` may be special in some tokenizer, so every ``<|word|>`` plus the fixed non-pipe names
@@ -338,13 +335,20 @@ def parse_tool_calls(text: str) -> list[dict[str, Any]]:
     if not isinstance(text, str):
         raise TypeError("parse_tool_calls expects text")
     calls: list[dict[str, Any]] = []
-    closed_spans = [(m.start(), m.end(), m.group(1)) for m in _TOOL_CALL_RE.finditer(text)]
-    for _, _, raw in closed_spans:
-        calls.append(_parse_one_call(raw))
-    last_end = closed_spans[-1][1] if closed_spans else 0
-    tail = _TOOL_CALL_OPEN_RE.search(text, last_end)
-    if tail is not None:
-        calls.append({"error": "unterminated <tool_call> block", "raw": text[tail.end():].strip()})
+    open_len = len(TOOL_CALL_OPEN)
+    close_len = len(TOOL_CALL_CLOSE)
+    last_end = 0
+    while True:
+        open_idx = text.find(TOOL_CALL_OPEN, last_end)
+        if open_idx < 0:
+            break
+        body_start = open_idx + open_len
+        close_idx = text.find(TOOL_CALL_CLOSE, body_start)
+        if close_idx < 0:
+            calls.append({"error": "unterminated <tool_call> block", "raw": text[body_start:].strip()})
+            break
+        calls.append(_parse_one_call(text[body_start:close_idx].strip()))
+        last_end = close_idx + close_len
     return calls
 
 

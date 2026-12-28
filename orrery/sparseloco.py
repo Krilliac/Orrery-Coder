@@ -2070,6 +2070,28 @@ class AsymmetricDiLoCoCoordinator:
                 self._drop_peer_locked(f"sync_soon failed: {exc}")
                 return False
 
+    def sync_global_grad_norm(
+        self,
+        local_grad_norm: float | torch.Tensor,
+        *,
+        step: int | None = None,
+        timeout: float | None = None,
+    ) -> float:
+        """Synchronize global gradient L2 norm with the active remote worker when connected, else return ``float(local_grad_norm)``."""
+        val = float(local_grad_norm.detach().item()) if isinstance(local_grad_norm, torch.Tensor) else float(local_grad_norm)
+        if val < 0.0:
+            raise ValueError(f"local_grad_norm must be non-negative, got {val!r}")
+        self._join_pull_tx()
+        with self.lock:
+            peer = self._peer
+            if peer is None or peer.base_version != self.version:
+                return val
+            ch = peer.channel
+            eff_step = peer.session_round if step is None else int(step)
+        return pp_transport.sync_global_grad_norm(
+            ch, val, step=eff_step, timeout=timeout
+        )
+
     def _ensure_outer_ef_locked(self, name: str, ref: torch.Tensor) -> torch.Tensor:
         buf = self.outer_ef.get(name)
         if buf is None:
@@ -3178,6 +3200,23 @@ class AsymmetricDiLoCoWorker:
         rec["local_steps"] = int(local_steps)
         rec["local_tokens"] = int(local_tokens)
         return rec
+
+    def sync_global_grad_norm(
+        self,
+        local_grad_norm: float | torch.Tensor,
+        *,
+        step: int | None = None,
+        timeout: float | None = None,
+    ) -> float:
+        """Synchronize global gradient L2 norm with the connected coordinator via ``pp_transport.sync_global_grad_norm``."""
+        if self.channel is None:
+            raise RuntimeError(
+                "AsymmetricDiLoCoWorker.connect_and_pull(model) must be called before sync_global_grad_norm"
+            )
+        eff_step = self._session_round if step is None else int(step)
+        return pp_transport.sync_global_grad_norm(
+            self.channel, local_grad_norm, step=eff_step, timeout=timeout
+        )
 
     def close(self) -> None:
         if self.channel is not None:

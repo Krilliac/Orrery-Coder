@@ -209,7 +209,7 @@ def local_path_pattern() -> re.Pattern[str]:
 
     - A temp dir / home / profile literal counts when it is not glued to a preceding name character (the lookbehind of
       the static roots: orrery-zero/tmp_cache is not /tmp).
-    - The real user name counts anywhere, any case, also glued (nathanq2, xnathanq, nathanq_x).
+    - The real user name counts anywhere, any case, also glued (aliceq2, xaliceq, aliceq_x).
     - A common account name (root, ubuntu, ...) counts only as a whole lowercase word, '-' and '_' included in a word
       (user=ubuntu@host is caught; Ubuntu, 23ubuntu4, ubuntu-latest and evalsets_root are not)."""
     literals = "".join(rf"|(?<![A-Za-z0-9_.\-]){re.escape(v)}" for v in _local_path_literals())

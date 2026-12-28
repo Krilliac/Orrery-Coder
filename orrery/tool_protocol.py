@@ -222,14 +222,20 @@ def parse_action(text):
         raise ValueError("Expected one bounded JSON action")
     text=text.strip()
     if text.startswith(formats.TOOL_CALL_OPEN):
-        match=re.fullmatch(r"<tool_call>\s*(.*?)\s*</tool_call>",text,re.DOTALL)
-        if not match or formats.TOOL_CALL_OPEN in match.group(1) or formats.TOOL_CALL_CLOSE in match.group(1):
+        if not text.endswith(formats.TOOL_CALL_CLOSE):
             raise ValueError("Expected exactly one tool call")
-        call=_strict_loads(match.group(1))
-        if (not isinstance(call,dict) or set(call)!={"name","arguments"} or not isinstance(call["name"],str)
-                or not isinstance(call["arguments"],dict)):
+        inner=text[len(formats.TOOL_CALL_OPEN):-len(formats.TOOL_CALL_CLOSE)].strip()
+        if formats.TOOL_CALL_OPEN in inner or formats.TOOL_CALL_CLOSE in inner:
+            raise ValueError("Expected exactly one tool call")
+        raw_call=_strict_loads(inner)
+        calls=formats.parse_tool_calls(text)
+        if len(calls)!=1:
+            raise ValueError("Expected exactly one tool call")
+        parsed=calls[0]
+        if ("error" in parsed or not isinstance(raw_call,dict) or set(raw_call)!={"name","arguments"}
+                or not isinstance(raw_call["name"],str) or not isinstance(raw_call["arguments"],dict)):
             raise ValueError("Expected a tool call with a name and an arguments object")
-        value={"tool":call["name"],"args":call["arguments"]}
+        value={"tool":parsed["name"],"args":parsed["arguments"]}
     else:
         if text.startswith(chr(96)*3):
             match=re.fullmatch(r"\x60{3}(?:json)?\s*\n(.*?)\n\x60{3}",text,re.DOTALL|re.IGNORECASE)

@@ -24,7 +24,7 @@ import shutil
 import struct
 import sys
 from dataclasses import dataclass
-from typing import Any, Collection, Iterable, Sequence
+from typing import Any, Collection, Iterable, Mapping, Sequence
 
 import torch
 import torch.nn as nn
@@ -5093,8 +5093,6 @@ def _load_local_checkpoint_state_dict(ckpt_dir: Path) -> dict[str, torch.Tensor]
     ckpt_pfx = ckpt_real if ckpt_real.endswith(os.sep) else (ckpt_real + os.sep)
     ckpt_pfx_nc = os.path.normcase(ckpt_pfx)
     index_path = ckpt_dir / "model.safetensors.index.json"
-    single_st = ckpt_dir / "model.safetensors"
-    single_bin = ckpt_dir / "pytorch_model.bin"
     raw_sd: dict[str, torch.Tensor] = {}
     st_abs = os.path.abspath(os.path.join(ckpt_real, "model.safetensors"))
     if not st_abs.startswith(ckpt_pfx) or not os.path.normcase(st_abs).startswith(ckpt_pfx_nc):
@@ -12132,6 +12130,7 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         diverging_mask: torch.Tensor | None = None,
         surprise_targets: torch.Tensor | None = None,
         mental_compiler_targets: torch.Tensor | None = None,
+        line_critic_targets: Sequence[Mapping[str, Any] | None] | Mapping[str, Any] | None = None,
         delta_aux_weights: dict[str, float] | None = None,
         *,
         split_block_at: int | None = None,
@@ -12163,6 +12162,8 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                 raise ValueError("split_block_at requires an uncached batch")
             if kwargs.get("capture_recursion") is not None:
                 raise ValueError("split_block_at does not support recursion capture")
+            if line_critic_targets is not None:
+                raise ValueError("split_block_at is incompatible with: line_critic_targets")
 
             ctx = inner.prepare_ctx(
                 input_ids,
@@ -12594,6 +12595,44 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                     mc_bce.sum() / m_sum.clamp(min=1.0),
                     mc_bce.new_zeros(()),
                 )
+
+            if line_critic_targets is not None and self.mental_compiler_head is not None:
+                v3c = _load_sibling("v3_core", "Orrery-v3 features", optional=True)
+                if v3c is not None and isinstance(self.mental_compiler_head, v3c.LineExecutionCritic):
+                    if isinstance(line_critic_targets, Mapping):
+                        row_targets: Sequence[Mapping[str, Any] | None] = [line_critic_targets] * bsz
+                    elif isinstance(line_critic_targets, Sequence) and not isinstance(line_critic_targets, (str, bytes)):
+                        if len(line_critic_targets) != bsz:
+                            raise ValueError(
+                                f"line_critic_targets length ({len(line_critic_targets)}) must match batch size ({bsz})"
+                            )
+                        row_targets = line_critic_targets
+                    else:
+                        raise TypeError("line_critic_targets must be a Mapping or Sequence of Mappings")
+                    lc_terms: list[torch.Tensor] = []
+                    for b, t in enumerate(row_targets):
+                        if t is None:
+                            continue
+                        if not isinstance(t, Mapping) or "prompt_len" not in t or "passed" not in t:
+                            raise ValueError(
+                                "Each line_critic_targets entry must be a Mapping with 'prompt_len' and 'passed'"
+                            )
+                        p_len = int(t["prompt_len"])
+                        if p_len < 1 or p_len > seq_len:
+                            raise ValueError(f"line_critic_targets prompt_len ({p_len}) must be in [1, {seq_len}]")
+                        lc_terms.append(
+                            v3c.compute_line_critic_loss(
+                                self.mental_compiler_head,
+                                h[b : b + 1],
+                                p_len,
+                                passed=float(t["passed"]),
+                                fault_token_pos=t.get("fault_token_pos"),
+                                is_noop=bool(t.get("is_noop", False)),
+                            )
+                        )
+                    if lc_terms:
+                        lc_loss = torch.stack(lc_terms).mean()
+                        mc_loss = lc_loss if mc_loss is None else (mc_loss + lc_loss)
 
         ponder_loss: torch.Tensor | None = getattr(outputs, "ponder_loss", None)
 

@@ -521,16 +521,28 @@ class ResidualHealthGate(nn.Module):
         surp = _collapse_surprise(surprise_norm, bsz, seq_len, h_out.device)
         do_repair = self.config.runtime_repair if runtime_repair is None else bool(runtime_repair)
 
-        outs: list[torch.Tensor] = []
         tels: list[dict[str, torch.Tensor]] = []
-        for t in range(seq_len):
-            hin_t = h_in[:, t, :] if h_in is not None else None
-            ot, cur, tel_t = self._step_core(h_out[:, t, :], hin_t, cur, surp[:, t], do_repair)
-            outs.append(ot)
+        if seq_len == 1:
+            hin_0 = h_in[:, 0, :] if h_in is not None else None
+            ot, cur, tel_0 = self.forward_step(
+                h_out[:, 0, :],
+                hin_0,
+                cur,
+                surprise_norm=surp[:, 0],
+                runtime_repair=do_repair,
+            )
+            out_seq = ot.unsqueeze(1)
             if return_telemetry:
-                tels.append(tel_t)
-
-        out_seq = torch.stack(outs, dim=1)
+                tels.append(tel_0)
+        else:
+            outs: list[torch.Tensor] = []
+            for t in range(seq_len):
+                hin_t = h_in[:, t, :] if h_in is not None else None
+                ot, cur, tel_t = self._step_core(h_out[:, t, :], hin_t, cur, surp[:, t], do_repair)
+                outs.append(ot)
+                if return_telemetry:
+                    tels.append(tel_t)
+            out_seq = torch.stack(outs, dim=1)
         if not return_state and not return_telemetry:
             return out_seq
 
