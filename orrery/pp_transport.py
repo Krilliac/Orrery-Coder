@@ -1664,6 +1664,29 @@ def serve(host: str, port: int, key: PreSharedKey, *, config: ChannelConfig | No
         return lst.accept(key, config=cfg, allowed_peer=allowed_peer, allow_any_peer=allow_any_peer, timeout=timeout)
 
 
+def sync_global_grad_norm(
+    channel: Channel,
+    local_grad_norm: float | torch.Tensor,
+    *,
+    step: int,
+    timeout: float | None = None,
+) -> float:
+    """Reduce per-stage gradient L2 norms across an authenticated ``Channel`` with bit-identical IEEE-754 output.
+
+    Delegates to ``channel.allreduce_scalar("grad_norm", val, step=step, op="norm", timeout=timeout)`` so the
+    server side computes ``torch.linalg.vector_norm(torch.tensor([own, peer], dtype=torch.float64))`` and sends
+    the exact reduced bits back to the client (NaN propagates to both peers if either stage is non-finite).
+    """
+    if not isinstance(channel, Channel):
+        raise TypeError(f"Expected pp_transport.Channel, got {type(channel).__name__}")
+    if isinstance(step, bool) or not isinstance(step, int) or step < 0:
+        raise ValueError(f"step must be a non-negative int, got {step!r}")
+    val = float(local_grad_norm.detach().item()) if isinstance(local_grad_norm, torch.Tensor) else float(local_grad_norm)
+    if val < 0.0:
+        raise ValueError(f"local_grad_norm must be non-negative, got {val!r}")
+    return channel.allreduce_scalar("grad_norm", val, step=step, op="norm", timeout=timeout)
+
+
 # ----------------------------------------------------------------------------------------------------------------
 # Loopback microbenchmark (not a test)
 
