@@ -596,7 +596,7 @@ def evaluate_language(target: str, *, data_dir: Path, limit: Optional[int], n: i
                       allow_unsandboxed_exec: bool = False, trusted_input: bool = False,
                       max_consecutive_infra: int = MAX_CONSECUTIVE_INFRA) -> dict:
     report_key, exec_lang, path, note = resolve_target(target)
-    tool = ex.execution_toolchains(allow_unsandboxed_exec=allow_unsandboxed_exec)[exec_lang]
+    tool = ex.toolchain_status(exec_lang, allow_unsandboxed_exec=allow_unsandboxed_exec)
     from_data_dir = path is None
     if from_data_dir:
         path = data_dir / f"{exec_lang}.jsonl"
@@ -673,7 +673,7 @@ def run_self_check(workers: int, run_timeout: float, compile_timeout: float, *, 
     out: dict = {"suites": {}, "ok": True}
     for key, (lang, path) in SUITES.items():
         problems = load_problems(path)
-        tool = ex.execution_toolchains(allow_unsandboxed_exec=allow_unsandboxed_exec)[lang]
+        tool = ex.toolchain_status(lang, allow_unsandboxed_exec=allow_unsandboxed_exec)
         if not tool.available:
             out["suites"][key] = {"status": "SKIPPED", "reason": tool.version}
             out["ok"] = False

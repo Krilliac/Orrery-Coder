@@ -336,6 +336,84 @@ def test_moe_gguf_export_glm4moe_exact_tensor_layout(tmp_path: Path):
     np.testing.assert_array_equal(exp_bias, np.zeros(4, dtype=np.float32))
 
 
+@pytest.mark.parametrize("shared_multiple", [1, 2])
+def test_moe_8x2_gguf_export_metadata(tmp_path: Path, monkeypatch, shared_multiple: int):
+    ckpt_dir = tmp_path / "moe_8x2"
+    _save_small_model(
+        ckpt_dir,
+        vocab_size=128,
+        hidden_size=32,
+        intermediate_size=64,
+        num_trunk_layers=1,
+        trunk_layer_types=["gqa"],
+        num_experts=8,
+        num_experts_per_tok=2,
+        shared_expert_intermediate_size=64 * shared_multiple,
+    )
+    from importlib import import_module
+
+    monkeypatch.setattr(
+        import_module("orrery.export_gguf"), "_load_tokenizer_payload",
+        lambda *args, **kwargs: dict(
+            pre="gpt-2", tokens=[f"token_{i}" for i in range(128)],
+            token_types=[1] * 128, merges=[], bos_token_id=1, eos_token_id=2,
+            unk_token_id=3, pad_token_id=0, eot_token_id=None,
+            fim_token_ids={}, add_bos_token=False, add_eos_token=False,
+            chat_template="", role="base",
+        ),
+    )
+    out_path = tmp_path / "moe_8x2.gguf"
+    info = export_orrery_to_gguf(ckpt_dir, out_path, outtype="f32")
+    meta = read_gguf_header(out_path)["metadata"]
+    assert info["architecture"] == "glm4moe"
+    assert meta["glm4moe.expert_count"] == 8
+    assert meta["glm4moe.expert_used_count"] == 2
+    assert meta["glm4moe.expert_weights_norm"] is True
+    assert meta["glm4moe.expert_gating_func"] == 1
+    assert meta["glm4moe.expert_shared_count"] == shared_multiple
+    assert meta["glm4moe.expert_feed_forward_length"] == 64
+
+
+@pytest.mark.parametrize("active", [0, 9, True, 2.5, "2", None])
+def test_moe_8x2_gguf_rejects_malformed_active_count(tmp_path: Path, active):
+    import json
+
+    ckpt_dir = tmp_path / "malformed_active"
+    ckpt_dir.mkdir()
+    config = dict(
+        model_type="orrery", document_start={}, vocab_size=128,
+        hidden_size=32, intermediate_size=64,
+        num_attention_heads=4, num_key_value_heads=2,
+        num_prelude_layers=0, num_trunk_layers=1, num_coda_layers=0,
+        trunk_layer_types=["gqa"], num_experts=8, num_experts_per_tok=active,
+    )
+    (ckpt_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    out_path = tmp_path / "rejected.gguf"
+    with pytest.raises(ValueError, match="num_experts_per_tok"):
+        export_orrery_to_gguf(ckpt_dir, out_path, outtype="f32")
+    assert not out_path.exists()
+
+
+def test_moe_8x2_gguf_rejects_nonmultiple_shared_width(tmp_path: Path):
+    import json
+
+    ckpt_dir = tmp_path / "nonmultiple_shared"
+    ckpt_dir.mkdir()
+    config = dict(
+        model_type="orrery", document_start={}, vocab_size=128,
+        hidden_size=32, intermediate_size=64,
+        num_attention_heads=4, num_key_value_heads=2,
+        num_prelude_layers=0, num_trunk_layers=1, num_coda_layers=0,
+        trunk_layer_types=["gqa"], num_experts=8, num_experts_per_tok=2,
+        shared_expert_intermediate_size=65,
+    )
+    (ckpt_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    out_path = tmp_path / "rejected.gguf"
+    with pytest.raises(ValueError, match="multiple"):
+        export_orrery_to_gguf(ckpt_dir, out_path, outtype="f32")
+    assert not out_path.exists()
+
+
 def test_loop_cond_exact_fold_unties_output_weight(tmp_path: Path):
     ckpt_dir = tmp_path / "loop_cond_ckpt"
     model = _save_small_model(ckpt_dir, use_loop_cond=True, max_recursions=2)

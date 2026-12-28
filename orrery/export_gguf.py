@@ -396,9 +396,13 @@ def _resolve_contained_shard_path(ckpt_dir: Path, ckpt_root: Path, shard_name: A
     if shard_path.is_absolute() or shard_path.drive or shard_path.root or shard_path.name != shard_name:
         raise ValueError(f"Rejected non-local shard filename in weight_map: {shard_name!r}")
     root_base = os.path.realpath(str(ckpt_root))
-    root_prefix = root_base + os.sep
+    root_prefix = root_base if root_base.endswith(os.sep) else root_base + os.sep
     resolved_str = os.path.realpath(os.path.join(root_base, shard_name))
-    if not resolved_str.startswith(root_prefix) or os.path.dirname(resolved_str) != root_base:
+    if (
+        not resolved_str.startswith(root_prefix)
+        or not os.path.normcase(resolved_str).startswith(os.path.normcase(root_prefix))
+        or os.path.normcase(os.path.dirname(resolved_str)) != os.path.normcase(root_base)
+    ):
         raise ValueError(f"Checkpoint shard {shard_name!r} resolves outside checkpoint root {root_base}")
     if not os.path.isfile(resolved_str):
         raise FileNotFoundError(f"Checkpoint shard {shard_name!r} does not exist in {ckpt_dir}")
@@ -425,22 +429,29 @@ class _CheckpointTensorStore:
             if not isinstance(weight_map, dict) or not weight_map:
                 raise ValueError(f"Invalid or empty weight_map in {index_path}")
             shard_handles: dict[str, Any] = {}
+            _root_base = os.path.realpath(str(ckpt_root))
+            _root_prefix = _root_base if _root_base.endswith(os.sep) else (_root_base + os.sep)
             for raw_key, shard_name in weight_map.items():
+                if not isinstance(shard_name, str) or shard_name in ("", ".", "..") or any(
+                    ch in shard_name for ch in ("/", "\\", ":", "\x00")
+                ):
+                    raise ValueError(f"Unsafe shard name: {shard_name!r}")
                 if shard_name not in shard_handles:
                     import stat as _stat
 
-                    if not isinstance(shard_name, str) or shard_name in ("", ".", "..") or any(
-                        ch in shard_name for ch in ("/", "\\", ":", "\x00")
+                    _raw_shard = os.path.normpath(os.path.join(_root_base, shard_name))
+                    if (
+                        not _raw_shard.startswith(_root_prefix)
+                        or not os.path.normcase(_raw_shard).startswith(os.path.normcase(_root_prefix))
+                        or os.path.normcase(os.path.dirname(_raw_shard)) != os.path.normcase(_root_base)
                     ):
-                        raise ValueError(f"Unsafe shard name: {shard_name!r}")
-                    _root_base = os.path.realpath(str(ckpt_root))
-                    _root_prefix = _root_base if _root_base.endswith(os.sep) else (_root_base + os.sep)
-                    _raw_shard = os.path.join(_root_base, shard_name)
+                        raise ValueError(f"Shard resolves outside {_root_base}: {shard_name!r}")
                     _st = os.lstat(_raw_shard)
                     _reparse = getattr(_stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
                     if _stat.S_ISLNK(_st.st_mode) or bool(getattr(_st, "st_file_attributes", 0) & _reparse):
                         raise ValueError(f"Refusing symlink/reparse shard: {shard_name!r}")
-                    _shard_str = os.path.realpath(_raw_shard)
+                    shard_path = _resolve_contained_shard_path(ckpt_dir, ckpt_root, shard_name)
+                    _shard_str = os.path.realpath(str(shard_path))
                     if (
                         not _shard_str.startswith(_root_prefix)
                         or not os.path.normcase(_shard_str).startswith(os.path.normcase(_root_prefix))
@@ -1335,13 +1346,18 @@ def export_orrery_to_gguf(
     rope_theta = float(cfg.get("rope_theta", 10000.0))
     rms_eps = float(cfg.get("rms_norm_eps", 1e-6))
     num_experts = int(cfg.get("num_experts", 1))
-    num_experts_per_tok = int(cfg.get("num_experts_per_tok", 1))
+    active_experts = cfg.get("num_experts_per_tok", 1)
     shared_ff = int(cfg.get("shared_expert_intermediate_size") or intermediate_size)
     tie_word_embeddings = bool(cfg.get("tie_word_embeddings", True))
 
     is_moe = num_experts > 1
     if is_moe:
-        if shared_ff % intermediate_size != 0:
+        if type(active_experts) is not int or not 1 <= active_experts <= num_experts:
+            raise ValueError(
+                f"glm4moe GGUF requires num_experts_per_tok to be an integer in [1, {num_experts}], "
+                f"got {active_experts!r}."
+            )
+        if shared_ff <= 0 or shared_ff % intermediate_size != 0:
             raise ValueError(
                 f"glm4moe GGUF requires shared_expert_intermediate_size ({shared_ff}) to be a multiple "
                 f"of intermediate_size ({intermediate_size})."
@@ -1351,6 +1367,7 @@ def export_orrery_to_gguf(
     else:
         n_expert_shared = 0
         arch = "qwen3"
+    num_experts_per_tok = int(active_experts)
 
     tok_payload = _load_tokenizer_payload(ckpt_dir, vocab_size=vocab_size, cfg=cfg, role=role)
     owns_store = tensor_store is None
