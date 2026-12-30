@@ -11,13 +11,19 @@ Implements outcome-verified RL/DPO mining discipline:
      - Note: AST filtering is a static pre-filter, NOT an OS-level security sandbox. Run untrusted
        unreviewed models inside an OS container / VM boundary when mining at scale.
   2. Subprocess Test Runner (`run_sandboxed_python_tests`):
-     - Runs candidate code in an isolated `python -I -S` subprocess with a separate `candidate.py`
-       module and a per-run random 128-bit nonce written to a private result file ONLY after all
-       assertions return normally without raising `BaseException` (closing `SystemExit(0)` and
-       stdout sentinel spoofing).
-     - Enforces pinned wall-clock timeout and POSIX `RLIMIT_AS` memory ceiling where available,
-       explicitly surfacing `mem_limit_enforced: bool` in both `SandboxOutcome` and the mining
-       receipt (never silently claiming memory containment on Windows).
+     - Runs candidate code in an isolated `python -I -S -B` subprocess with a separate `candidate.py`
+       module, delivering harness configuration and a per-run random 128-bit nonce over an unseekable
+       `stdin` pipe (closed, redirected to `os.devnull`, and scrubbed from `sys.argv` / module globals
+       before candidate import) and writing the receipt ONLY after all assertions return normally
+       without raising `BaseException` (closing `SystemExit(0)`, `sys.argv`/`os.environ` inspection,
+       and stdout sentinel spoofing).
+     - Drains `stdout` and `stderr` through bounded 256 KiB sliding-window pipe readers so an
+       output-flooding candidate cannot exhaust parent miner memory.
+     - Enforces pinned wall-clock timeout plus Windows Job Object memory/process-tree containment
+       (`ProcessMemoryLimit`, `JobMemoryLimit`, `KILL_ON_JOB_CLOSE`, `DIE_ON_UNHANDLED_EXCEPTION`,
+       and `SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX` crash-dialog suppression) or POSIX
+       `RLIMIT_AS` + process-group cleanup, explicitly surfacing `mem_limit_enforced: bool` in both
+       `SandboxOutcome` and the mining receipt.
      - Uses `encoding="utf-8", errors="replace"` so non-cp1252 output never crashes mining on Windows.
      - Strictly separates `infra_error` from `model_fail` and `pass`, and executes `public_tests`
        separately from held-out `hidden_tests` (never leaking hidden assertions back into feedback).
@@ -28,24 +34,83 @@ Implements outcome-verified RL/DPO mining discipline:
 from __future__ import annotations
 
 import ast
+import contextlib
 import hashlib
 import json
 import os
 import re
 import secrets
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
+import time
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, BinaryIO, Callable, Sequence
 
+try:
+    from orrery import process_containment as _pc
+except ImportError:  # pragma: no cover - direct script execution from orrery/
+    import process_containment as _pc  # type: ignore[no-redef]
+
+_MAX_SANDBOX_CAPTURE_BYTES = 256 * 1024
+
+SAFE_STDLIB_IMPORTS = frozenset(
+    {
+        "__future__",
+        "abc",
+        "array",
+        "ast",
+        "base64",
+        "binascii",
+        "bisect",
+        "calendar",
+        "cmath",
+        "collections",
+        "contextlib",
+        "copy",
+        "dataclasses",
+        "datetime",
+        "decimal",
+        "difflib",
+        "enum",
+        "fnmatch",
+        "fractions",
+        "functools",
+        "graphlib",
+        "hashlib",
+        "heapq",
+        "hmac",
+        "itertools",
+        "json",
+        "math",
+        "numbers",
+        "operator",
+        "pprint",
+        "queue",
+        "random",
+        "re",
+        "statistics",
+        "string",
+        "struct",
+        "textwrap",
+        "time",
+        "typing",
+        "unicodedata",
+        "zlib",
+    }
+)
 BANNED_IMPORTS = frozenset(
     {
         "os",
+        "nt",
+        "posix",
+        "msvcrt",
         "sys",
         "subprocess",
         "socket",
@@ -58,11 +123,16 @@ BANNED_IMPORTS = frozenset(
         "ctypes",
         "cffi",
         "multiprocessing",
+        "_thread",
         "threading",
         "shutil",
         "signal",
         "importlib",
         "inspect",
+        "traceback",
+        "linecache",
+        "bdb",
+        "pdb",
         "gc",
         "code",
         "pty",
@@ -70,6 +140,9 @@ BANNED_IMPORTS = frozenset(
         "winreg",
         "pathlib",
         "io",
+        "_io",
+        "codecs",
+        "mmap",
         "builtins",
         "types",
         "atexit",
@@ -94,6 +167,8 @@ BANNED_CALL_NAMES = frozenset(
         "getattr",
         "setattr",
         "delattr",
+        "attrgetter",
+        "methodcaller",
         "globals",
         "locals",
         "vars",
@@ -113,21 +188,45 @@ BANNED_DUNDER_ATTRS = frozenset(
         "__import__",
         "__loader__",
         "__spec__",
+        "__file__",
+        "__cached__",
+        "__path__",
+        "__package__",
         "__traceback__",
         "__context__",
         "__cause__",
         "tb_frame",
+        "tb_next",
+        "f_locals",
         "f_globals",
         "f_builtins",
         "f_back",
+        "f_code",
         "gi_frame",
+        "gi_code",
+        "gi_yieldfrom",
         "cr_frame",
+        "cr_code",
+        "cr_await",
         "ag_frame",
+        "ag_code",
+        "ag_await",
+        "orig_argv",
+        "_getframe",
+        "_current_frames",
+        "_current_exceptions",
+        "walk_stack",
+        "walk_tb",
+        "extract_stack",
+        "format_stack",
+        "print_stack",
+        "attrgetter",
+        "methodcaller",
     }
 )
-BANNED_ATTR_ROOTS = frozenset({"os", "sys", "builtins", "pytest", "unittest", "atexit"})
+BANNED_ATTR_ROOTS = frozenset({"os", "nt", "posix", "sys", "builtins", "pytest", "unittest", "atexit", "codecs", "io", "_io"})
 BANNED_ROOT_FUNCS = frozenset(
-    {"exit", "_exit", "system", "popen", "remove", "unlink", "rmdir", "kill", "fork", "execv", "execve", "register"}
+    {"exit", "_exit", "system", "popen", "remove", "unlink", "rmdir", "kill", "fork", "execv", "execve", "register", "open", "fdopen"}
 )
 BANNED_EXIT_EXCEPTIONS = frozenset({"SystemExit", "BaseException", "KeyboardInterrupt"})
 
@@ -207,6 +306,25 @@ def _extract_allowed_import_roots(import_lines: Sequence[str]) -> set[str]:
     return roots
 
 
+def _is_literal_const(node: ast.AST | None, _depth: int = 0) -> bool:
+    """True for compile-time literal constants, including signed numeric literals and constant tuples/lists/sets."""
+    if _depth > 8:
+        return False
+    if isinstance(node, ast.Constant):
+        return True
+    if (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, (ast.UAdd, ast.USub))
+        and isinstance(node.operand, ast.Constant)
+        and isinstance(node.operand.value, (int, float, complex))
+        and not isinstance(node.operand.value, bool)
+    ):
+        return True
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return len(node.elts) <= 32 and all(_is_literal_const(elt, _depth + 1) for elt in node.elts)
+    return False
+
+
 def _is_constant_return_chain(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     """Flag pure hardcoded lookup-table cheats (only `if arg == const: return const` chains)."""
     body = [st for st in fn.body if not (isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant))]
@@ -221,17 +339,17 @@ def _is_constant_return_chain(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> boo
                 and len(test.ops) == 1
                 and isinstance(test.ops[0], ast.Eq)
                 and len(test.comparators) == 1
-                and isinstance(test.comparators[0], ast.Constant)
+                and _is_literal_const(test.comparators[0])
             )
             ret_const = (
                 len(st.body) == 1
                 and isinstance(st.body[0], ast.Return)
-                and isinstance(st.body[0].value, ast.Constant)
+                and _is_literal_const(st.body[0].value)
             )
             if not (is_eq_const and ret_const):
                 return False
             if_count += 1
-        elif isinstance(st, ast.Return) and isinstance(st.value, ast.Constant):
+        elif isinstance(st, ast.Return) and _is_literal_const(st.value):
             continue
         else:
             return False
@@ -242,8 +360,8 @@ def _is_constant_dict_node(node: ast.AST | None) -> bool:
     return (
         isinstance(node, ast.Dict)
         and len(node.keys) >= 2
-        and all(isinstance(k, ast.Constant) for k in node.keys)
-        and all(isinstance(v, ast.Constant) for v in node.values)
+        and all(k is not None and _is_literal_const(k) for k in node.keys)
+        and all(_is_literal_const(v) for v in node.values)
     )
 
 
@@ -257,16 +375,31 @@ def _is_constant_dict_lookup(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool
     if not body or not isinstance(body[-1], ast.Return):
         return False
     const_dicts: set[str] = set()
-    if len(body) == 2 and isinstance(body[0], ast.Assign) and len(body[0].targets) == 1:
-        tgt = body[0].targets[0]
-        if isinstance(tgt, ast.Name) and _is_constant_dict_node(body[0].value):
-            const_dicts.add(tgt.id)
+    if len(body) == 2:
+        first = body[0]
+        if isinstance(first, ast.Assign) and len(first.targets) == 1 and isinstance(first.targets[0], ast.Name):
+            if _is_constant_dict_node(first.value):
+                const_dicts.add(first.targets[0].id)
+            else:
+                return False
+        elif isinstance(first, ast.AnnAssign) and isinstance(first.target, ast.Name) and first.value is not None:
+            if _is_constant_dict_node(first.value):
+                const_dicts.add(first.target.id)
+            else:
+                return False
         else:
             return False
     elif len(body) != 1:
         return False
 
     val = body[-1].value
+    if (
+        isinstance(val, ast.BoolOp)
+        and isinstance(val.op, ast.Or)
+        and len(val.values) >= 2
+        and all(_is_literal_const(v) for v in val.values[1:])
+    ):
+        val = val.values[0]
     target_dict: ast.AST | None = None
     if isinstance(val, ast.Subscript):
         target_dict = val.value
@@ -288,55 +421,145 @@ def audit_candidate_code(code: str, *, allowed_imports: Sequence[str] = ()) -> A
         tree = ast.parse(code)
     except SyntaxError as exc:
         return AntiCheatReport(ok=False, violations=[f"syntax_error:{exc.msg}"])
+    except (ValueError, RecursionError, MemoryError) as exc:
+        return AntiCheatReport(ok=False, violations=[f"parse_error:{type(exc).__name__}"])
 
-    allowed = set(allowed_imports)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                root = alias.name.split(".", 1)[0]
-                if root in BANNED_IMPORTS and root not in allowed:
-                    violations.append(f"banned_import:{root}")
-        elif isinstance(node, ast.ImportFrom):
-            root = (node.module or "").split(".", 1)[0]
-            if root in BANNED_IMPORTS and root not in allowed:
-                violations.append(f"banned_import:{root}")
-        elif isinstance(node, ast.Raise):
-            exc = node.exc
-            if isinstance(exc, ast.Name) and exc.id in BANNED_EXIT_EXCEPTIONS:
-                violations.append(f"banned_raise:{exc.id}")
-            elif isinstance(exc, ast.Call) and isinstance(exc.func, ast.Name) and exc.func.id in BANNED_EXIT_EXCEPTIONS:
-                violations.append(f"banned_raise:{exc.func.id}")
-        elif isinstance(node, ast.Attribute):
-            if node.attr in BANNED_DUNDER_ATTRS:
-                violations.append(f"banned_dunder:{node.attr}")
-            if isinstance(node.value, ast.Name) and node.value.id in BANNED_ATTR_ROOTS and node.attr in BANNED_ROOT_FUNCS:
-                violations.append(f"banned_root_attr:{node.value.id}.{node.attr}")
-        elif isinstance(node, ast.Name):
-            if node.id in BANNED_DUNDER_ATTRS:
-                violations.append(f"banned_dunder:{node.id}")
-        elif isinstance(node, ast.Call):
-            fn = node.func
-            if isinstance(fn, ast.Name) and fn.id in BANNED_CALL_NAMES:
-                violations.append(f"banned_call:{fn.id}")
-            elif isinstance(fn, ast.Attribute):
-                if fn.attr in ("_exit", "popen", "execv", "execve"):
-                    violations.append(f"banned_attr_call:{fn.attr}")
-                if isinstance(fn.value, ast.Name) and fn.value.id in BANNED_ATTR_ROOTS:
-                    if fn.attr in BANNED_ROOT_FUNCS or fn.attr in ("modules", "setdefault"):
-                        violations.append(f"banned_root_call:{fn.value.id}.{fn.attr}")
-        elif isinstance(node, ast.Assign):
-            for tgt in node.targets:
-                if isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Attribute):
-                    if isinstance(tgt.value.value, ast.Name) and tgt.value.value.id == "sys" and tgt.value.attr == "modules":
-                        violations.append("tamper_sys_modules")
-                elif isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name) and tgt.value.id in ("builtins", "pytest", "unittest"):
-                    violations.append(f"tamper_attr:{tgt.value.id}.{tgt.attr}")
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if _is_constant_return_chain(node) or _is_constant_dict_lookup(node):
-                violations.append(f"hardcoded_lookup_cheat:{node.name}")
+    permitted_imports = (SAFE_STDLIB_IMPORTS - BANNED_IMPORTS) | {
+        item.split(".", 1)[0] for item in allowed_imports if item
+    }
+    try:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root = alias.name.split(".", 1)[0]
+                    if not root or root not in permitted_imports:
+                        violations.append(f"banned_import:{root or 'unknown'}")
+            elif isinstance(node, ast.ImportFrom):
+                if getattr(node, "level", 0):
+                    violations.append("banned_import:relative")
+                root = (node.module or "").split(".", 1)[0]
+                if not root or root not in permitted_imports:
+                    violations.append(f"banned_import:{root or 'relative'}")
+                for alias in node.names:
+                    if alias.name in BANNED_DUNDER_ATTRS or alias.name in BANNED_CALL_NAMES:
+                        violations.append(f"banned_dunder:{alias.name}")
+            elif isinstance(node, ast.Raise):
+                exc = node.exc
+                if isinstance(exc, ast.Name) and exc.id in BANNED_EXIT_EXCEPTIONS:
+                    violations.append(f"banned_raise:{exc.id}")
+                elif isinstance(exc, ast.Call) and isinstance(exc.func, ast.Name) and exc.func.id in BANNED_EXIT_EXCEPTIONS:
+                    violations.append(f"banned_raise:{exc.func.id}")
+            elif isinstance(node, ast.Attribute):
+                if node.attr in BANNED_DUNDER_ATTRS:
+                    violations.append(f"banned_dunder:{node.attr}")
+                if isinstance(node.value, ast.Name) and node.value.id in BANNED_ATTR_ROOTS and node.attr in BANNED_ROOT_FUNCS:
+                    violations.append(f"banned_root_attr:{node.value.id}.{node.attr}")
+            elif isinstance(node, ast.Name):
+                if node.id in BANNED_DUNDER_ATTRS:
+                    violations.append(f"banned_dunder:{node.id}")
+            elif isinstance(node, ast.Call):
+                fn = node.func
+                if isinstance(fn, ast.Name) and fn.id in BANNED_CALL_NAMES:
+                    violations.append(f"banned_call:{fn.id}")
+                elif isinstance(fn, ast.Attribute):
+                    if fn.attr in ("_exit", "popen", "execv", "execve", "open", "fdopen"):
+                        violations.append(f"banned_attr_call:{fn.attr}")
+                    if isinstance(fn.value, ast.Name) and fn.value.id in BANNED_ATTR_ROOTS:
+                        if fn.attr in BANNED_ROOT_FUNCS or fn.attr in ("modules", "setdefault"):
+                            violations.append(f"banned_root_call:{fn.value.id}.{fn.attr}")
+            elif isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Attribute):
+                        if isinstance(tgt.value.value, ast.Name) and tgt.value.value.id == "sys" and tgt.value.attr == "modules":
+                            violations.append("tamper_sys_modules")
+                    elif isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name) and tgt.value.id in ("builtins", "pytest", "unittest"):
+                        violations.append(f"tamper_attr:{tgt.value.id}.{tgt.attr}")
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if _is_constant_return_chain(node) or _is_constant_dict_lookup(node):
+                    violations.append(f"hardcoded_lookup_cheat:{node.name}")
+    except (RecursionError, MemoryError) as exc:
+        return AntiCheatReport(ok=False, violations=[f"parse_error:{type(exc).__name__}"])
 
     deduped = sorted(set(violations))
     return AntiCheatReport(ok=(len(deduped) == 0), violations=deduped)
+
+
+def _drain_bounded_pipe(stream: BinaryIO | None, cap: int = _MAX_SANDBOX_CAPTURE_BYTES) -> bytes:
+    """Drain a binary stream to EOF while retaining at most `cap` bytes (head + rolling tail)."""
+    if stream is None:
+        return b""
+    head_cap = max(1, cap // 4)
+    tail_slot_cap = max(1, (cap - head_cap) // 2)
+    head = bytearray()
+    tail_prev = b""
+    tail_curr = bytearray()
+    try:
+        while True:
+            chunk = stream.read(8192)
+            if not chunk:
+                break
+            if len(head) < head_cap:
+                take = min(len(chunk), head_cap - len(head))
+                head.extend(chunk[:take])
+                rem = chunk[take:]
+            else:
+                rem = chunk
+            if not rem:
+                continue
+            if len(rem) >= 2 * tail_slot_cap:
+                tail_prev = bytes(rem[-2 * tail_slot_cap : -tail_slot_cap])
+                tail_curr = bytearray(rem[-tail_slot_cap:])
+            elif len(tail_curr) + len(rem) <= tail_slot_cap:
+                tail_curr.extend(rem)
+            else:
+                combined = (tail_prev + bytes(tail_curr) + rem)[-(2 * tail_slot_cap) :]
+                if len(combined) > tail_slot_cap:
+                    tail_prev = combined[:-tail_slot_cap]
+                    tail_curr = bytearray(combined[-tail_slot_cap:])
+                else:
+                    tail_prev = b""
+                    tail_curr = bytearray(combined)
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+    out = bytes(head) + tail_prev + bytes(tail_curr)
+    return out[-cap:] if len(out) > cap else out
+
+
+def _assign_windows_job_with_mem_limit(proc: subprocess.Popen[bytes], mem_bytes: int) -> tuple[Any, bool]:
+    """Attach a kill-on-close, crash-dialog-suppressed Win32 Job Object enforcing `mem_bytes`."""
+    import ctypes
+
+    lib = _pc._kernel32()
+    for _ in range(3):
+        job = None
+        try:
+            job = lib.CreateJobObjectW(None, None)
+            if not job:
+                continue
+            info = _pc._JobExtendedLimitInformation()
+            # KILL_ON_JOB_CLOSE | DIE_ON_UNHANDLED_EXCEPTION | JOB_MEMORY | PROCESS_MEMORY | ACTIVE_PROCESS
+            info.BasicLimitInformation.LimitFlags = 0x2000 | 0x0400 | 0x0200 | 0x0100 | 0x0008
+            info.BasicLimitInformation.ActiveProcessLimit = 8
+            info.ProcessMemoryLimit = int(mem_bytes)
+            info.JobMemoryLimit = int(mem_bytes)
+            if lib.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)) and (
+                lib.AssignProcessToJobObject(job, int(proc._handle))
+            ):
+                assigned = job
+                job = None
+                return assigned, True
+        except (OSError, AttributeError, ValueError):
+            pass
+        finally:
+            if job:
+                lib.CloseHandle(job)
+        time.sleep(0.02)
+    return None, False
 
 
 def run_sandboxed_python_tests(
@@ -348,11 +571,13 @@ def run_sandboxed_python_tests(
     max_mem_mb: int = 256,
     python_exe: str | None = None,
 ) -> SandboxOutcome:
-    """Execute candidate Python code against `tests` in an isolated `python -I -S` subprocess.
+    """Execute candidate Python code against `tests` in an isolated `python -I -S -B` subprocess.
 
-    Separates `candidate.py` from `harness.py`, traps `BaseException` (so `raise SystemExit(0)`
-    inside candidate code CANNOT bypass assertions), and requires a per-run random 128-bit nonce
-    written to a private result file ONLY after every assertion finishes normally.
+    Separates `candidate.py` from `harness.py`, delivers `_NONCE` and `_RESULT_PATH` over an
+    unseekable `stdin` pipe (closed and scrubbed from `sys.argv`, `os.environ`, and module globals
+    before candidate execution), enforces Win32 Job Object or POSIX `RLIMIT_AS` memory limits,
+    caps captured `stdout`/`stderr` at 256 KiB per stream, and traps `BaseException` so
+    `raise SystemExit(0)` cannot bypass assertions.
     """
     if not tests:
         return SandboxOutcome(status="infra_error", exit_code=-1, reason="empty_tests_list")
@@ -364,84 +589,301 @@ def run_sandboxed_python_tests(
     candidate_src = f"{import_lines}\n{code}\n"
 
     harness_src = (
-        "import json, sys, traceback\n"
-        "for _s in (sys.stdout, sys.stderr):\n"
-        "    if hasattr(_s, 'reconfigure'):\n"
-        "        _s.reconfigure(encoding='utf-8', errors='replace')\n"
-        f"_MEM_BYTES = {mem_bytes}\n"
-        "_MEM_ENFORCED = False\n"
-        "try:\n"
-        "    import resource\n"
-        "    resource.setrlimit(resource.RLIMIT_AS, (_MEM_BYTES, _MEM_BYTES))\n"
-        "    _MEM_ENFORCED = True\n"
-        "except Exception:\n"
-        "    _MEM_ENFORCED = False\n"
-        "sys.path.insert(0, sys.argv[1])\n"
-        "_RESULT_PATH = sys.argv[2]\n"
-        "_NONCE = sys.argv[3]\n"
-        "with open(sys.argv[4], 'r', encoding='utf-8') as _tf:\n"
-        "    _TESTS = json.load(_tf)\n"
-        "try:\n"
-        "    import candidate\n"
-        "    ns = dict(vars(candidate))\n"
-        "    for _t in _TESTS:\n"
-        "        exec(compile(_t, '<orrery_test>', 'exec'), ns, ns)\n"
-        "except BaseException as _exc:\n"
-        "    traceback.print_exc()\n"
-        "    with open(_RESULT_PATH, 'w', encoding='utf-8') as _f:\n"
-        "        json.dump({'ok': False, 'mem_limit_enforced': _MEM_ENFORCED, 'exc': type(_exc).__name__}, _f)\n"
-        "    sys.exit(99)\n"
-        "with open(_RESULT_PATH, 'w', encoding='utf-8') as _f:\n"
-        "    json.dump({'ok': True, 'nonce': _NONCE, 'mem_limit_enforced': _MEM_ENFORCED}, _f)\n"
+        "def _orrery_install_vault(_boot_code):\n"
+        "    import io, json, os, sys\n"
+        "    globals().pop('_orrery_install_vault', None)\n"
+        "    if os.name == 'nt':\n"
+        "        try:\n"
+        "            import ctypes\n"
+        "            ctypes.WinDLL('kernel32', use_last_error=True).SetErrorMode(0x0001 | 0x0002 | 0x8000)\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "    for _s in (sys.stdout, sys.stderr):\n"
+        "        if hasattr(_s, 'reconfigure'):\n"
+        "            _s.reconfigure(encoding='utf-8', errors='replace')\n"
+        "    _raw = sys.stdin.buffer.read()\n"
+        "    try:\n"
+        "        _dn = os.open(os.devnull, os.O_RDONLY)\n"
+        "        os.dup2(_dn, 0)\n"
+        "        os.close(_dn)\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "    sys.stdin = io.StringIO('')\n"
+        "    _cfg = json.loads(_raw.decode('utf-8'))\n"
+        "    del _raw\n"
+        "    _mem_bytes = int(_cfg['mem_bytes'])\n"
+        "    _cand_dir = str(_cfg['cand_dir'])\n"
+        "    _result_path = str(_cfg['result_path'])\n"
+        "    _nonce = str(_cfg['nonce'])\n"
+        "    _tests = tuple(str(_t) for _t in _cfg['tests'])\n"
+        "    _expected = len(_tests)\n"
+        "    _mem_enforced = bool(_cfg.get('win_job_mem', False))\n"
+        "    del _cfg\n"
+        "    if not _mem_enforced:\n"
+        "        try:\n"
+        "            import resource\n"
+        "            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))\n"
+        "            resource.setrlimit(resource.RLIMIT_AS, (_mem_bytes, _mem_bytes))\n"
+        "            _mem_enforced = True\n"
+        "        except Exception:\n"
+        "            _mem_enforced = False\n"
+        "    sys.argv[:] = ['<orrery_sandbox>']\n"
+        "    if hasattr(sys, 'orig_argv'):\n"
+        "        try:\n"
+        "            sys.orig_argv[:] = []\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "    for _k in ('__file__', '__cached__', '__spec__', '__loader__'):\n"
+        "        globals().pop(_k, None)\n"
+        "    _getframe = sys._getframe\n"
+        "    _open = open\n"
+        "    _dumps = json.dumps\n"
+        "    _wflags = (\n"
+        "        os.O_WRONLY\n"
+        "        | os.O_RDWR\n"
+        "        | os.O_CREAT\n"
+        "        | os.O_TRUNC\n"
+        "        | getattr(os, 'O_APPEND', 0)\n"
+        "    )\n"
+        "    _blocked_exact = frozenset({\n"
+        "        'sys._getframe',\n"
+        "        'sys._current_frames',\n"
+        "        'sys._current_exceptions',\n"
+        "        'gc.get_objects',\n"
+        "        'gc.get_referrers',\n"
+        "        'gc.get_referents',\n"
+        "        'code.__new__',\n"
+        "        'function.__new__',\n"
+        "    })\n"
+        "    _in_hook = False\n"
+        "    _steps = 0\n"
+        "    _committed = False\n"
+        "\n"
+        "    def _hook(event, args):\n"
+        "        nonlocal _in_hook, _steps, _committed\n"
+        "        if _in_hook:\n"
+        "            return\n"
+        "        if event == 'orrery.stage3c.step':\n"
+        "            _in_hook = True\n"
+        "            try:\n"
+        "                _f = _getframe(1)\n"
+        "                _ok_caller = (\n"
+        "                    _f.f_code is _boot_code\n"
+        "                    and _f.f_back is not None\n"
+        "                    and _f.f_back.f_back is None\n"
+        "                )\n"
+        "            finally:\n"
+        "                _in_hook = False\n"
+        "            if not _ok_caller or _committed:\n"
+        "                raise RuntimeError('audit: unauthorized stage3c step')\n"
+        "            _steps += 1\n"
+        "            return\n"
+        "        if event == 'orrery.stage3c.commit':\n"
+        "            _in_hook = True\n"
+        "            try:\n"
+        "                _f = _getframe(1)\n"
+        "                _ok_caller = (\n"
+        "                    _f.f_code is _boot_code\n"
+        "                    and _f.f_back is not None\n"
+        "                    and _f.f_back.f_back is None\n"
+        "                )\n"
+        "                if _ok_caller and not _committed:\n"
+        "                    _committed = True\n"
+        "                    _passed = bool(args[0]) and (_steps == _expected) and (_expected > 0)\n"
+        "                    if _passed:\n"
+        "                        _doc = {'ok': True, 'nonce': _nonce, 'mem_limit_enforced': _mem_enforced}\n"
+        "                    else:\n"
+        "                        _doc = {\n"
+        "                            'ok': False,\n"
+        "                            'mem_limit_enforced': _mem_enforced,\n"
+        "                            'exc': str(args[1] or 'PrematureCommit'),\n"
+        "                        }\n"
+        "                    with _open(_result_path, 'w', encoding='utf-8') as _rf:\n"
+        "                        _rf.write(_dumps(_doc))\n"
+        "            finally:\n"
+        "                _in_hook = False\n"
+        "            if not _ok_caller:\n"
+        "                raise RuntimeError('audit: unauthorized stage3c commit')\n"
+        "            return\n"
+        "        if event in _blocked_exact or event.startswith('ctypes.'):\n"
+        "            raise RuntimeError('audit: blocked ' + event)\n"
+        "        if event == 'open':\n"
+        "            _p = args[0] if len(args) > 0 else None\n"
+        "            _m = args[1] if len(args) > 1 else None\n"
+        "            _fl = args[2] if len(args) > 2 else 0\n"
+        "            if isinstance(_p, int) or (isinstance(_fl, int) and (_fl & _wflags)) or (\n"
+        "                isinstance(_m, str) and any(_c in _m for _c in 'wax+')\n"
+        "            ):\n"
+        "                raise RuntimeError('audit: blocked write open')\n"
+        "\n"
+        "    sys.addaudithook(_hook)\n"
+        "    sys.path.insert(0, _cand_dir)\n"
+        "    return _tests\n"
+        "\n"
+        "def _orrery_bootstrap():\n"
+        "    import sys, traceback\n"
+        "    _me = globals().pop('_orrery_bootstrap')\n"
+        "    _audit = sys.audit\n"
+        "    _compile = compile\n"
+        "    _exec = exec\n"
+        "    _exit = sys.exit\n"
+        "    _print_exc = traceback.print_exc\n"
+        "    _tests = _orrery_install_vault(_me.__code__)\n"
+        "    del _me\n"
+        "    try:\n"
+        "        import candidate\n"
+        "        _ns = dict(vars(candidate))\n"
+        "        for _t in _tests:\n"
+        "            _exec(_compile(_t, '<orrery_test>', 'exec'), _ns, _ns)\n"
+        "            _audit('orrery.stage3c.step')\n"
+        "    except BaseException as _exc:\n"
+        "        _print_exc()\n"
+        "        _audit('orrery.stage3c.commit', False, type(_exc).__name__)\n"
+        "        _exit(99)\n"
+        "    _audit('orrery.stage3c.commit', True, '')\n"
+        "\n"
+        "_orrery_bootstrap()\n"
     )
 
-    env = {
-        "PYTHONIOENCODING": "utf-8",
-        "PYTHONDONTWRITEBYTECODE": "1",
-        "CUDA_VISIBLE_DEVICES": "",
-        "HIP_VISIBLE_DEVICES": "",
-    }
-    if os.name == "nt":
-        for k in ("SYSTEMROOT", "WINDIR", "PATH", "TEMP", "TMP"):
-            if k in os.environ:
-                env[k] = os.environ[k]
-
     try:
-        with tempfile.TemporaryDirectory(prefix="orrery_s3c_") as td:
-            td_path = Path(td)
-            cand_dir = td_path / "cand"
-            cand_dir.mkdir()
+        with (
+            tempfile.TemporaryDirectory(prefix="orrery_s3c_cand_") as cand_td,
+            tempfile.TemporaryDirectory(prefix="orrery_s3c_ctrl_") as ctrl_td,
+        ):
+            cand_dir = Path(cand_td)
+            ctrl_dir = Path(ctrl_td)
             (cand_dir / "candidate.py").write_text(candidate_src, encoding="utf-8", newline="\n")
-            harness_path = td_path / "harness.py"
-            harness_path.write_text(harness_src, encoding="utf-8", newline="\n")
-            tests_path = td_path / "tests.json"
-            tests_path.write_text(json.dumps(list(tests)), encoding="utf-8", newline="\n")
-            result_path = td_path / f"res_{nonce}.json"
-            proc = subprocess.run(
-                [py, "-I", "-S", "-X", "utf8", str(harness_path), str(cand_dir), str(result_path), nonce, str(tests_path)],
+            result_path = ctrl_dir / "receipt.json"
+
+            env = {
+                "PYTHONIOENCODING": "utf-8",
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "ORRERY_DISABLE_MMAP": "1",
+                "CUDA_VISIBLE_DEVICES": "-1",
+                "HIP_VISIBLE_DEVICES": "-1",
+                "TEMP": str(cand_dir),
+                "TMP": str(cand_dir),
+                "TMPDIR": str(cand_dir),
+            }
+            if os.name == "nt":
+                for k in ("SYSTEMROOT", "WINDIR"):
+                    if k in os.environ:
+                        env[k] = os.environ[k]
+
+            creationflags = (
+                (_pc._CREATE_SUSPENDED | subprocess.CREATE_NO_WINDOW)
+                if os.name == "nt"
+                else 0
+            )
+            proc = subprocess.Popen(
+                [py, "-I", "-S", "-B", "-X", "utf8", "-c", harness_src],
                 cwd=str(cand_dir),
                 env=env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=max(0.5, float(timeout_s)),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=(os.name != "nt"),
+                creationflags=creationflags,
             )
+            win_job = None
+            win_job_mem = False
+            out_box = [b""]
+            err_box = [b""]
+            readers: list[threading.Thread] = []
+            timed_out = False
+            try:
+                if os.name == "nt":
+                    win_job, win_job_mem = _assign_windows_job_with_mem_limit(proc, mem_bytes)
+                    if win_job is None or not win_job_mem:
+                        with contextlib.suppress(OSError):
+                            proc.kill()
+                        return SandboxOutcome(
+                            status="infra_error",
+                            exit_code=-1,
+                            stderr="Windows Job Object containment unavailable",
+                            reason="job_containment_failed",
+                            mem_limit_enforced=False,
+                        )
+                    _pc._resume_process(proc.pid, int(proc._handle))
+
+                def _read_out() -> None:
+                    out_box[0] = _drain_bounded_pipe(proc.stdout, _MAX_SANDBOX_CAPTURE_BYTES)
+
+                def _read_err() -> None:
+                    err_box[0] = _drain_bounded_pipe(proc.stderr, _MAX_SANDBOX_CAPTURE_BYTES)
+
+                for fn in (_read_out, _read_err):
+                    t = threading.Thread(target=fn, daemon=True)
+                    t.start()
+                    readers.append(t)
+
+                payload = json.dumps(
+                    {
+                        "cand_dir": str(cand_dir),
+                        "result_path": str(result_path),
+                        "nonce": nonce,
+                        "tests": list(tests),
+                        "mem_bytes": mem_bytes,
+                        "win_job_mem": win_job_mem,
+                    }
+                ).encode("utf-8")
+                if proc.stdin is not None:
+                    try:
+                        proc.stdin.write(payload)
+                    except OSError:
+                        pass
+                    finally:
+                        try:
+                            proc.stdin.close()
+                        except OSError:
+                            pass
+
+                try:
+                    proc.wait(timeout=max(0.5, float(timeout_s)))
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+            finally:
+                if os.name == "nt":
+                    if win_job is not None:
+                        _pc._kernel32().TerminateJobObject(win_job, 1)
+                        _pc._kernel32().CloseHandle(win_job)
+                        win_job = None
+                else:
+                    with contextlib.suppress(OSError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                if proc.poll() is None:
+                    with contextlib.suppress(OSError):
+                        proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+                for t in readers:
+                    t.join(timeout=3)
+                if not readers:
+                    for stream in (proc.stdin, proc.stdout, proc.stderr):
+                        if stream is not None:
+                            with contextlib.suppress(OSError):
+                                stream.close()
+
+            if timed_out:
+                err_str = err_box[0].decode("utf-8", errors="replace")
+                return SandboxOutcome(
+                    status="model_fail",
+                    exit_code=124,
+                    stdout=out_box[0].decode("utf-8", errors="replace")[-1200:],
+                    stderr=(f"TimeoutError: candidate exceeded {timeout_s:.1f}s limit\n" + err_str).strip()[:1200],
+                    reason="timeout",
+                    mem_limit_enforced=win_job_mem,
+                )
+
             receipt: dict[str, Any] = {}
             if result_path.is_file():
                 try:
-                    receipt = json.loads(result_path.read_text(encoding="utf-8"))
+                    if result_path.stat().st_size <= 65536:
+                        receipt = json.loads(result_path.read_text(encoding="utf-8"))
                 except Exception:
                     receipt = {}
-    except subprocess.TimeoutExpired as exc:
-        err = (exc.stderr or b"").decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-        return SandboxOutcome(
-            status="model_fail",
-            exit_code=124,
-            stderr=(f"TimeoutError: candidate exceeded {timeout_s:.1f}s limit\n" + err).strip()[:1200],
-            reason="timeout",
-            mem_limit_enforced=False,
-        )
     except OSError as exc:
         return SandboxOutcome(
             status="infra_error",
@@ -451,10 +893,15 @@ def run_sandboxed_python_tests(
             mem_limit_enforced=False,
         )
 
-    stdout = (proc.stdout or "")[-1200:]
-    stderr = (proc.stderr or "")[-1200:]
-    mem_enforced = bool(receipt.get("mem_limit_enforced", False))
-    if proc.returncode == 0 and receipt.get("ok") is True and receipt.get("nonce") == nonce:
+    stdout = out_box[0].decode("utf-8", errors="replace")[-1200:]
+    stderr = err_box[0].decode("utf-8", errors="replace")[-1200:]
+    mem_enforced = win_job_mem or bool(receipt.get("mem_limit_enforced", False))
+    if (
+        proc.returncode == 0
+        and receipt.get("ok") is True
+        and isinstance(receipt.get("nonce"), str)
+        and secrets.compare_digest(receipt["nonce"], nonce)
+    ):
         return SandboxOutcome(
             status="pass",
             exit_code=0,
@@ -474,7 +921,7 @@ def run_sandboxed_python_tests(
         )
     return SandboxOutcome(
         status="model_fail",
-        exit_code=proc.returncode,
+        exit_code=proc.returncode if proc.returncode is not None else -1,
         stdout=stdout,
         stderr=stderr or f"Process exited with code {proc.returncode}",
         reason=f"test_failed:{receipt.get('exc')}" if receipt.get("exc") else "test_failed",
