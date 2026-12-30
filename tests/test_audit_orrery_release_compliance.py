@@ -41,6 +41,9 @@ _WIN_D = "D" + ":"
         pytest.param("file://" + _SEP.join(("", "home", "example-user", "private.json")), id="unix-file-uri"),
         pytest.param(json.dumps({"origin": _BSEP.join((_WIN_C, "Users", "example-user", "private.json"))}), id="json-escaped-windows"),
         pytest.param(json.dumps({"origin": r"\\private-host\share\private.json"}), id="json-escaped-unc"),
+        pytest.param("%5C%5Cserver%5Cshare%5Cfile.jsonl", id="url-encoded-unc"),
+        pytest.param(r"\u005c\u005cserver\u005cshare\u005cfile.jsonl", id="unicode-escaped-unc"),
+        pytest.param(r"\x5c\x5cserver\x5cshare\x5cfile.jsonl", id="hex-escaped-unc"),
     ],
 )
 def test_leak_kinds_detects_host_paths(text):
@@ -81,6 +84,31 @@ def test_leak_kinds_detects_secret_shapes(text):
         pytest.param(json.dumps({"train_tokens": 34550000000, "revision": "a" * 40}), id="json-statistics-and-revision"),
         pytest.param("notices/upstream/LICENSE.txt", id="relative-notice-path"),
         pytest.param("HumanEval MBPP GSM8K MMLU", id="benchmark-names"),
+        pytest.param(
+            json.dumps({
+                "bos_token": "<bos>",
+                "eos_token": "<eos>",
+                "pad_token": "<pad>",
+                "unk_token": "<unk>",
+            }),
+            id="hf-tokenizer-config-special-tokens",
+        ),
+        pytest.param(
+            json.dumps({
+                "vocab": {
+                    "\u0120secret": 4779,
+                    "\u0120Secret": 7144,
+                    "\u0120password": 9862,
+                    "\u0120signature": 14330,
+                    "\u0120token": 20981,
+                    "\u0120authorization": 26755,
+                    "secret": 32224,
+                    "<unk>": 0,
+                }
+            }, ensure_ascii=False),
+            id="bpe-tokenizer-vocab-entries",
+        ),
+        pytest.param('"active_params_per_token": active,\n', id="modeling-code-identifier-metric"),
     ],
 )
 def test_leak_kinds_accepts_public_metadata(text):
@@ -562,3 +590,110 @@ def test_release_dir_outside_cwd_works_and_linked_parent_blocks(case, tmp_path):
                                approved_digest=sha(EVIDENCE))
     assert linked_report["decision"] == "BLOCK"
     assert "linked_input" in [e["code"] for e in linked_report["errors"]]
+
+    (external_release / "prov.md").write_bytes(PROVENANCE.read_bytes())
+    (external_release / "ev.json").write_bytes(EVIDENCE.read_bytes())
+    linked_prov = gate.audit(linked_parent / "prov.md", EVIDENCE.resolve(), external_release,
+                             approved_digest=sha(EVIDENCE))
+    assert linked_prov["decision"] == "BLOCK"
+    assert {"stage": "provenance", "code": "linked_input"} in linked_prov["errors"]
+
+    linked_ev = gate.audit(PROVENANCE.resolve(), linked_parent / "ev.json", external_release,
+                           approved_digest=sha(EVIDENCE))
+    assert linked_ev["decision"] == "BLOCK"
+    assert {"stage": "evidence", "code": "linked_input"} in linked_ev["errors"]
+
+
+@pytest.mark.parametrize(
+    "raw_prefix",
+    [
+        "\\" * 2 + "example-host\\share\\",
+        "//example-host/share/",
+        "\\/example-host\\share\\",
+        "/\\example-host/share/",
+        "\\" * 2 + "?\\UNC\\example-host\\share\\",
+        "\\" * 2 + ".\\PIPE\\",
+        "\\??\\UNC\\example-host\\share\\",
+    ],
+)
+def test_audit_lexically_refuses_unc_and_device_paths_without_fs_probes(case, monkeypatch, raw_prefix):
+    EVIDENCE.write_text(json.dumps(case), encoding="utf-8")
+    approved = sha(EVIDENCE)
+
+    with monkeypatch.context() as mp:
+        for attr in ("lstat", "stat", "is_symlink", "open", "iterdir", "resolve"):
+            mp.setattr(Path, attr, lambda *a, **k: pytest.fail(f"unexpected Path.{attr} probe"))
+        if hasattr(Path, "is_junction"):
+            mp.setattr(Path, "is_junction", lambda *a, **k: pytest.fail("unexpected Path.is_junction probe"))
+        rep_prov = gate.audit(Path(raw_prefix + "prov.md"), None, None)
+        assert rep_prov["decision"] == "BLOCK"
+        assert {"stage": "provenance", "code": "device_or_unc_path"} in rep_prov["errors"]
+
+        rep_rel = gate.audit(Path(raw_prefix + "prov.md"), None, Path(raw_prefix + "staging"))
+        assert {"stage": "release", "code": "device_or_unc_path"} in rep_rel["errors"]
+
+    def guard_probe(orig, attr_name):
+        def wrapped(self, *a, **k):
+            s = os.fspath(self)
+            if "example-host" in s or "PIPE" in s:
+                pytest.fail(f"unexpected Path.{attr_name} probe on {s!r}")
+            return orig(self, *a, **k)
+        return wrapped
+
+    with monkeypatch.context() as mp:
+        for attr in ("lstat", "stat", "is_symlink", "open", "iterdir", "resolve"):
+            mp.setattr(Path, attr, guard_probe(getattr(Path, attr), attr))
+        if hasattr(Path, "is_junction"):
+            mp.setattr(Path, "is_junction", guard_probe(Path.is_junction, "is_junction"))
+        rep_ev = gate.audit(PROVENANCE, Path(raw_prefix + "evidence.json"), TREE, approved_digest=approved)
+        assert rep_ev["decision"] == "BLOCK"
+        assert {"stage": "evidence", "code": "device_or_unc_path"} in rep_ev["errors"]
+
+
+def test_real_orrery_moe_staging_files_pass_leak_and_release_scan(case):
+    EVIDENCE.write_text(json.dumps(case), encoding="utf-8")
+    (TREE / "tokenizer_config.json").write_text(
+        json.dumps({
+            "bos_token": "<bos>",
+            "eos_token": "<eos>",
+            "pad_token": "<pad>",
+            "unk_token": "<unk>",
+            "model_max_length": 16384,
+        }),
+        encoding="utf-8",
+    )
+    (TREE / "tokenizer.json").write_text(
+        json.dumps({
+            "model": {
+                "type": "BPE",
+                "vocab": {
+                    "<unk>": 0,
+                    "\u0120secret": 4779,
+                    "\u0120Secret": 7144,
+                    "\u0120password": 9862,
+                    "\u0120signature": 14330,
+                    "\u0120token": 20981,
+                    "\u0120authorization": 26755,
+                    "secret": 32224,
+                },
+            }
+        }, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (TREE / "modeling_orrery.py").write_text(
+        'def stats(active):\n    return {"active_params_per_token": active}\n',
+        encoding="utf-8",
+    )
+    report = gate.audit(PROVENANCE, EVIDENCE, TREE, approved_digest=sha(EVIDENCE))
+    assert report["decision"] == "PASS", report
+
+    ckpt_dir = _REPO_ROOT / "checkpoints" / "moe-1b"
+    if ckpt_dir.is_dir():
+        checked = 0
+        for item in sorted(ckpt_dir.iterdir()):
+            if item.is_file() and not item.name.lower().endswith(gate.WEIGHTS):
+                text = item.read_text(encoding="utf-8")
+                assert leak_kinds(text) == set(), item.name
+                checked += 1
+        assert checked > 0
+

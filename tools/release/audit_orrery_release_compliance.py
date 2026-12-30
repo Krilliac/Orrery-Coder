@@ -12,7 +12,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import stat
 import unicodedata
@@ -50,7 +50,7 @@ HOST_PATH = re.compile(
 )
 SECRET = re.compile(
     r"""(?ix)
-    (?<![a-z0-9])(?:
+    (?<![\w\u2581-])(?:
       (?:hf_|gh[pousr]_|github_pat_|glpat-|sk-(?:proj-|ant-)?|xox[baprs]-)
       [a-z0-9_-]{10,} | (?:AKIA|ASIA)[a-z0-9]{16} | AIza[a-z0-9_-]{30,} |
       eyJ[a-z0-9_-]{6,}\.[a-z0-9_-]{6,}\.[a-z0-9_-]{6,}
@@ -58,28 +58,55 @@ SECRET = re.compile(
     -----BEGIN[ A-Z0-9-]*PRIVATE[ ]KEY----- |
     \bbearer\s+[a-z0-9_+/=.-]{6,} | \bbasic\s+[a-z0-9_+/=-]{16,} |
     \b[a-z][a-z0-9+.-]{1,15}://[^/\s@"']+@ |
-    (?<![a-z0-9])(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|private[_-]?key|
-    (?:access|auth|refresh|hf|github|private|api)[_-]?token|token|secret|
-    secret[_-]?key|client[_-]?secret|password|passwd|pwd|authorization|
-    x-amz-signature|signature)["']?\s*[:=]\s*["']?[^\s"'&,}\]]+
+    (?<![\w\u2581-])(?:
+      (?:[a-z0-9]+[_-]+)*(?:
+        api[_-]?key |
+        access[_-]?key(?:[_-]?id)? |
+        secret[_-]?access[_-]?key |
+        private[_-]?key |
+        client[_-]?secret |
+        secret[_-]?key |
+        (?:access|auth|refresh|hf|github|private|api|bearer|session|oauth)[_-]?token
+      ) |
+      (?:token|secret|password|passwd|pwd|authorization|x-amz-signature|signature)
+    )(?![\w-])
+    ["']?\s*[:=]\s*
+    (?:
+      (["'])(?!<[^>\r\n]{1,64}>\1)(?!(?:true|false|null|none)\1)[^\r\n"']{3,}\1 |
+      (?![\"'])
+      (?!(?:true|false|null|none)(?![\w-]))
+      (?![+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?(?![\w.-]))
+      (?!<[^>\s]{1,64}>)
+      [^\s"'&,}\];)]+
+    )
     """
 )
 ESCAPE = re.compile(r"""\\(?:u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|(/))""")
 
 
+def _scan_once(candidate: str, found: set[str]) -> None:
+    if HOST_PATH.search(candidate):
+        found.add("host_path")
+    if SECRET.search(candidate):
+        found.add("secret")
+
+
 def leak_kinds(text: str) -> set[str]:
     """Scan raw and decoded representations, including common JSON/URL escapes."""
-    found = set()
+    found: set[str] = set()
     for _ in range(3):
-        if HOST_PATH.search(text):
-            found.add("host_path")
-        if SECRET.search(text):
-            found.add("secret")
-        decoded = unquote(text) if "%" in text else text
+        _scan_once(text, found)
+        decoded = text
+        if "%" in decoded:
+            decoded = unquote(decoded)
+            _scan_once(decoded, found)
         if "\\" in decoded:
-            decoded = ESCAPE.sub(
+            unescaped = ESCAPE.sub(
                 lambda m: "/" if m[3] else chr(int(m[1] or m[2], 16)), decoded
-            ).replace("\\\\", "\\").replace('\\"', '"')
+            )
+            _scan_once(unescaped, found)
+            decoded = unescaped.replace("\\\\", "\\").replace('\\"', '"')
+            _scan_once(decoded, found)
         if decoded == text:
             break
         text = decoded
@@ -115,8 +142,21 @@ def fields(obj, expected, code):
     require(isinstance(obj, dict) and set(obj) == set(expected), code)
 
 
+def _is_unc_or_device_path(raw: str) -> bool:
+    trimmed = raw.lstrip()
+    norm = trimmed.replace("/", "\\")
+    return (
+        norm.startswith(("\\\\", "\\??\\"))
+        or PureWindowsPath(trimmed).drive.startswith("\\\\")
+    )
+
+
 def no_link_chain(path: Path) -> None:
-    abs_path = Path(os.path.abspath(path))
+    raw = os.fspath(path)
+    require(not _is_unc_or_device_path(raw), "device_or_unc_path")
+    abs_raw = os.path.abspath(raw)
+    require(not _is_unc_or_device_path(abs_raw), "device_or_unc_path")
+    abs_path = Path(abs_raw)
     for candidate in (path, *path.parents, abs_path, *abs_path.parents):
         require(
             not candidate.is_symlink()

@@ -18,7 +18,7 @@ from dataclasses import asdict, dataclass
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import random
 from typing import Sequence
 
@@ -36,8 +36,23 @@ def _nonnegative_int(value: int, name: str) -> None:
         raise ValueError(f"{name} must be a nonnegative integer")
 
 
+def _is_unc_or_device_path(raw: str) -> bool:
+    trimmed = raw.lstrip()
+    norm = trimmed.replace("/", "\\")
+    return (
+        norm.startswith(("\\\\", "\\??\\"))
+        or PureWindowsPath(trimmed).drive.startswith("\\\\")
+    )
+
+
 def _check_safe_path(path: Path, label: str) -> None:
-    abs_path = Path(os.path.abspath(path))
+    raw = os.fspath(path)
+    if _is_unc_or_device_path(raw):
+        raise ValueError(f"{label} must not use a UNC or device-namespace path")
+    abs_raw = os.path.abspath(raw)
+    if _is_unc_or_device_path(abs_raw):
+        raise ValueError(f"{label} must not use a UNC or device-namespace path")
+    abs_path = Path(abs_raw)
     for candidate in (path, *path.parents, abs_path, *abs_path.parents):
         if candidate.is_symlink() or (hasattr(candidate, "is_junction") and candidate.is_junction()):
             raise ValueError(f"{label} must not traverse a symlink or junction")
@@ -549,6 +564,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             _nonnegative_int(args.max_rows, "max_rows")
             if args.max_rows == 0:
                 raise ValueError("max_rows must be positive")
+            if args.output:
+                if args.output.suffix.lower() != ".json":
+                    raise ValueError("draft-head output must be .json")
+                _check_safe_path(args.output, "draft-head output")
             features, targets = _read_jsonl(args.data, args.max_rows)
             head, report = train_draft_head(features, targets, args.vocab_size, args.epochs,
                                             args.learning_rate, args.l2, args.seed)
@@ -556,8 +575,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             output = {"kind": "cpu_reference_training", "training_set_only": True,
                       "report": asdict(report), "greedy_acceptance": asdict(stats)}
             if args.output:
-                if args.output.suffix.lower() != ".json":
-                    raise ValueError("draft-head output must be .json")
                 _check_safe_path(args.output, "draft-head output")
                 args.output.parent.mkdir(parents=True, exist_ok=True)
                 _check_safe_path(args.output, "draft-head output")

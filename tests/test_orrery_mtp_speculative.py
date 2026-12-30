@@ -332,3 +332,42 @@ def test_cli_train_writes_external_tmp_output_and_rejects_linked_dir(tmp_path, c
     with pytest.raises(SystemExit) as exc_info:
         main(["train", "--data", str(rows_file), "--vocab-size", "2", "--epochs", "2", "--output", str(linked_dir / "head.json")])
     assert exc_info.value.code == 2
+
+    linked_rows = linked_dir / "rows.jsonl"
+    (target_dir / "rows.jsonl").write_text(rows_file.read_text(encoding="utf-8"), encoding="utf-8")
+    with pytest.raises(SystemExit) as exc_data:
+        main(["train", "--data", str(linked_rows), "--vocab-size", "2", "--epochs", "2"])
+    assert exc_data.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "raw_prefix",
+    [
+        "\\" * 2 + "example-host\\share\\",
+        "//example-host/share/",
+        "\\/example-host\\share\\",
+        "/\\example-host/share/",
+        "\\" * 2 + "?\\UNC\\example-host\\share\\",
+        "\\" * 2 + ".\\PIPE\\",
+        "\\??\\UNC\\example-host\\share\\",
+    ],
+)
+def test_cli_train_lexically_rejects_unc_and_device_paths_without_fs_probes(tmp_path, monkeypatch, raw_prefix):
+    rows_file = tmp_path / "rows.jsonl"
+    rows_file.write_text('{"features": [-1.0], "targets": [0]}\n', encoding="utf-8")
+
+    with monkeypatch.context() as mp:
+        for attr in ("is_symlink", "lstat", "stat", "mkdir", "open"):
+            mp.setattr(Path, attr, lambda *a, **k: pytest.fail(f"unexpected Path.{attr} probe"))
+        if hasattr(Path, "is_junction"):
+            mp.setattr(Path, "is_junction", lambda *a, **k: pytest.fail("unexpected Path.is_junction probe"))
+        with pytest.raises(SystemExit) as exc_in:
+            main(["train", "--data", raw_prefix + "rows.jsonl", "--vocab-size", "2", "--epochs", "1"])
+        assert exc_in.value.code == 2
+        with pytest.raises(SystemExit) as exc_out:
+            main([
+                "train", "--data", str(rows_file), "--vocab-size", "2", "--epochs", "1",
+                "--output", raw_prefix + "head.json",
+            ])
+        assert exc_out.value.code == 2
+
