@@ -133,12 +133,30 @@ def test_cli_rejects_overrides_and_abbreviations(args):
     ("--ctx-size", "4097"), ("--ctx-size", "65536"), ("--timeout", "0"),
     ("--timeout", "3601"), ("--model", "bad.pt"), ("--model", "bad.safetensors"),
     ("--model", r"\\host\share\name.gguf"), ("--model", "http://host/a.gguf"),
+    ("--model", r"\/192.0.2.1\share\name.gguf"), ("--model", r"/\192.0.2.1/share/name.gguf"),
+    ("--server-bin", r"\/192.0.2.1\share\llama-server.exe"),
+    ("--rpc-bin", r"/\192.0.2.1/share/ggml-rpc-server"),
     ("--model", "bad\npath.gguf"), ("--node-device", "Vulkan0,CPU"),
     ("--node-device", "wlp5s0"), ("--rpc-bin", ""), ("--server-bin", "server\n"),
 ])
 def test_invalid_settings(args):
     with pytest.raises(app.Refused):
         plan(*args)
+
+
+@pytest.mark.parametrize("unc_path", [
+    r"\/192.0.2.1\share\model.gguf",
+    r"/\192.0.2.1/share/model.gguf",
+])
+def test_mixed_slash_unc_paths_rejected_lexically_without_filesystem_probe(monkeypatch, unc_path):
+    def forbidden_fs(*_args, **_kwargs):
+        pytest.fail("mixed-slash UNC path must be rejected lexically without filesystem/SMB probes")
+
+    for attr in ("resolve", "stat", "exists", "is_file", "open"):
+        monkeypatch.setattr(Path, attr, forbidden_fs)
+
+    with pytest.raises(app.Refused, match="local"):
+        plan("--model", unc_path)
 
 
 @pytest.mark.parametrize("role", ["main", "node1"])

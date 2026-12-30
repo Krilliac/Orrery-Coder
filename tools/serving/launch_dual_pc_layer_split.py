@@ -12,7 +12,7 @@ import http.client
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import signal
 import socket
@@ -92,13 +92,21 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
+def _is_unc_path(raw: str) -> bool:
+    return (
+        raw.replace("/", "\\").startswith("\\\\")
+        or raw.lstrip().replace("/", "\\").startswith("\\\\")
+        or PureWindowsPath(raw).drive.startswith("\\\\")
+    )
+
+
 def build_plan(args) -> Plan:
     n = args.experts
     quant = args.quant or DEFAULT_QUANT[n]
     alias = f"Orrery-MoE-{n}x1B"
     model = args.model if args.model is not None else f"{alias}-{quant}.gguf"
     for path in (model, args.server_bin, args.rpc_bin):
-        if (not path.strip() or path.startswith(("-", "\\\\", "//")) or "://" in path
+        if (not path.strip() or path.startswith("-") or _is_unc_path(path) or "://" in path
                 or any(ord(c) < 32 for c in path)):
             raise Refused("expected a local model or binary path")
     if not model.lower().endswith(".gguf"):

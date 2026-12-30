@@ -17,7 +17,7 @@ import os
 from dataclasses import dataclass
 from decimal import Decimal
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import statistics
 import tempfile
 import time
@@ -462,6 +462,36 @@ def _read_chunks(response: Any, deadline: float):
         yield chunk
 
 
+class _ProtocolError(ValueError):
+    """Controlled wire-protocol violation whose message never embeds secrets."""
+
+
+def _validate_api_key(api_key: str | None) -> str | None:
+    if api_key is None:
+        return None
+    if not isinstance(api_key, str) or not api_key or not all(0x21 <= ord(ch) <= 0x7E for ch in api_key):
+        raise ValueError("invalid api_key format")
+    return api_key
+
+
+def _redact_secret(message: str, api_key: str | None) -> str:
+    if not api_key or not isinstance(api_key, str):
+        return message
+    redacted = message.replace(api_key, "[REDACTED]")
+    stripped = api_key.strip()
+    if stripped and stripped != api_key:
+        redacted = redacted.replace(stripped, "[REDACTED]")
+    return redacted
+
+
+def _is_unc_path(raw: str) -> bool:
+    return (
+        raw.replace("/", "\\").startswith("\\\\")
+        or raw.lstrip().replace("/", "\\").startswith("\\\\")
+        or PureWindowsPath(raw).drive.startswith("\\\\")
+    )
+
+
 def _iter_sse_events(response: Any, deadline: float):
     data_lines: list[str] = []
     pending = bytearray()
@@ -469,18 +499,18 @@ def _iter_sse_events(response: Any, deadline: float):
     for chunk in _read_chunks(response, deadline):
         total_bytes += len(chunk)
         if total_bytes > MAX_RESPONSE_BYTES:
-            raise ValueError("SSE response exceeds size limit")
+            raise _ProtocolError("SSE response exceeds size limit")
         pending.extend(chunk)
         while b"\n" in pending:
             newline = pending.index(b"\n")
             raw = bytes(pending[:newline])
             del pending[:newline + 1]
             if len(raw) > MAX_SSE_LINE_BYTES:
-                raise ValueError("SSE line exceeds size limit")
+                raise _ProtocolError("SSE line exceeds size limit")
             try:
                 line = raw.decode("utf-8").rstrip("\r")
             except UnicodeDecodeError as exc:
-                raise ValueError("SSE is not UTF-8") from exc
+                raise _ProtocolError("SSE is not UTF-8") from exc
             if not line:
                 if data_lines:
                     yield "\n".join(data_lines)
@@ -488,12 +518,12 @@ def _iter_sse_events(response: Any, deadline: float):
             elif line.startswith("data:"):
                 data_lines.append(line[5:].lstrip(" "))
         if len(pending) > MAX_SSE_LINE_BYTES:
-            raise ValueError("SSE line exceeds size limit")
+            raise _ProtocolError("SSE line exceeds size limit")
     if pending:
         try:
             line = pending.decode("utf-8").rstrip("\r")
         except UnicodeDecodeError as exc:
-            raise ValueError("SSE is not UTF-8") from exc
+            raise _ProtocolError("SSE is not UTF-8") from exc
         if line.startswith("data:"):
             data_lines.append(line[5:].lstrip(" "))
         elif not line:
@@ -522,11 +552,11 @@ def _read_stream(response: Any, started: float, deadline: float, pointer: str | 
         try:
             payload = json.loads(data)
         except ValueError as exc:
-            raise ValueError("invalid SSE JSON") from exc
+            raise _ProtocolError("invalid SSE JSON") from exc
         if not isinstance(payload, dict):
-            raise ValueError("SSE chunk must be an object")
+            raise _ProtocolError("SSE chunk must be an object")
         if payload.get("error") is not None:
-            raise ValueError("API error envelope")
+            raise _ProtocolError("API error envelope")
         if (tokens := _usage_tokens(payload)) is not None:
             completion_tokens = tokens
         usage = payload.get("usage")
@@ -542,7 +572,7 @@ def _read_stream(response: Any, started: float, deadline: float, pointer: str | 
             server_ttft_ms = reported
         choices = payload.get("choices", [])
         if not isinstance(choices, list):
-            raise ValueError("SSE choices must be an array")
+            raise _ProtocolError("SSE choices must be an array")
         for choice in choices:
             if not isinstance(choice, dict):
                 continue
@@ -566,7 +596,7 @@ def _read_stream(response: Any, started: float, deadline: float, pointer: str | 
             if isinstance(choice.get("finish_reason"), str):
                 finish_reason = choice["finish_reason"]
     if not done:
-        raise ValueError("SSE stream ended without [DONE]")
+        raise _ProtocolError("SSE stream ended without [DONE]")
     ended = time.perf_counter()
     return {
         "text": "".join(chunks), "wall_s": ended - started,
@@ -586,21 +616,21 @@ def _read_nonstream(response: Any, started: float, deadline: float, pointer: str
     for chunk in _read_chunks(response, deadline):
         body.extend(chunk)
         if len(body) > MAX_RESPONSE_BYTES:
-            raise ValueError("response exceeds size limit")
+            raise _ProtocolError("response exceeds size limit")
     try:
         payload = json.loads(body)
     except ValueError as exc:
-        raise ValueError("invalid response JSON") from exc
+        raise _ProtocolError("invalid response JSON") from exc
     if not isinstance(payload, dict):
-        raise ValueError("response must be an object")
+        raise _ProtocolError("response must be an object")
     if payload.get("error") is not None:
-        raise ValueError("API error envelope")
+        raise _ProtocolError("API error envelope")
     choices = payload.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-        raise ValueError("response has no choice")
+        raise _ProtocolError("response has no choice")
     message = choices[0].get("message")
     if not isinstance(message, dict):
-        raise ValueError("response has no assistant message")
+        raise _ProtocolError("response has no assistant message")
     return {
         "text": _content_text(message.get("content")),
         "wall_s": time.perf_counter() - started,
@@ -632,6 +662,7 @@ def run_request(
         raise ValueError("timeout_s must be finite and positive")
     if experts_pointer is not None and not experts_pointer.startswith("/"):
         raise ValueError("experts_pointer must begin with /")
+    validated_key = _validate_api_key(api_key)
     endpoint = build_endpoint(endpoint)
     request_data: dict[str, Any] = {
         "model": model,
@@ -651,8 +682,8 @@ def run_request(
             "json_schema": {"name": case.id, "strict": True, "schema": case.schema},
         }
     headers = {"Content-Type": "application/json", "Accept": "text/event-stream" if stream else "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
+    if validated_key:
+        headers["Authorization"] = f"Bearer {validated_key}"
     request = Request(
         endpoint, data=json.dumps(request_data, separators=(",", ":")).encode("utf-8"),
         headers=headers, method="POST",
@@ -693,10 +724,12 @@ def run_request(
                 result["tokens_per_s"] = result["completion_tokens"] / generation_s
     except HTTPError as exc:
         result["error"] = f"HTTP {exc.code}"
-    except (URLError, TimeoutError, OSError, HTTPException) as exc:
+    except _ProtocolError as exc:
+        result["error"] = _redact_secret(f"protocol: {exc}", validated_key)
+    except (URLError, TimeoutError, OSError, HTTPException, ValueError) as exc:
         result["error"] = f"transport: {type(exc).__name__}"
-    except ValueError as exc:
-        result["error"] = f"protocol: {exc}"
+    if result["error"] is not None:
+        result["error"] = _redact_secret(result["error"], api_key)
     if result["wall_s"] is None:
         result["wall_s"] = time.perf_counter() - started
     return result
@@ -755,6 +788,7 @@ def run_benchmark(
         raise ValueError("repeats must be at least 1")
     if not orrery_model.strip() or not qwen_model.strip():
         raise ValueError("both model names are required")
+    validated_key = _validate_api_key(api_key)
     endpoints = {
         "orrery": build_endpoint(orrery_url),
         "qwen": build_endpoint(qwen_url),
@@ -768,7 +802,7 @@ def run_benchmark(
             for label in order:
                 row = run_request(
                     endpoints[label], models[label], case, timeout_s=timeout_s,
-                    stream=stream, api_key=api_key, experts_pointer=experts_pointer,
+                    stream=stream, api_key=validated_key, experts_pointer=experts_pointer,
                 )
                 row.update({"label": label, "model": models[label], "repeat": repeat + 1})
                 results.append(row)
@@ -789,9 +823,11 @@ def run_benchmark(
 def _resolve_output_path(name: str) -> Path:
     if not isinstance(name, str) or not name.strip() or any(ord(c) < 32 for c in name):
         raise ValueError("output path must be a valid non-empty file path")
-    if name.startswith(("\\\\", "//")) or "://" in name:
+    if _is_unc_path(name) or "://" in name:
         raise ValueError("output path must be a local file path")
     target = Path(name).resolve()
+    if _is_unc_path(str(target)):
+        raise ValueError("output path must be a local file path")
     if target.exists() and target.is_dir():
         raise ValueError("output path must name a file, not a directory")
     return target
@@ -835,10 +871,11 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--orrery-model and --qwen-model are required unless --list-cases is used")
     try:
         output = _resolve_output_path(args.output)
+        validated_key = _validate_api_key(os.environ.get("ORRERY_BENCH_API_KEY"))
         report = run_benchmark(
             args.orrery_url, args.orrery_model, args.qwen_url, args.qwen_model,
             repeats=args.repeats, timeout_s=args.timeout, stream=not args.non_stream,
-            api_key=os.environ.get("ORRERY_BENCH_API_KEY"), experts_pointer=args.experts_pointer,
+            api_key=validated_key, experts_pointer=args.experts_pointer,
         )
         _write_json_atomic(output, report)
     except ValueError as exc:

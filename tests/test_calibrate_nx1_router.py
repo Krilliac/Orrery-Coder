@@ -160,6 +160,19 @@ def test_noisy_nonorthogonal_features_require_iterative_sinkhorn_balance(n):
     assert torch.isfinite(result.weight).all()
 
 
+@pytest.mark.parametrize("scale", [1000.0, 5000.0])
+def test_large_similarity_scale_avoids_exp_overflow_and_converges(scale):
+    x, labels = domain_features(16)
+    # Add cyclic neighbour coupling so off-diagonal similarities are positive (~0.45 * scale >> 709.78).
+    coupled = x + 0.5 * torch.roll(x, shifts=1, dims=1)
+    result = fit_balanced_ridge_router(coupled, labels, 16, similarity_scale=scale)
+    assert torch.isfinite(result.targets).all()
+    assert torch.isfinite(result.weight).all()
+    assert result.marginal_error < 1e-8
+    torch.testing.assert_close(result.targets.sum(1), torch.ones(len(labels), dtype=torch.float64), atol=1e-8, rtol=0)
+    torch.testing.assert_close(result.targets.sum(0), torch.full((16,), len(labels) / 16, dtype=torch.float64), atol=1e-8, rtol=0)
+
+
 def test_large_finite_float32_affinities_keep_normalized_weights():
     balancer = AuxLossFreeBalancer(8, top_k=2)
     scores = torch.full((2, 8), 1e38, dtype=torch.float32)

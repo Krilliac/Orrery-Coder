@@ -354,3 +354,41 @@ def test_weight_file_suffix_is_rejected_before_any_file_access(monkeypatch, suff
     monkeypatch.setattr(Path, "open", forbidden_access)
     with pytest.raises(ValueError, match="json"):
         harness._json_cases(Path("does_not_exist" + suffix), 5, 7, 3, 2)
+
+
+@pytest.mark.parametrize("unc_path", [
+    r"\/192.0.2.1\share\scores.json",
+    r"/\192.0.2.1/share/scores.json",
+    r"\\192.0.2.1\share\scores.json",
+    r"//192.0.2.1/share/scores.json",
+])
+@pytest.mark.parametrize("flag", ["--output", "--input-json"])
+def test_mixed_slash_unc_paths_rejected_lexically_without_network_probe(monkeypatch, capsys, unc_path, flag):
+    def forbidden_fs(*_args, **_kwargs):
+        raise AssertionError("UNC path must be rejected lexically before any filesystem/SMB syscall")
+
+    for attr in ("resolve", "stat", "exists", "is_dir", "open"):
+        monkeypatch.setattr(Path, attr, forbidden_fs)
+
+    with pytest.raises(ValueError, match="local file path"):
+        harness._json_cases(unc_path, 5, 7, 3, 2)
+
+    cli_args = [flag, unc_path] if flag == "--output" else ["--input-json", unc_path, "--output", "local_out.json"]
+    with pytest.raises(SystemExit) as exc:
+        harness.main(cli_args)
+    assert exc.value.code == 2
+    assert "local file path" in capsys.readouterr().err.lower()
+
+
+def test_main_restores_torch_num_threads_after_success_and_error(lane_path):
+    original = torch.get_num_threads()
+    try:
+        torch.set_num_threads(2)
+        output = lane_path / "restored_threads_report.json"
+        assert harness.main(["--tokens", "16", "--threads", "1", "--output", str(output)]) == 0
+        assert torch.get_num_threads() == 2
+        with pytest.raises(SystemExit):
+            harness.main(["--tokens", "16", "--threads", "1", "--output", str(lane_path)])
+        assert torch.get_num_threads() == 2
+    finally:
+        torch.set_num_threads(original)

@@ -113,13 +113,22 @@ def fit_balanced_ridge_router(
     centers = torch.stack([x[label_ids == expert].mean(dim=0) for expert in range(n)])
     x_unit = x / x.norm(dim=1, keepdim=True).clamp_min(1e-12)
     center_unit = centers / centers.norm(dim=1, keepdim=True).clamp_min(1e-12)
-    kernel = torch.exp(float(similarity_scale) * (x_unit @ center_unit.T))
+    scores = float(similarity_scale) * (x_unit @ center_unit.T)
+    scores.scatter_(1, label_ids[:, None], -math.inf)
+    row_max = scores.max(dim=1, keepdim=True).values
+    kernel = torch.exp(scores - row_max)
     kernel.scatter_(1, label_ids[:, None], 0.0)
     target_column = rows / n
     marginal_error = math.inf
     for iteration in range(1, max_iterations + 1):
-        kernel /= kernel.sum(dim=1, keepdim=True)
-        kernel *= target_column / kernel.sum(dim=0, keepdim=True)
+        row_sum = kernel.sum(dim=1, keepdim=True)
+        if bool((row_sum <= 0.0).any()):
+            raise ValueError("balanced second-choice projection did not converge")
+        kernel /= row_sum
+        col_sum = kernel.sum(dim=0, keepdim=True)
+        if bool((col_sum <= 0.0).any()):
+            raise ValueError("balanced second-choice projection did not converge")
+        kernel *= target_column / col_sum
         marginal_error = max(
             float((kernel.sum(dim=1) - 1.0).abs().max()),
             float((kernel.sum(dim=0) - target_column).abs().max()),

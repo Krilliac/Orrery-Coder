@@ -478,3 +478,80 @@ def test_sse_heartbeats_cannot_extend_total_request_deadline(server_factory):
     assert result["passed"] is False
     assert result["error"].startswith("transport:")
     assert "timeout" in result["error"].lower()
+
+
+@pytest.mark.parametrize("bad_key", [
+    "SECRET_KEY_123\n",
+    "SECRET_KEY_123\r",
+    "SECRET_KEY_123\r\n",
+    "SECRET_KEY_123\x07",
+    "SECRET_KEY_123\x1b",
+    "SECRET_KEY_123\x00",
+    "SECRET_KEY_123_π",
+    "SECRET_KEY_123 extra",
+    "",
+])
+def test_malformed_api_key_never_leaks_secret_to_report_file_stdout_or_stderr(
+    monkeypatch, capsys, tmp_path, bad_key
+):
+    secret_marker = "SECRET_KEY_123"
+    with pytest.raises(ValueError, match="invalid api_key format") as req_exc:
+        bench.run_request("http://127.0.0.1:11439", "mock-model", exact_case(), api_key=bad_key)
+    assert secret_marker not in str(req_exc.value)
+
+    with pytest.raises(ValueError, match="invalid api_key format") as bench_exc:
+        bench.run_benchmark(
+            "http://127.0.0.1:11439", "orrery-fixture",
+            "http://127.0.0.1:11435", "qwen-fixture",
+            cases=(exact_case(),), api_key=bad_key,
+        )
+    assert secret_marker not in str(bench_exc.value)
+
+    out_file = tmp_path / "malformed_key_results.json"
+    if "\x00" in bad_key:
+        monkeypatch.setattr(bench.os, "environ", {**os.environ, "ORRERY_BENCH_API_KEY": bad_key})
+    else:
+        monkeypatch.setenv("ORRERY_BENCH_API_KEY", bad_key)
+    with pytest.raises(SystemExit) as cli_exc:
+        bench.main(["--orrery-model", "orrery-fixture", "--qwen-model", "qwen-fixture", "--output", str(out_file)])
+    assert cli_exc.value.code == 2
+    captured = capsys.readouterr()
+    assert secret_marker not in captured.out
+    assert secret_marker not in captured.err
+    assert not out_file.exists()
+
+
+def test_transport_value_error_redacts_api_key_defense_in_depth(monkeypatch):
+    secret = "SECRET_KEY_123"
+
+    class FailingOpener:
+        def open(self, *_args, **_kwargs):
+            raise ValueError(f"Invalid header value b'Bearer {secret}'")
+
+    monkeypatch.setattr(bench, "build_opener", lambda *_args, **_kwargs: FailingOpener())
+    result = bench.run_request("http://127.0.0.1:11439", "mock-model", exact_case(), api_key=secret)
+    assert result["passed"] is False
+    assert result["error"] == "transport: ValueError"
+    assert secret not in json.dumps(result)
+
+
+@pytest.mark.parametrize("unc_path", [
+    r"\/192.0.2.1\share\bench_results.json",
+    r"/\192.0.2.1/share/bench_results.json",
+    r"\\192.0.2.1\share\bench_results.json",
+    r"//192.0.2.1/share/bench_results.json",
+])
+def test_mixed_slash_unc_output_paths_are_rejected_lexically(monkeypatch, capsys, unc_path):
+    def forbidden_fs(*_args, **_kwargs):
+        pytest.fail("UNC path must be rejected lexically before any filesystem/SMB syscall")
+
+    for attr in ("resolve", "exists", "is_dir", "stat", "open"):
+        monkeypatch.setattr(Path, attr, forbidden_fs)
+
+    with pytest.raises(ValueError, match="local file path"):
+        bench._resolve_output_path(unc_path)
+
+    with pytest.raises(SystemExit) as exc:
+        bench.main(["--orrery-model", "orrery-fixture", "--qwen-model", "qwen-fixture", "--output", unc_path])
+    assert exc.value.code == 2
+    assert "local file path" in capsys.readouterr().err.lower()

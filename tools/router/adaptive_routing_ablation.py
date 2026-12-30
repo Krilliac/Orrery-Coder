@@ -26,7 +26,7 @@ import argparse
 from dataclasses import dataclass
 import json
 import math
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Sequence
 
 import torch
@@ -356,8 +356,26 @@ def run_ablation(num_experts: int, n_tokens: int, seed: int, expert0_bias: float
     return result
 
 
-def _json_cases(path: Path, hidden_size: int, intermediate_size: int,
+def _is_unc_path(raw: str) -> bool:
+    return (
+        raw.replace("/", "\\").startswith("\\\\")
+        or raw.lstrip().replace("/", "\\").startswith("\\\\")
+        or PureWindowsPath(raw).drive.startswith("\\\\")
+    )
+
+
+def _validate_local_path(value: str | Path, label: str) -> Path:
+    raw = str(value)
+    if not raw.strip() or any(ord(c) < 32 for c in raw):
+        raise ValueError(f"{label} must be a valid local file path")
+    if _is_unc_path(raw) or "://" in raw:
+        raise ValueError(f"{label} must be a local file path, not a UNC or URI path")
+    return Path(raw)
+
+
+def _json_cases(path: Path | str, hidden_size: int, intermediate_size: int,
                 shared_intermediate_size: int, bytes_per_weight: int) -> list[dict[str, Any]]:
+    path = _validate_local_path(path, "router score input")
     if path.suffix.lower() != ".json":
         raise ValueError("router score input must use a .json suffix")
     if path.stat().st_size > 64 * 1024 * 1024:
@@ -399,14 +417,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--intermediate-size", type=int, default=DEFAULT_INTERMEDIATE_SIZE)
     parser.add_argument("--shared-intermediate-size", type=int, default=DEFAULT_SHARED_INTERMEDIATE_SIZE)
     parser.add_argument("--bytes-per-weight", type=int, default=2)
-    parser.add_argument("--input-json", type=Path, help='optional score export: {"cases":[{"name":"case", "logits":[[...]], "labels":[...]}]}')
-    parser.add_argument("--output", type=Path, default=Path("adaptive_routing_results.json"))
+    parser.add_argument("--input-json", type=str, help='optional score export: {"cases":[{"name":"case", "logits":[[...]], "labels":[...]}]}')
+    parser.add_argument("--output", type=str, default="adaptive_routing_results.json")
     args = parser.parse_args(argv)
+    prev_threads = torch.get_num_threads()
     try:
         _positive_int(args.threads, "threads")
+        output_cand = _validate_local_path(args.output, "output path")
+        input_cand = _validate_local_path(args.input_json, "router score input") if args.input_json is not None else None
         torch.set_num_threads(args.threads)
-        cases = _json_cases(args.input_json, args.hidden_size, args.intermediate_size,
-                             args.shared_intermediate_size, args.bytes_per_weight) if args.input_json else [
+        cases = _json_cases(input_cand, args.hidden_size, args.intermediate_size,
+                             args.shared_intermediate_size, args.bytes_per_weight) if input_cand is not None else [
                  run_ablation(experts, args.tokens, args.seed + experts, bias,
                                args.hidden_size, args.intermediate_size, args.shared_intermediate_size,
                                args.bytes_per_weight)
@@ -428,16 +449,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                            "shared_intermediate_size": args.shared_intermediate_size, "bytes_per_weight": args.bytes_per_weight},
             "cases": cases,
         }
-        raw_output = str(args.output)
-        if not raw_output.strip() or any(ord(c) < 32 for c in raw_output):
-            raise ValueError("output path must be a valid file path")
-        output = args.output.resolve()
+        output = output_cand.resolve()
+        if _is_unc_path(str(output)):
+            raise ValueError("output path must be a local file path, not a UNC or URI path")
         if output.exists() and output.is_dir():
             raise ValueError("output path must name a file, not a directory")
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
+    finally:
+        torch.set_num_threads(prev_threads)
     print(f"Wrote {len(cases)} CPU router ablation cases to {output}")
     return 0
 

@@ -15,11 +15,13 @@ import math
 import os
 from pathlib import Path
 import struct
+import subprocess
 import sys
 
 os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
 sys.dont_write_bytecode = True
 
+import numpy as np
 import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -434,3 +436,117 @@ def test_duplicate_matrix_selection_is_rejected(tmp_path, selection):
     with pytest.raises(SystemExit) as raised:
         runner.main(["--output-dir", str(tmp_path), *selection])
     assert raised.value.code == 2
+
+
+def test_in_process_quantize_does_not_poison_interpreter_after_return(tmp_path):
+    source = _tiny_gguf(tmp_path / "inproc_src.gguf", experts=8)
+    output = tmp_path / "inproc_q8.gguf"
+    script = """
+import json, mmap, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from tools.gguf import streaming_moe_gguf_quantizer as q
+receipt = q.quantize(Path(sys.argv[2]), Path(sys.argv[3]), "Q8_0", expected_experts=8)
+assert getattr(q._thread_audit, "depth", 0) == 0
+buf = mmap.mmap(-1, 64)
+buf.close()
+print(json.dumps({"mmap_attempts": receipt["mmap_attempts"], "file_bytes": receipt["file_bytes"]}))
+"""
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", script, str(_REPO_ROOT), str(source), str(output)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env={**os.environ, "CUDA_VISIBLE_DEVICES": "-1", "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    assert proc.returncode == 0, proc.stderr
+    info = json.loads(proc.stdout)
+    assert info["mmap_attempts"] == 0
+    assert output.is_file() and output.stat().st_size == info["file_bytes"]
+
+
+def _unpack_k4_scales(scales: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    sc = np.empty(8, dtype=np.float32)
+    mn = np.empty(8, dtype=np.float32)
+    for j in range(4):
+        sc[j] = scales[j] & 63
+        mn[j] = scales[j + 4] & 63
+    for j in range(4, 8):
+        sc[j] = (scales[j + 4] & 0xF) | ((scales[j - 4] >> 6) << 4)
+        mn[j] = (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4)
+    return sc, mn
+
+
+def _reference_dequantize(raw_blocks: bytes, dst_type: int) -> np.ndarray:
+    buf = np.frombuffer(raw_blocks, dtype=np.uint8)
+    out: list[np.ndarray] = []
+    if dst_type == quantizer.Q8:
+        for block in buf.reshape(-1, 34):
+            d = float(block[:2].view("<f2")[0])
+            qs = block[2:].view(np.int8).astype(np.float32)
+            out.append(d * qs)
+    elif dst_type in (quantizer.Q4K, quantizer.Q5K):
+        five = dst_type == quantizer.Q5K
+        stride = 176 if five else 144
+        for block in buf.reshape(-1, stride):
+            d = float(block[:2].view("<f2")[0])
+            dmin = float(block[2:4].view("<f2")[0])
+            sc, mn = _unpack_k4_scales(block[4:16])
+            qh = block[16:48] if five else None
+            qs = block[48:176] if five else block[16:144]
+            vals = np.empty(256, dtype=np.float32)
+            for chunk in range(4):
+                sl = qs[32 * chunk : 32 * (chunk + 1)]
+                g0, g1 = 2 * chunk, 2 * chunk + 1
+                q0 = (sl & 0xF).astype(np.uint8)
+                q1 = (sl >> 4).astype(np.uint8)
+                if qh is not None:
+                    q0 = q0 | (((qh >> g0) & 1) << 4)
+                    q1 = q1 | (((qh >> g1) & 1) << 4)
+                vals[64 * chunk : 64 * chunk + 32] = d * sc[g0] * q0.astype(np.float32) - dmin * mn[g0]
+                vals[64 * chunk + 32 : 64 * (chunk + 1)] = d * sc[g1] * q1.astype(np.float32) - dmin * mn[g1]
+            out.append(vals)
+    elif dst_type == quantizer.Q6K:
+        for block in buf.reshape(-1, 210):
+            ql, qh = block[:128], block[128:192]
+            sc = block[192:208].view(np.int8).astype(np.float32)
+            d = float(block[208:210].view("<f2")[0])
+            vals = np.empty(256, dtype=np.float32)
+            for half in range(2):
+                ql_h = ql[64 * half : 64 * (half + 1)]
+                qh_h = qh[32 * half : 32 * (half + 1)]
+                sc_h = sc[8 * half : 8 * (half + 1)]
+                for l in range(32):
+                    is_idx = l // 16
+                    q1 = int((ql_h[l] & 0xF) | (((qh_h[l] >> 0) & 3) << 4)) - 32
+                    q2 = int((ql_h[l + 32] & 0xF) | (((qh_h[l] >> 2) & 3) << 4)) - 32
+                    q3 = int((ql_h[l] >> 4) | (((qh_h[l] >> 4) & 3) << 4)) - 32
+                    q4 = int((ql_h[l + 32] >> 4) | (((qh_h[l] >> 6) & 3) << 4)) - 32
+                    base = 128 * half
+                    vals[base + l] = d * sc_h[is_idx + 0] * q1
+                    vals[base + l + 32] = d * sc_h[is_idx + 2] * q2
+                    vals[base + l + 64] = d * sc_h[is_idx + 4] * q3
+                    vals[base + l + 96] = d * sc_h[is_idx + 6] * q4
+            out.append(vals)
+    else:
+        raise AssertionError(f"unexpected type {dst_type}")
+    return np.concatenate(out)
+
+
+@pytest.mark.parametrize("dst_type,min_corr,max_abs_err", [
+    (quantizer.Q8, 0.9999, 0.03),
+    (quantizer.Q6K, 0.999, 0.08),
+    (quantizer.Q5K, 0.998, 0.14),
+    (quantizer.Q4K, 0.995, 0.25),
+])
+def test_reference_ggml_block_dequantization_accuracy(dst_type, min_corr, max_abs_err):
+    idx = np.arange(2048, dtype=np.float32)
+    reference = (1.5 * np.sin(idx * 0.13) + 0.65 * np.cos(idx * 0.037)).astype("<f4")
+    tensor = quantizer.Tensor("blk.0.ffn_gate_exps.weight", reference.size, quantizer.F32, dst_type, 0, 0)
+    packed = quantizer.encode(reference.tobytes(), tensor)
+    reconstructed = _reference_dequantize(packed.tobytes(), dst_type)
+    assert reconstructed.shape == reference.shape
+    corr = float(np.corrcoef(reference, reconstructed)[0, 1])
+    err = float(np.max(np.abs(reference - reconstructed)))
+    assert corr >= min_corr
+    assert err <= max_abs_err

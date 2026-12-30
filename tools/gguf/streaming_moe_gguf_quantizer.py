@@ -15,13 +15,16 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 
 sys.dont_write_bytecode = True
 os.environ.update(CUDA_VISIBLE_DEVICES="-1", HIP_VISIBLE_DEVICES="", ROCR_VISIBLE_DEVICES="",
                   OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1",
                   BLIS_NUM_THREADS="1", VECLIB_MAXIMUM_THREADS="1")
 mmap_attempts = 0
+_hook_registered = False
 _audit_installed = False
+_thread_audit = threading.local()
 
 
 def audit(event, args):
@@ -33,12 +36,22 @@ def audit(event, args):
         raise RuntimeError("GPU-capable libraries are prohibited")
 
 
+def _dispatch_audit(event, args):
+    if _audit_installed or getattr(_thread_audit, "depth", 0) > 0:
+        audit(event, args)
+
+
+def _ensure_audit_hook():
+    global _hook_registered
+    if not _hook_registered:
+        sys.addaudithook(_dispatch_audit)
+        _hook_registered = True
+
+
 def install_audit():
-    """Install the irreversible process audit once, before reading any weights."""
+    """Install the irreversible process-wide audit for standalone CLI execution."""
     global _audit_installed
-    if _audit_installed:
-        return
-    sys.addaudithook(audit)
+    _ensure_audit_hook()
     _audit_installed = True
 
 
@@ -475,47 +488,52 @@ def quantize(source, output, tier, overrides=None, expected_experts=None):
     At most 1 MiB payload reads; metadata capped at 64 MiB, 16384 tensors;
     observed process peak RSS must remain below 250 MiB. No threads spawned.
     """
-    install_audit()
-    if tier not in FILE_TYPES:
-        raise ValueError("unsupported tier")
-    if expected_experts is not None and expected_experts not in (8, 16):
-        raise ValueError("expected expert count must be eight or sixteen")
-    source, output = Path(source), Path(output)
-    if os.path.lexists(output):
-        raise FileExistsError("output already exists")
-    if not stat.S_ISREG(source.stat().st_mode):
-        raise ValueError("input must be a regular file")
-    with source.open("rb", buffering=256 * 1024) as src:
-        temp = tempfile.NamedTemporaryFile(dir=output.parent, prefix=".gguf-", suffix=".partial",
-                                           mode="wb", buffering=256 * 1024, delete=False)
-        cleanup = True
-        try:
-            with temp as dst:
-                before = os.fstat(src.fileno())
-                receipt = stream(src, dst, tier, overrides or {}, expected_experts)
-                dst.flush()
-                os.fsync(dst.fileno())
-                after = os.fstat(src.fileno())
-                if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
-                    raise ValueError("input changed during conversion")
-                if os.fstat(dst.fileno()).st_size != receipt["file_bytes"]:
-                    raise OSError("wrong output length")
-            peak = peak_rss_mib()
-            if peak >= 250 or mmap_attempts:
-                raise RuntimeError("quantizer resource limit violated")
-            # No overwrite, even if another writer won the race after lexists().
-            if os.name == "nt":
-                os.rename(temp.name, output)
-                cleanup = False
-            else:
-                os.link(temp.name, output)
-            return dict(receipt, peak_rss_mib=peak, mmap_attempts=mmap_attempts, gpu_vram_mib=0.0)
-        finally:
-            if cleanup:
-                Path(temp.name).unlink(missing_ok=True)
+    _ensure_audit_hook()
+    _thread_audit.depth = getattr(_thread_audit, "depth", 0) + 1
+    try:
+        if tier not in FILE_TYPES:
+            raise ValueError("unsupported tier")
+        if expected_experts is not None and expected_experts not in (8, 16):
+            raise ValueError("expected expert count must be eight or sixteen")
+        source, output = Path(source), Path(output)
+        if os.path.lexists(output):
+            raise FileExistsError("output already exists")
+        if not stat.S_ISREG(source.stat().st_mode):
+            raise ValueError("input must be a regular file")
+        with source.open("rb", buffering=256 * 1024) as src:
+            temp = tempfile.NamedTemporaryFile(dir=output.parent, prefix=".gguf-", suffix=".partial",
+                                               mode="wb", buffering=256 * 1024, delete=False)
+            cleanup = True
+            try:
+                with temp as dst:
+                    before = os.fstat(src.fileno())
+                    receipt = stream(src, dst, tier, overrides or {}, expected_experts)
+                    dst.flush()
+                    os.fsync(dst.fileno())
+                    after = os.fstat(src.fileno())
+                    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                        raise ValueError("input changed during conversion")
+                    if os.fstat(dst.fileno()).st_size != receipt["file_bytes"]:
+                        raise OSError("wrong output length")
+                peak = peak_rss_mib()
+                if peak >= 250 or mmap_attempts:
+                    raise RuntimeError("quantizer resource limit violated")
+                # No overwrite, even if another writer won the race after lexists().
+                if os.name == "nt":
+                    os.rename(temp.name, output)
+                    cleanup = False
+                else:
+                    os.link(temp.name, output)
+                return dict(receipt, peak_rss_mib=peak, mmap_attempts=mmap_attempts, gpu_vram_mib=0.0)
+            finally:
+                if cleanup:
+                    Path(temp.name).unlink(missing_ok=True)
+    finally:
+        _thread_audit.depth -= 1
 
 
 def main():
+    install_audit()
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--tensor-type", action="append", default=[], metavar="NAME=TYPE")
     parser.add_argument("--expected-experts", type=int, choices=(8, 16), required=True)
