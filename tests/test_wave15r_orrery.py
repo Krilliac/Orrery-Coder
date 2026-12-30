@@ -637,26 +637,91 @@ def test_eval_trajectory_zero_re_and_atl_streaks_and_projection() -> None:
             eval_trajectory.compare_eval_trajectories({"hold": hold_rep}, anneal_start_fraction=bad_asf)
 
 
-def test_eval_trajectory_e2_log_readonly_dogfood() -> None:
-    if not E2_LOG_PATH.is_file():
-        pytest.skip(f"E2 live log not present: {E2_LOG_PATH}")
-    rep = eval_trajectory.analyze_eval_trajectory(E2_LOG_PATH, allowed_root=E2_LOG_PATH.parent)
-    assert rep["schema"] == eval_trajectory.EVAL_TRAJECTORY_SCHEMA
-    assert isinstance(rep["max_family_atl_streak"], int)
-    assert isinstance(rep["active_atl_families"], list)
-    assert rep["active_atl_families"] == sorted(rep["active_atl_families"])
-    for info in rep["families"].values():
-        assert isinstance(info["atl_streak"], int) and info["atl_streak"] >= 0
-        assert isinstance(info["steps_since_atl"], int) and info["steps_since_atl"] >= 0
-    comp = eval_trajectory.compare_eval_trajectories({"e2": rep}, target_tokens=2_000_000_000)
-    proj = comp["runs"]["e2"]["anneal_readiness"]["checkpoint_anneal_projection"]
-    assert proj["anneal_trigger_tokens"] == 1_640_000_000
-    assert proj["recommended_checkpoint_action"] in (
-        "trigger_cosine_anneal_from_latest_ckpt",
-        "prepare_anneal_checkpoint_next_eval",
-        "continue_constant_lr_harvesting_atls",
-        "await_more_evals",
+def test_eval_trajectory_e2_log_readonly_dogfood(tmp_path: Path) -> None:
+    expected_action_by_status = {
+        "insufficient_evals": "await_more_evals",
+        "hold_constant_lr": "continue_constant_lr_harvesting_atls",
+        "approaching_anneal_window": "prepare_anneal_checkpoint_next_eval",
+        "ready_for_cosine_anneal": "trigger_cosine_anneal_from_latest_ckpt",
+        "actively_annealing": "monitor_active_cooldown_to_completion",
+    }
+    assert set(expected_action_by_status) == set(eval_trajectory.ANNEAL_STATUSES)
+
+    def _assert_e2_trajectory_invariants(log_path: Path, *, allowed_root: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+        rep = eval_trajectory.analyze_eval_trajectory(log_path, allowed_root=allowed_root)
+        assert rep["schema"] == eval_trajectory.EVAL_TRAJECTORY_SCHEMA
+        assert isinstance(rep["max_family_atl_streak"], int) and rep["max_family_atl_streak"] >= 0
+        assert isinstance(rep["active_atl_families"], list)
+        assert rep["active_atl_families"] == sorted(rep["active_atl_families"])
+        for info in rep["families"].values():
+            assert isinstance(info["atl_streak"], int) and info["atl_streak"] >= 0
+            assert isinstance(info["steps_since_atl"], int) and info["steps_since_atl"] >= 0
+        comp = eval_trajectory.compare_eval_trajectories({"e2": rep}, target_tokens=2_000_000_000)
+        ar = comp["runs"]["e2"]["anneal_readiness"]
+        proj = ar["checkpoint_anneal_projection"]
+        assert proj["anneal_trigger_tokens"] == 1_640_000_000
+        status = ar["anneal_status"]
+        assert status in expected_action_by_status
+        assert proj["recommended_checkpoint_action"] == expected_action_by_status[status]
+        if status == "insufficient_evals":
+            assert rep["eval_count"] < 3
+        else:
+            assert rep["eval_count"] >= 3
+            in_cooldown = (rep["latest_lr_mult"] is not None and rep["latest_lr_mult"] < 0.9999) or (
+                rep["fp8_to_bf16_decay_step"] is not None
+            )
+            if status == "actively_annealing":
+                assert in_cooldown
+            else:
+                assert not in_cooldown
+        return rep, ar
+
+    # Deterministic confined-file coverage across all E2 lifecycle phases (active training, cooldown, completed 2.0B),
+    # ensuring CI without an external local dogfood log still exercises every lifecycle state.
+    base_evals = [
+        "step  1000/7630 | seq=4096 | loss=1.3500 | ce=1.3500 | lr_mult=1.0000 | ep=0 | tok=262,144,000 | 7,000 tok/s | wall=15000.0s",
+        "EVAL step 1000 (wall=15001.0s): {'val_bpb': 0.7200, 'val_loss': 1.35, 'val_ppl': 3.85, 'family_val_loss': {'swe_patches_clean': {'val_bpb': 0.70, 'val_loss': 1.30, 'val_ppl': 3.67}, 'code_think_exec_clean': {'val_bpb': 0.74, 'val_loss': 1.40, 'val_ppl': 4.05}}}",
+        "step  2000/7630 | seq=4096 | loss=1.2400 | ce=1.2400 | lr_mult=1.0000 | ep=0 | tok=524,288,000 | 7,002 tok/s | wall=30000.0s",
+        "EVAL step 2000 (wall=30001.0s): {'val_bpb': 0.6800, 'val_loss': 1.24, 'val_ppl': 3.45, 'family_val_loss': {'swe_patches_clean': {'val_bpb': 0.66, 'val_loss': 1.20, 'val_ppl': 3.32}, 'code_think_exec_clean': {'val_bpb': 0.70, 'val_loss': 1.28, 'val_ppl': 3.60}}}",
+        "step  3250/7630 | seq=4096 | loss=1.1800 | ce=1.1800 | lr_mult=1.0000 | ep=0 | tok=851,968,000 | 7,004 tok/s | wall=48000.0s",
+        "EVAL step 3250 (wall=48001.0s): {'val_bpb': 0.6494, 'val_loss': 1.18, 'val_ppl': 3.25, 'family_val_loss': {'swe_patches_clean': {'val_bpb': 0.63, 'val_loss': 1.15, 'val_ppl': 3.16}, 'code_think_exec_clean': {'val_bpb': 0.67, 'val_loss': 1.21, 'val_ppl': 3.35}}}",
+    ]
+    cooldown_tail = [
+        "OCP FP8 -> BF16 decay at step 6486/7630 (frac=0.15, 120 modules switched)",
+        "step  7200/7630 | seq=4096 | loss=1.0600 | ce=1.0600 | lr_mult=0.3761 | ep=0 | tok=1,887,436,800 | 7,005 tok/s | wall=108000.0s",
+        "EVAL step 7200 (wall=108001.0s): {'val_bpb': 0.5980, 'val_loss': 1.06, 'val_ppl': 2.89, 'family_val_loss': {'swe_patches_clean': {'val_bpb': 0.58, 'val_loss': 1.03, 'val_ppl': 2.80}, 'code_think_exec_clean': {'val_bpb': 0.61, 'val_loss': 1.09, 'val_ppl': 2.97}}}",
+    ]
+    completed_tail = [
+        "step  7630/7630 | seq=4096 | loss=1.0450 | ce=1.0450 | lr_mult=0.1000 | ep=0 | tok=2,000,158,720 | 7,006 tok/s | wall=114500.0s",
+        "EVAL step 7630 (wall=114501.0s): {'val_bpb': 0.5910, 'val_loss': 1.045, 'val_ppl': 2.84, 'family_val_loss': {'swe_patches_clean': {'val_bpb': 0.575, 'val_loss': 1.02, 'val_ppl': 2.77}, 'code_think_exec_clean': {'val_bpb': 0.605, 'val_loss': 1.07, 'val_ppl': 2.92}}}",
+    ]
+
+    active_log = tmp_path / "e2_active.log"
+    active_log.write_text("\n".join(base_evals) + "\n", encoding="utf-8")
+    _, ar_active = _assert_e2_trajectory_invariants(active_log, allowed_root=tmp_path)
+    assert ar_active["checkpoint_anneal_projection"]["recommended_checkpoint_action"] == (
+        "continue_constant_lr_harvesting_atls"
     )
+
+    cooldown_log = tmp_path / "e2_cooldown.log"
+    cooldown_log.write_text("\n".join(base_evals + cooldown_tail) + "\n", encoding="utf-8")
+    _, ar_cooldown = _assert_e2_trajectory_invariants(cooldown_log, allowed_root=tmp_path)
+    assert ar_cooldown["checkpoint_anneal_projection"]["recommended_checkpoint_action"] == (
+        "monitor_active_cooldown_to_completion"
+    )
+    assert ar_cooldown["checkpoint_anneal_projection"]["tokens_to_anneal_window"] == 0
+
+    completed_log = tmp_path / "e2_completed.log"
+    completed_log.write_text("\n".join(base_evals + cooldown_tail + completed_tail) + "\n", encoding="utf-8")
+    rep_done, ar_done = _assert_e2_trajectory_invariants(completed_log, allowed_root=tmp_path)
+    assert rep_done["latest_step"] == rep_done["total_steps"] == 7630
+    assert ar_done["checkpoint_anneal_projection"]["recommended_checkpoint_action"] == (
+        "monitor_active_cooldown_to_completion"
+    )
+    assert ar_done["checkpoint_anneal_projection"]["steps_to_anneal_window"] == 0
+
+    if E2_LOG_PATH.is_file():
+        _assert_e2_trajectory_invariants(E2_LOG_PATH, allowed_root=E2_LOG_PATH.parent)
 
 
 # ===========================================================================
