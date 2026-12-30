@@ -246,6 +246,52 @@ def test_cli_malformed_chat_responses_are_reported(lane_dir, payload):
     assert len(received) == 1
 
 
+@pytest.mark.parametrize(
+    ("path", "payload"),
+    [
+        ("chat/completions", ["upstream-only-response-marker"]),
+        ("chat/completions", {"choices": {"0": {"message": {"content": "answer"}}}}),
+        ("chat/completions", {"choices": [None]}),
+        ("chat/completions", {"choices": [{"message": ["upstream-only-response-marker"]}]}),
+        ("chat/completions", {"choices": [{"message": {"content": {"secret": "fixture-bearer-9001"}}}]}),
+        ("completions", {"choices": [{"text": ["upstream-only-response-marker"]}]}),
+        ("completions", {"choices": [{"text": None}]}),
+    ],
+)
+def test_query_malformed_response_shape_is_valueerror_without_payload(path, payload):
+    key = "fixture-bearer-9001"
+    with fake_api([(200, payload, 0)]) as (url, received):
+        with pytest.raises(ValueError, match="invalid completion response") as exc:
+            runner.query(
+                f"{url}/{path}",
+                "def f(): pass",
+                model="m",
+                max_tokens=16,
+                request_timeout=2,
+                key=key,
+            )
+    assert key not in str(exc.value)
+    assert "upstream-only-response-marker" not in str(exc.value)
+    assert len(received) == 1
+
+
+def test_query_valid_text_completion_preserves_text():
+    text = "def f(): return 1"
+    with fake_api([(200, {"choices": [{"text": text}]}, 0)]) as (url, received):
+        answer = runner.query(
+            f"{url}/completions",
+            "def f(): pass",
+            model="m",
+            max_tokens=16,
+            request_timeout=2,
+            key=None,
+        )
+    assert answer == text
+    assert received[0]["path"] == "/v1/completions"
+    assert received[0]["payload"]["prompt"].endswith("def f(): pass")
+    assert received[0]["payload"]["n"] == 1
+
+
 def test_cli_request_timeout_is_reported_without_retry(lane_dir):
     with fake_api([(200, completion("def increment(x):\n    return x + 1\n"), 0.4)]) as (
         url,

@@ -287,10 +287,24 @@ def query(endpoint, prompt, *, model, max_tokens, request_timeout, key):
             content = response.read(MAX_RESPONSE + 1)
             if len(content) > MAX_RESPONSE:
                 raise ValueError("oversize response")
-        choice = json.loads(content)["choices"][0]
-        answer = choice["message"]["content"] if chat else choice["text"]
+        # JSON parsers may accept deep arrays or reject them with RecursionError
+        # depending on the interpreter/platform. Validate the completion envelope
+        # explicitly so malformed responses fail alike without exposing payloads.
+        try:
+            payload = json.loads(content)
+        except (ValueError, UnicodeError, RecursionError):
+            raise ValueError("invalid completion response") from None
+        choices = payload.get("choices") if isinstance(payload, dict) else None
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise ValueError("invalid completion response")
+        choice = choices[0]
+        if chat:
+            message = choice.get("message")
+            answer = message.get("content") if isinstance(message, dict) else None
+        else:
+            answer = choice.get("text")
         if not isinstance(answer, str):
-            raise TypeError("invalid answer")
+            raise ValueError("invalid completion response")
         return answer
     except TimeoutError:
         raise TimeoutError("request timed out") from None
