@@ -3,12 +3,12 @@ sample must not abort the run, F-08 handle-based reparse check, F-07 stream clos
 schtasks decoding / profile / list probes) and PATH-07 (no host toolchain probing without permission). Fake layers only."""
 from __future__ import annotations
 
+import ast
 import ctypes
 import errno
 import os
 import subprocess
 import sys
-import threading
 import time
 import types
 from pathlib import Path
@@ -543,7 +543,52 @@ def test_the_rustup_probe_runs_with_a_scrubbed_environment(executors, monkeypatc
 
 def test_the_eval_main_passes_its_permission_flag_to_toolchain_discovery():
     source = (ROOT / "orrery-zero" / "eval" / "multilang" / "run_multilang_eval.py").read_text(encoding="utf-8")
-    assert source.count("allow_unsandboxed_exec=allow_unsandboxed_exec)[") == 2 and "allow_unsandboxed_exec=bool(args.allow_unsandboxed_exec)" in source
+    mod = ast.parse(source)
+    discovery_calls = []
+    forward_calls = []
+
+    class _Visitor(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self.scope: list[str] = []
+
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            self.scope.append(node.name)
+            self.generic_visit(node)
+            self.scope.pop()
+
+        def visit_Attribute(self, node: ast.Attribute) -> None:
+            assert node.attr != "detect_toolchains", "run_multilang_eval must never touch detect_toolchains directly"
+            self.generic_visit(node)
+
+        def visit_Name(self, node: ast.Name) -> None:
+            assert node.id != "detect_toolchains", "run_multilang_eval must never touch detect_toolchains directly"
+            self.generic_visit(node)
+
+        def visit_Call(self, node: ast.Call) -> None:
+            fn = (
+                node.func.attr
+                if isinstance(node.func, ast.Attribute)
+                else (node.func.id if isinstance(node.func, ast.Name) else None)
+            )
+            if fn in ("toolchain_status", "execution_toolchains", "run_self_check", "evaluate_language"):
+                kws = {kw.arg: ast.unparse(kw.value) for kw in node.keywords if kw.arg}
+                entry = (".".join(self.scope), fn, kws.get("allow_unsandboxed_exec"))
+                if fn in ("toolchain_status", "execution_toolchains"):
+                    discovery_calls.append(entry)
+                else:
+                    forward_calls.append(entry)
+            self.generic_visit(node)
+
+    _Visitor().visit(mod)
+    assert discovery_calls == [
+        ("evaluate_language", "toolchain_status", "allow_unsandboxed_exec"),
+        ("run_self_check", "toolchain_status", "allow_unsandboxed_exec"),
+        ("main", "execution_toolchains", "bool(args.allow_unsandboxed_exec)"),
+    ]
+    assert forward_calls == [
+        ("main", "run_self_check", "args.allow_unsandboxed_exec"),
+        ("main", "evaluate_language", "args.allow_unsandboxed_exec"),
+    ]
 
 
 @pytest.mark.skipif(os.name != "nt", reason="reparse points and handles")
