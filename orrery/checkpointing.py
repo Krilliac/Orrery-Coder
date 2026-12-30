@@ -457,7 +457,7 @@ def find_non_finite_tensors(model: torch.nn.Module) -> list[str]:
 
 
 def _fsync_dir(directory: Path) -> None:
-    """Flush a directory entry after a rename (POSIX only; Windows has no directory fsync)."""
+    """Best-effort directory flush; unsupported FUSE mounts and Windows cannot promise power-loss durability."""
     if os.name != "posix":
         return
     try:
@@ -502,8 +502,9 @@ def save_training_state(
 ) -> dict[str, Any]:
     """Atomically save complete resumable training state with SHA-256 integrity hashes.
 
-    The payload is written to ``<path>.tmp``, flushed and fsynced, then renamed over ``path``, so a
-    crash or power loss leaves either the previous state or the new one, never a torn file.
+    The payload is written to a same-directory temp file, flushed and fsynced, then renamed over ``path``.
+    This protects against ordinary interrupted writes on filesystems with atomic rename; FUSE and Windows
+    power-loss durability depends on the mounted filesystem and cannot be guaranteed here.
     With ``require_finite`` (default) a model holding any NaN/Inf weight raises
     ``NonFiniteStateError`` before anything is written, leaving the previous state in place.
     When rolling back a partial step, pass the RNG snapshot taken alongside the saved loader cursor.
@@ -582,6 +583,26 @@ def _default_mmap() -> bool:
     return os.name != "nt"
 
 
+def _preflight_resume_payload(ckpt: dict[str, Any], optimizer: Any | None, loader: Any | None) -> None:
+    """Reject malformed required state before mutating the model, optimizer, loader or RNG."""
+    version = ckpt.get("format_version", 1)  # oldest saved states predate the explicit version field
+    if type(version) is not int or version != CHECKPOINT_FORMAT_VERSION:
+        raise ValueError(f"Unsupported training checkpoint format_version: {version!r}")
+    for key in ("step", "tokens_seen"):
+        value = ckpt.get(key)
+        if type(value) is not int or value < 0:
+            raise ValueError(f"Invalid checkpoint {key}: {value!r}")
+    state = ckpt.get("model_state_dict")
+    if not isinstance(state, dict) or not all(isinstance(k, str) and isinstance(v, torch.Tensor) for k, v in state.items()):
+        raise ValueError("Checkpoint has no valid model_state_dict")
+    if optimizer is not None and not isinstance(ckpt.get("optimizer_state_dict"), dict):
+        raise ValueError("Checkpoint has no valid optimizer_state_dict to restore")
+    if loader is not None and not isinstance(ckpt.get("loader_state_dict"), dict):
+        raise ValueError("Checkpoint has no valid loader_state_dict to restore")
+    if ckpt.get("rng_state") is not None and not isinstance(ckpt["rng_state"], dict):
+        raise ValueError("Checkpoint has invalid rng_state")
+
+
 def load_training_state(
     path: str | Path,
     model: torch.nn.Module,
@@ -625,6 +646,13 @@ def load_training_state(
     actual_tokenizer_sha256 = compute_tokenizer_sha256(tokenizer_dir)
     actual_manifest_sha256 = compute_file_sha256(m_path)
 
+    # torch.load does not establish that every tensor ZIP record still matches its stored CRC.
+    # Stream all records before any target state is changed; this does not mmap the file.
+    import zipfile
+
+    if zipfile.is_zipfile(ckpt_path) and not _state_zip_readable(ckpt_path):
+        raise ValueError(f"Training checkpoint ZIP record CRC failed: {ckpt_path}")
+
     use_mmap = _default_mmap() if mmap is None else bool(mmap)
     try:
         ckpt = load_state_file(
@@ -638,6 +666,7 @@ def load_training_state(
         )
     if not isinstance(ckpt, dict):
         raise ValueError(f"Invalid checkpoint object in {ckpt_path}: expected dict")
+    _preflight_resume_payload(ckpt, optimizer, loader)
 
     saved_tokenizer_sha256 = ckpt.get("tokenizer_sha256")
     if saved_tokenizer_sha256 != actual_tokenizer_sha256:
@@ -1134,13 +1163,9 @@ def _pid_alive(pid: int) -> bool:
 
 
 def _state_zip_readable(path: Path) -> bool:
-    """Cheap integrity check of a saved state before a prune.
+    """Stream and CRC-check every ZIP record before trusting or pruning a saved state.
 
-    It checks that the file opens as a zip archive (the central directory at the end is read, so a truncated file
-    fails) and that its ``data.pkl`` entry reads with a matching CRC. It does NOT read the tensor records: damage in
-    the middle of the file (for example 64 KiB of it) passes. That is acceptable here because this same process
-    wrote the file moments earlier through a temp file that was flushed, fsynced and atomically renamed, so what
-    this guards against is a save that did not complete, not later bit rot.
+    ZIP CRC is an accidental-corruption check, not a cryptographic authenticity guarantee.
     """
     import zipfile
 
@@ -1149,9 +1174,8 @@ def _state_zip_readable(path: Path) -> bool:
             names = [n for n in archive.namelist() if n == "data.pkl" or n.endswith("/data.pkl")]
             if len(names) != 1:
                 return False
-            archive.read(names[0])
-        return True
-    except (OSError, zipfile.BadZipFile, EOFError, ValueError):
+            return archive.testzip() is None
+    except (OSError, zipfile.BadZipFile, EOFError, ValueError, RuntimeError):
         return False
 
 
@@ -1781,7 +1805,7 @@ class CheckpointRotator:
                 elif not _state_zip_readable(step_file):
                     safe_print(
                         f"WARNING: parent-run states were not pruned: the new state {step_file} did not pass the "
-                        f"integrity check (it must open as a zip archive and its data.pkl must read with a valid CRC)."
+                        f"integrity check (every ZIP record must read with a valid CRC)."
                     )
                 else:
                     info["pruned_parent_states"] = [str(p) for p in self.prune_ancestor_states(self._prune_parent_states)]

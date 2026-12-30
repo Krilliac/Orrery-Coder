@@ -797,13 +797,14 @@ def _load_hf(path: str) -> Any:
 
 
 @contextlib.contextmanager
-def _averaged_dir(inputs: Sequence[str], *, mode: str = "uniform"):
+def _averaged_dir(inputs: Sequence[str], *, mode: str = "uniform", allow_uniform_spacing: bool = False):
     from orrery.average_checkpoints import average_checkpoints
 
     tmp = tempfile.mkdtemp(prefix="orrery_val_avg_")
     try:
-        average_checkpoints(list(inputs), tmp, mode=mode)
-        yield tmp
+        averaged = Path(tmp) / "averaged"
+        average_checkpoints(list(inputs), averaged, mode=mode, allow_uniform_spacing=allow_uniform_spacing)
+        yield str(averaged)
     finally:
         _remove_tree(tmp)
 
@@ -856,6 +857,8 @@ def _build_parser() -> argparse.ArgumentParser:
                     help="evaluate the average of these checkpoint dirs (repeatable)")
     ap.add_argument("--average-mode", choices=("uniform", "wsm-linear", "wsm-1sqrt", "wsm-sqrt"), default="uniform",
                     help="averaging weight scheme for --average")
+    ap.add_argument("--assume-uniform-spacing", action="store_true",
+                    help="allow WSM averaging when milestone tokens are unavailable")
     ap.add_argument("--max-doc-tokens", type=int, default=2048,
                     help="per-document scored target cap for overall_capped_clean / overall_macro_clean (0 disables)")
     ap.add_argument("--rank-by", choices=tuple(_RANK_BY_FIELD), default="overall",
@@ -1020,7 +1023,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                                                     verify_trainer=ns.verify_trainer, byte_table=byte_table, top_docs=ns.top_docs,
                                                     progress=lambda s: print(s, flush=True)))
             else:
-                with _averaged_dir(avg, mode=ns.average_mode) as tmp:
+                with _averaged_dir(avg, mode=ns.average_mode, allow_uniform_spacing=ns.assume_uniform_spacing) as tmp:
                     results.extend(evaluate_checkpoints([(label, source, lambda t=tmp: _load_hf(t))], attr, device,
                                                         verify_trainer=ns.verify_trainer, byte_table=byte_table, top_docs=ns.top_docs,
                                                         progress=lambda s: print(s, flush=True)))

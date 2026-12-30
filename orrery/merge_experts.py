@@ -13,14 +13,14 @@ and compared against the base: a branch that does not share the base's frozen co
 """
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import argparse
 import json
 import math
 import os
+import secrets
 import shutil
 import struct
-import tempfile
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -265,7 +265,38 @@ def _write_streaming_safetensors_shard(
                 slab = slab.contiguous()
                 f.write(memoryview(slab.reshape(-1).view(torch.uint8).numpy()))
         f.flush()
+        os.fsync(f.fileno())
     return offset
+
+
+@contextmanager
+def _new_merge_stage(parent: Path):
+    pending = parent / f".orrery-merge-{os.getpid()}-{secrets.token_hex(8)}"
+    pending.mkdir(mode=0o700 if os.name == "posix" else 0o777)
+    try:
+        yield pending
+    finally:
+        if pending.exists():
+            shutil.rmtree(pending)
+
+
+def _publish_staged_merge(pending: Path, output_dir: Path) -> None:
+    """Publish only a complete, flushed merge directory; never fill an existing destination piecemeal."""
+    if output_dir.exists() or output_dir.is_symlink():
+        raise FileExistsError(f"Output directory already exists: {output_dir}")
+    for artifact in pending.iterdir():
+        if artifact.is_file():
+            with artifact.open("r+b") as fh:
+                os.fsync(fh.fileno())
+    if os.name == "posix":
+        fd = os.open(pending, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    if output_dir.exists() or output_dir.is_symlink():
+        raise FileExistsError(f"Output directory appeared during merge: {output_dir}")
+    pending.rename(output_dir)
 
 
 def _check_branch_shares_core_streaming(
@@ -498,9 +529,7 @@ def merge_experts(
                 shards.append(plan_entries)
 
             output_dir.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(prefix=".orrery-merge-", dir=output_dir.parent) as scratch:
-                pending = Path(scratch) / "merged"
-                pending.mkdir()
+            with _new_merge_stage(output_dir.parent) as pending:
                 if len(shards) == 1:
                     _write_streaming_safetensors_shard(pending / "model.safetensors", shards[0], target_dt_name, chunk_bytes)
                 else:
@@ -516,13 +545,7 @@ def merge_experts(
                         encoding="utf-8",
                     )
                 _finish_metadata(pending)
-                if not output_dir.exists():
-                    pending.rename(output_dir)
-                else:
-                    if any(output_dir.iterdir()):
-                        raise FileExistsError(f"Output directory {output_dir} already exists and is non-empty")
-                    for item in pending.iterdir():
-                        shutil.move(str(item), str(output_dir / item.name))
+                _publish_staged_merge(pending, output_dir)
 
             return {
                 "merged_experts": len(expert_specs),
@@ -579,9 +602,11 @@ def merge_experts(
     if tie_word_embeddings and "lm_head.weight" in base_tensors and "model.embed_tokens.weight" in base_tensors:
         base_tensors.pop("lm_head.weight")
 
-    output_dir.mkdir(parents=True, exist_ok=True)
-    save_file(base_tensors, str(output_dir / "model.safetensors"), metadata={"format": "pt"})
-    _finish_metadata(output_dir)
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    with _new_merge_stage(output_dir.parent) as pending:
+        save_file(base_tensors, str(pending / "model.safetensors"), metadata={"format": "pt"})
+        _finish_metadata(pending)
+        _publish_staged_merge(pending, output_dir)
 
     return {
         "merged_experts": len(expert_specs),
