@@ -465,6 +465,66 @@ print(json.dumps({"mmap_attempts": receipt["mmap_attempts"], "file_bytes": recei
     assert output.is_file() and output.stat().st_size == info["file_bytes"]
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux exec retains rusage high-water")
+def test_linux_resource_gate_uses_quantizer_own_high_water_not_parents(tmp_path):
+    source = _tiny_gguf(tmp_path / "rss_src.gguf")
+    child_output = tmp_path / "rss_child.gguf"
+    parent_output = tmp_path / "rss_parent.gguf"
+    script = """
+import resource, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from tools.gguf import quantize_and_verify_moe_gguf as runner
+from tools.gguf import streaming_moe_gguf_quantizer as q
+source, child_output, parent_output = map(Path, sys.argv[2:])
+allocation = bytearray(300 * 1024 * 1024)
+for i in range(0, len(allocation), 4096):
+    allocation[i] = 1
+assert resource.getrusage(resource.RUSAGE_SELF).ru_maxrss >= 250 * 1024
+# The standalone child must not be charged for the parent's resident memory.
+receipt = runner.run_quantizer(source, child_output, "Q8_0", 8)
+assert receipt["peak_rss_mib"] < 250
+assert receipt["mmap_attempts"] == 0
+del allocation
+# Freeing the allocation does not erase this process's own high-water mark.
+# The same conversion in process must still fail closed before publication.
+try:
+    q.quantize(source, parent_output, "Q8_0", expected_experts=8)
+except RuntimeError as exc:
+    assert str(exc) == "quantizer resource limit violated"
+else:
+    raise AssertionError("the quantizer's own high-water mark was ignored")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", script, str(_REPO_ROOT), str(source),
+         str(child_output), str(parent_output)],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert child_output.is_file()
+    assert not parent_output.exists()
+    assert list(tmp_path.glob(".gguf-*.partial")) == []
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux VmHWM evidence")
+@pytest.mark.parametrize("status", [b"", b"VmHWM: 0 kB\n", b"VmHWM: 12 bytes\n", b"VmHWM: nope kB\n"])
+def test_linux_invalid_peak_rss_evidence_prevents_publication(tmp_path, monkeypatch, status):
+    source = _tiny_gguf(tmp_path / "source.gguf")
+    output = tmp_path / "output.gguf"
+    original_open = Path.open
+
+    def open_path(path, *args, **kwargs):
+        if path == Path("/proc/self/status"):
+            return io.BytesIO(status)
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_path)
+    with pytest.raises(RuntimeError, match="cannot measure Linux peak RSS"):
+        quantizer.quantize(source, output, "Q8_0", expected_experts=8)
+    assert not output.exists()
+    assert list(tmp_path.glob(".gguf-*.partial")) == []
+
+
 def _unpack_k4_scales(scales: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     sc = np.empty(8, dtype=np.float32)
     mn = np.empty(8, dtype=np.float32)

@@ -94,6 +94,21 @@ MAX_META = 64 * MIB
 
 
 def peak_rss_mib():
+    if sys.platform == "linux":
+        # RUSAGE_SELF.ru_maxrss can retain the pre-exec parent's high-water
+        # mark across fork/exec. VmHWM belongs to this executable's address
+        # space and still records allocations released before measurement.
+        # No current-RSS or zero fallback: missing/invalid evidence must
+        # fail closed before publishing an artifact.
+        with Path("/proc/self/status").open("rb") as status:
+            for line in status:
+                if line.startswith(b"VmHWM:"):
+                    fields = line[len(b"VmHWM:"):].split()
+                    if (len(fields) == 2 and fields[1] == b"kB"
+                            and fields[0].isdigit() and int(fields[0]) > 0):
+                        return int(fields[0]) / 1024
+                    break
+        raise RuntimeError("cannot measure Linux peak RSS")
     if os.name != "nt":
         import resource
         return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (MIB if sys.platform == "darwin" else 1024)

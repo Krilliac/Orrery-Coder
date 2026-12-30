@@ -205,34 +205,44 @@ def test_cap_below_threshold_is_reported_without_claiming_threshold_met():
     assert summary["threshold_met_fraction"] == pytest.approx(0)
 
 
+@pytest.fixture
+def _assert_device_mode_stack_unchanged():
+    # get_default_device() reports CPU even when no DeviceContext exists.
+    # set_default_device(previous_cpu) is therefore not an exact restoration:
+    # it installs a TorchFunctionMode that can outlive the test and re-enter
+    # later Tensor.item/tolist instrumentation. Keep this assertion on the mode
+    # stack itself rather than just comparing default devices.
+    modes_before = torch.overrides._get_current_function_mode_stack()
+    yield
+    assert torch.overrides._get_current_function_mode_stack() == modes_before
+
+
 @pytest.mark.parametrize("policy", ["fixed_one", "fixed_two", "top_p"])
-def test_router_summary_uses_cpu_when_global_default_device_is_meta(policy):
+def test_router_summary_uses_cpu_when_global_default_device_is_meta(
+    policy, _assert_device_mode_stack_unchanged
+):
     logits = logits_for([[.80, .12, .03, .02, .01, .01, .005, .005], [.125] * 8])
     route = {"fixed_one": lambda: route_fixed(logits, 1),
              "fixed_two": lambda: route_fixed(logits, 2),
              "top_p": lambda: route_top_p(logits, .85)}[policy]
     expected = summarize_route(route())
-    original_device = torch.get_default_device()
-    try:
-        torch.set_default_device("meta")
+    with torch.device("meta"):
+        assert torch.empty(0).device.type == "meta"
         decision = route()
         for tensor in (decision.probs, decision.selected, decision.weights, decision.k_per_token):
             assert tensor.device.type == "cpu"
         assert summarize_route(decision) == expected
-    finally:
-        torch.set_default_device(original_device)
 
 
-def test_synthetic_calibration_pipeline_uses_cpu_under_meta_default_device():
+def test_synthetic_calibration_pipeline_uses_cpu_under_meta_default_device(
+    _assert_device_mode_stack_unchanged,
+):
     expected = run_ablation(8, 32, 71)
-    original_device = torch.get_default_device()
-    try:
-        torch.set_default_device("meta")
+    with torch.device("meta"):
+        assert torch.empty(0).device.type == "meta"
         logits, labels = synthetic_calibration_case(8, 32, 71)
         assert logits.device.type == labels.device.type == "cpu"
         assert run_ablation(8, 32, 71) == expected
-    finally:
-        torch.set_default_device(original_device)
 
 
 def test_calibration_metrics_match_hand_computed_probability_example():
