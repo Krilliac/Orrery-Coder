@@ -60,6 +60,7 @@ def parse_object(raw):
 @contextmanager
 def checked_file(path):
     """Keep one file identity for the scan, including header and payload."""
+    require(not path.is_symlink(), f"expected regular file: {path.name}")
     before = path.stat()
     require(stat.S_ISREG(before.st_mode) and not path.is_symlink(),
             f"expected regular file: {path.name}")
@@ -243,10 +244,10 @@ def check_receipts(path, row, ledger):
         sources["ledger"] = ledger[path.name]
     for name in (f"SPECIALIST_E{idx}_RECEIPT.json", "delta_receipt.json"):
         receipt = path.with_name(name)
-        if receipt.exists():
+        if receipt.exists() or receipt.is_symlink():
             sources[name] = receipt_hash(receipt, row, name.startswith("SPECIALIST"))
     for receipt in (path.with_suffix(".sha256"), path.with_suffix(".safetensors.sha256")):
-        if receipt.exists():
+        if receipt.exists() or receipt.is_symlink():
             parts = read_small(receipt).decode("ascii").split()
             require(len(parts) == 1 or (len(parts) == 2 and parts[1] in (path.name, "*" + path.name)),
                     f"invalid file binding in {receipt.name}")
@@ -263,9 +264,11 @@ def verify_one(args, idx, ledger, weight_map):
     try:
         flat = args.root / filename
         nested = args.root / f"e{idx}_wsm_delta" / filename
-        path = nested if nested.exists() else flat
-        require(path == flat or not flat.exists(), "ambiguous duplicate package")
-        require(path.exists(), f"missing {filename}")
+        flat_present = flat.exists() or flat.is_symlink()
+        nested_present = nested.exists() or nested.is_symlink()
+        path = nested if nested_present else flat
+        require(path == flat or not flat_present, "ambiguous duplicate package")
+        require(nested_present or flat_present, f"missing {filename}")
         require(path.resolve().is_relative_to(args.root.resolve()), "package outside root")
         row["path"] = path.relative_to(args.root).as_posix()
         row.update(measure(path, idx, args.base_dir, weight_map))
@@ -310,7 +313,7 @@ def verify(args):
         if args.base_dir:
             weight_map = parse_object(read_small(args.base_dir / "model.safetensors.index.json")).get("weight_map")
             require(isinstance(weight_map, dict), "invalid base weight_map")
-            report["base_dir"] = str(args.base_dir)
+            report["base_dir"] = args.base_dir.name or str(args.base_dir)
     except (OSError, ValueError, RecursionError) as exc:
         report["errors"].append(str(exc))
         return report

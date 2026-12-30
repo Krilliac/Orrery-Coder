@@ -312,3 +312,84 @@ def test_duplicate_and_malformed_records_are_rejected(tmp_path: Path) -> None:
     corpus.write_text("{bad json}\n", encoding="utf-8")
     kinds = {item["type"] for item in recipes.validate_corpus_jsonl(corpus, recipe_path, reference)}
     assert "invalid_jsonl" in kinds
+
+
+def test_root_only_include_globs_reject_unapproved_subdirectories(tmp_path: Path) -> None:
+    output = _generate(tmp_path)
+    recipe_path = output / "e21_recipe_node1.json"
+    recipe = json.loads(recipe_path.read_text(encoding="utf-8"), parse_float=Decimal)
+    source = next(s for s in recipe["sources"] if s["id"] == "leanovate/gopter")
+    source["revision"] = "a" * 40
+    source["license_sha256"] = "b" * 64
+    recipe_path.write_text(recipes._dumps(recipe) + "\n", encoding="utf-8")
+    reference = tmp_path / "eval.txt"
+    _eval(reference)
+    corpus = tmp_path / "candidate.jsonl"
+
+    for idx, allowed_path in enumerate(("property.go", "gen/slice.go", "prop/forall.go")):
+        row = {
+            "text": f"package gopter // clean sample {idx}",
+            "source_id": source["id"],
+            "source_path": allowed_path,
+            "source_revision": source["revision"],
+            "license": "MIT",
+            "attribution": "Gopter contributors",
+            "file_license_evidence": {
+                "license": "MIT",
+                "license_sha256": source["license_sha256"],
+                "reviewed": True,
+            },
+        }
+        _write_jsonl(corpus, row)
+        assert recipes.validate_corpus_jsonl(corpus, recipe_path, reference) == []
+
+    disallowed = {
+        "text": "package internal // unapproved nested file",
+        "source_id": source["id"],
+        "source_path": "unapproved_subdir/internal.go",
+        "source_revision": source["revision"],
+        "license": "MIT",
+        "attribution": "Gopter contributors",
+        "file_license_evidence": {
+            "license": "MIT",
+            "license_sha256": source["license_sha256"],
+            "reviewed": True,
+        },
+    }
+    _write_jsonl(corpus, disallowed)
+    kinds = {item["type"] for item in recipes.validate_corpus_jsonl(corpus, recipe_path, reference)}
+    assert "source_path_not_allowed" in kinds
+
+
+def test_cli_main_generate_validate_and_scan(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    out_dir = tmp_path / "cli_configs"
+    assert recipes.main(["generate", "--output-dir", str(out_dir)]) == 0
+    gen_payload = json.loads(capsys.readouterr().out.strip())
+    assert gen_payload == {"generated_files": 32, "cpu_only": True}
+
+    assert recipes.main(["validate", "--configs-dir", str(out_dir)]) == 0
+    val_payload = json.loads(capsys.readouterr().out.strip())
+    assert val_payload["validated_files"] == 32 and val_payload["findings"] == []
+
+    recipe_path = out_dir / "e16_recipe_node1.json"
+    source = _pin_first_source(recipe_path)["sources"][0]
+    reference = tmp_path / "eval.txt"
+    _eval(reference)
+    corpus = tmp_path / "candidate.jsonl"
+    _write_jsonl(corpus, _row(source))
+    assert (
+        recipes.main(
+            [
+                "scan",
+                "--corpus",
+                str(corpus),
+                "--recipe",
+                str(recipe_path),
+                "--eval-reference",
+                str(reference),
+            ]
+        )
+        == 0
+    )
+    scan_payload = json.loads(capsys.readouterr().out.strip())
+    assert scan_payload == {"findings": [], "pass": True}

@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
 from tools.corpus import build_e13_science_packs as e13
 from tools.corpus import build_e14_creative_packs as e14
 from tools.corpus import build_e15_json_rag_packs as e15
+from tools.corpus import corpus_pack_common as common
 from tools.corpus.corpus_pack_common import MAX_RECORD_BYTES, parse_json_strict, split_for
 
 
@@ -312,3 +316,275 @@ def test_fail_on_reject_aborts_pack(tmp_path, capsys):
     assert e13.main(["--input", str(source), "--output-dir", str(output), "--fail-on-reject"]) == 2
     assert not output.exists()
     assert "rows_rejected" in capsys.readouterr().err
+
+
+def test_e15_stdlib_fallback_multiple_of_exact_arithmetic(tmp_path, capsys, monkeypatch):
+    monkeypatch.setitem(sys.modules, "jsonschema", None)
+
+    small_ratio = _json_pair()
+    small_ratio["text"] = '{"value":1}'
+    small_ratio["schema"]["properties"]["value"] = {"type": "integer", "multipleOf": 10**13}
+    small_ratio["schema_sha256"] = _schema_digest(small_ratio["schema"])
+    assert _run(tmp_path, e15, [small_ratio])[0] == 0
+    assert _result(capsys)["rejection_reasons"] == {"schema_validation_failed": 1}
+
+    odd_large = _json_pair()
+    odd_large["text"] = '{"value":18014398509481985}'
+    odd_large["schema"]["properties"]["value"] = {"type": "integer", "multipleOf": 2}
+    odd_large["schema_sha256"] = _schema_digest(odd_large["schema"])
+    assert _run(tmp_path, e15, [odd_large])[0] == 0
+    assert _result(capsys)["rejection_reasons"] == {"schema_validation_failed": 1}
+
+    even_large = _json_pair()
+    even_large["text"] = '{"value":18014398509481984}'
+    even_large["schema"]["properties"]["value"] = {"type": "integer", "multipleOf": 2}
+    even_large["schema_sha256"] = _schema_digest(even_large["schema"])
+    assert _run(tmp_path, e15, [even_large])[0] == 0
+    assert _result(capsys)["accepted"] == 1
+
+    dec_ok = _json_pair()
+    dec_ok["text"] = '{"value":0.3}'
+    dec_ok["schema"]["properties"]["value"] = {"type": "number", "multipleOf": 0.1}
+    dec_ok["schema_sha256"] = _schema_digest(dec_ok["schema"])
+    assert _run(tmp_path, e15, [dec_ok])[0] == 0
+    assert _result(capsys)["accepted"] == 1
+
+    dec_bad = _json_pair()
+    dec_bad["text"] = '{"value":0.35}'
+    dec_bad["schema"]["properties"]["value"] = {"type": "number", "multipleOf": 0.1}
+    dec_bad["schema_sha256"] = _schema_digest(dec_bad["schema"])
+    assert _run(tmp_path, e15, [dec_bad])[0] == 0
+    assert _result(capsys)["rejection_reasons"] == {"schema_validation_failed": 1}
+
+    yaml_odd = _yaml_pair()
+    yaml_odd["text"] = "value: 18014398509481985\n"
+    yaml_odd["schema"]["properties"]["value"] = {"type": "integer", "multipleOf": 2}
+    yaml_odd["schema_sha256"] = _schema_digest(yaml_odd["schema"])
+    assert _run(tmp_path, e15, [yaml_odd])[0] == 0
+    assert _result(capsys)["rejection_reasons"] == {"schema_validation_failed": 1}
+
+
+def test_e15_stdlib_fallback_ref_into_unvalidated_slots_and_cycles(tmp_path, capsys, monkeypatch):
+    monkeypatch.setitem(sys.modules, "jsonschema", None)
+
+    via_default = _json_pair()
+    via_default["schema"] = {
+        "default": {"type": "object", "unevaluatedProperties": False},
+        "$ref": "#/default",
+    }
+    via_default["schema_sha256"] = _schema_digest(via_default["schema"])
+    assert _run(tmp_path, e15, [via_default])[0] == 0
+    assert _result(capsys)["rejection_reasons"] == {"jsonschema_dependency_required": 1}
+
+    via_const = _json_pair()
+    via_const["schema"] = {
+        "type": "object",
+        "const": {"unevaluatedItems": False},
+        "properties": {"value": {"$ref": "#/const"}},
+    }
+    via_const["schema_sha256"] = _schema_digest(via_const["schema"])
+    assert _run(tmp_path, e15, [via_const])[0] == 0
+    assert _result(capsys)["rejection_reasons"] == {"jsonschema_dependency_required": 1}
+
+    via_examples = _json_pair()
+    via_examples["schema"] = {
+        "examples": [{"type": "not-a-type"}],
+        "$ref": "#/examples/0",
+    }
+    via_examples["schema_sha256"] = _schema_digest(via_examples["schema"])
+    assert _run(tmp_path, e15, [via_examples])[0] == 0
+    assert _result(capsys)["rejection_reasons"] == {"invalid_schema": 1}
+
+    cyclic = _json_pair()
+    cyclic["schema"] = {
+        "$defs": {
+            "a": {"allOf": [{"$ref": "#/$defs/b"}]},
+            "b": {"$ref": "#/$defs/a"},
+        },
+        "$ref": "#/$defs/a",
+    }
+    cyclic["schema_sha256"] = _schema_digest(cyclic["schema"])
+    assert _run(tmp_path, e15, [cyclic])[0] == 0
+    assert _result(capsys)["rejection_reasons"] == {"schema_validation_failed": 1}
+
+
+def test_e15_stdlib_fallback_rejects_nested_id(tmp_path, capsys, monkeypatch):
+    monkeypatch.setitem(sys.modules, "jsonschema", None)
+
+    nested_id = _json_pair()
+    nested_id["schema"] = {
+        "$id": "https://example.org/root.json",
+        "type": "object",
+        "$defs": {"sub": {"$id": "https://example.org/sub.json", "type": "integer"}},
+        "properties": {"value": {"$ref": "#/$defs/sub"}},
+        "required": ["value"],
+    }
+    nested_id["schema_sha256"] = _schema_digest(nested_id["schema"])
+    assert _run(tmp_path, e15, [nested_id])[0] == 0
+    assert _result(capsys)["rejection_reasons"] == {"jsonschema_dependency_required": 1}
+
+    root_id_only = _json_pair()
+    root_id_only["schema"]["$id"] = "https://example.org/root.json"
+    root_id_only["schema_sha256"] = _schema_digest(root_id_only["schema"])
+    assert _run(tmp_path, e15, [root_id_only])[0] == 0
+    assert _result(capsys)["accepted"] == 1
+
+
+def test_preflight_rejects_traversal_and_forbidden_weight_suffixes(tmp_path, capsys):
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    good_input = tmp_path / "good.jsonl"
+    good_input.write_text(json.dumps(_row()) + "\n", encoding="utf-8")
+
+    traversal_in = str(sub) + os.sep + ".." + os.sep + "good.jsonl"
+    assert e13.main(["--input", traversal_in, "--dry-run"]) == 2
+    assert "input_must_be_regular_jsonl" in capsys.readouterr().err
+
+    weight_in = tmp_path / "weights.safetensors.jsonl"
+    weight_in.write_text(json.dumps(_row()) + "\n", encoding="utf-8")
+    assert e13.main(["--input", str(weight_in), "--dry-run"]) == 2
+    assert "input_must_be_regular_jsonl" in capsys.readouterr().err
+
+    traversal_out = str(sub) + os.sep + ".." + os.sep + "out_pack"
+    assert e13.main(["--input", str(good_input), "--output-dir", traversal_out]) == 2
+    assert "unsafe_output_path" in capsys.readouterr().err
+    assert not (tmp_path / "out_pack").exists()
+
+    for bad_name in ("out.safetensors", "out.gguf.pack"):
+        bad_out = tmp_path / bad_name
+        assert e13.main(["--input", str(good_input), "--output-dir", str(bad_out)]) == 2
+        assert "unsafe_output_path" in capsys.readouterr().err
+        assert not bad_out.exists()
+
+
+def test_preflight_rejects_symlinks_and_windows_junctions(tmp_path, capsys, monkeypatch):
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    real_input = real_dir / "source.jsonl"
+    real_input.write_text(json.dumps(_row()) + "\n", encoding="utf-8")
+
+    if os.name == "nt":
+        junction_dir = tmp_path / "junction_dir"
+        created = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(junction_dir), str(real_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        assert created.returncode == 0, created.stderr
+        try:
+            assert e13.main(["--input", str(junction_dir / "source.jsonl"), "--dry-run"]) == 2
+            assert "input_must_be_regular_jsonl" in capsys.readouterr().err
+
+            assert e13.main(["--input", str(real_input), "--output-dir", str(junction_dir)]) == 2
+            assert "unsafe_output_path" in capsys.readouterr().err
+
+            nested_out = junction_dir / "new_pack"
+            assert e13.main(["--input", str(real_input), "--output-dir", str(nested_out)]) == 2
+            assert "unsafe_output_path" in capsys.readouterr().err
+            assert not (real_dir / "new_pack").exists()
+        finally:
+            os.rmdir(junction_dir)
+
+    symlink_file = tmp_path / "sym_input.jsonl"
+    symlink_dir = tmp_path / "sym_dir"
+    symlink_supported = True
+    try:
+        os.symlink(real_input, symlink_file)
+        os.symlink(real_dir, symlink_dir, target_is_directory=True)
+    except OSError:
+        symlink_supported = False
+
+    if symlink_supported:
+        assert e13.main(["--input", str(symlink_file), "--dry-run"]) == 2
+        assert "input_must_be_regular_jsonl" in capsys.readouterr().err
+        assert e13.main(["--input", str(symlink_dir / "source.jsonl"), "--dry-run"]) == 2
+        assert "input_must_be_regular_jsonl" in capsys.readouterr().err
+        assert e13.main(["--input", str(real_input), "--output-dir", str(symlink_dir / "pack")]) == 2
+        assert "unsafe_output_path" in capsys.readouterr().err
+        assert not (real_dir / "pack").exists()
+    else:
+        fake_link_parent = tmp_path / "simulated_symlink_parent"
+        fake_link_parent.mkdir()
+        fake_in = fake_link_parent / "source.jsonl"
+        fake_in.write_text(json.dumps(_row()) + "\n", encoding="utf-8")
+        orig_check = common._is_link_or_reparse
+        monkeypatch.setattr(
+            common,
+            "_is_link_or_reparse",
+            lambda p: p == fake_link_parent or orig_check(p),
+        )
+        assert e13.main(["--input", str(fake_in), "--dry-run"]) == 2
+        assert "input_must_be_regular_jsonl" in capsys.readouterr().err
+        assert e13.main(["--input", str(real_input), "--output-dir", str(fake_link_parent / "pack")]) == 2
+        assert "unsafe_output_path" in capsys.readouterr().err
+        assert not (fake_link_parent / "pack").exists()
+
+
+@pytest.mark.parametrize("text_value,expected_reason", [
+    ('"api_key": "secret_value_123456"', "secret_pattern"),
+    ('"password": "my_password_1234"', "secret_pattern"),
+    ('"secret": "my_secret_value_1"', "secret_pattern"),
+    ('"access_token": "tok_1234567890"', "secret_pattern"),
+    ("Token " + "hf_" + "a" * 24, "secret_pattern"),
+    ("Key " + "sk-proj-" + "A" * 24, "secret_pattern"),
+    ("Key " + "sk-svcacct_" + "b" * 20, "secret_pattern"),
+    ("-----BEGIN ENCRYPTED PRIVATE KEY-----", "secret_pattern"),
+    ("https://svc_user:supersecret9@example.org/dataset", "secret_pattern"),
+    ("https://svc_user:supersecret9@10.0.0.5/dataset", "secret_pattern"),
+    ("Path " + "/".join(("", "home", "alice", "notes.txt")), "private_path"),
+    ("Path " + "/".join(("", "Users", "bob", "doc.txt")), "private_path"),
+    ("Path " + "\\".join(("C" + ":", "Users", "carol", "file.txt")), "private_path"),
+    ("Path " + "/".join(("", "root", "secret.txt")), "private_path"),
+    ("Path " + "\\\\" + "\\".join(("fileserver", "share", "doc.txt")), "private_path"),
+])
+def test_common_admission_rejects_expanded_secrets_and_private_paths(
+    tmp_path, capsys, text_value, expected_reason
+):
+    row = _row(text=text_value)
+    assert _run(tmp_path, e13, [row])[0] == 0
+    assert _result(capsys)["rejection_reasons"] == {expected_reason: 1}
+
+
+def test_common_admission_rejects_extra_credential_keys_and_allows_generic_posix_paths(
+    tmp_path, capsys
+):
+    top_key = _row()
+    top_key["api_key"] = "short"
+    assert _run(tmp_path, e13, [top_key])[0] == 0
+    assert _result(capsys)["rejection_reasons"] == {"secret_pattern": 1}
+
+    nested_key = _row()
+    nested_key["extra_meta"] = {"nested": {"client_secret": "short"}}
+    assert _run(tmp_path, e13, [nested_key])[0] == 0
+    assert _result(capsys)["rejection_reasons"] == {"secret_pattern": 1}
+
+    generic_doc = _row(
+        text="See endpoint /api/v1/users/42, /usr/share/doc/physics.txt, and https://example.org/users/guide."
+    )
+    assert _run(tmp_path, e13, [generic_doc])[0] == 0
+    assert _result(capsys)["accepted"] == 1
+
+
+@pytest.mark.parametrize("script_name,row_factory", [
+    ("build_e13_science_packs.py", lambda: _row("e13_physics", "Energy is conserved.")),
+    ("build_e14_creative_packs.py", lambda: _row("e14_fiction", "The lantern flickered once.")),
+    ("build_e15_json_rag_packs.py", _json_pair),
+])
+def test_direct_script_cli_execution(tmp_path, script_name, row_factory):
+    script = Path(e13.__file__).resolve().parent / script_name
+    inp = tmp_path / "in.jsonl"
+    inp.write_text(json.dumps(row_factory(), ensure_ascii=False) + "\n", encoding="utf-8")
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="-1", PYTHONDONTWRITEBYTECODE="1")
+    proc = subprocess.run(
+        [sys.executable, "-B", str(script), "--input", str(inp), "--dry-run"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    assert proc.returncode == 0, proc.stderr
+    report = json.loads(proc.stdout.strip())
+    assert report["accepted"] == 1 and report["rejected"] == 0

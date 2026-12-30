@@ -2,7 +2,7 @@
 
 Only local, reviewed JSONL exports are inputs. Nothing in a source_path, URL
 or manifest is fetched, opened or executed. This stage precedes global MinHash
-and tokenization. Run with --help for the command line and see SUMMARY.md.
+and tokenization. Run with --help for the command line options.
 """
 from __future__ import annotations
 

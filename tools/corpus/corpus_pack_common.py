@@ -16,7 +16,9 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import sys
+import unicodedata
 from typing import Any, Callable
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -39,17 +41,46 @@ REQUIRED_CHECKS = frozenset(
 LICENSES = frozenset(
     {"CC-BY-4.0", "CC0-1.0", "MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC"}
 )
+FORBIDDEN_WEIGHT_SUFFIXES = frozenset({
+    ".pt", ".pth", ".safetensors", ".gguf", ".bin", ".onnx", ".ckpt",
+    ".pkl", ".pickle", ".npy", ".npz", ".dll", ".so", ".exe",
+})
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _REVISION = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _SECRET_PATTERNS = (
-    re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----", re.I),
+    re.compile(r"-----BEGIN (?:[A-Z0-9 ]{1,40} )?PRIVATE KEY(?: BLOCK)?-----", re.I),
     re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"),
-    re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
-    re.compile(r"\b(?:glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{20,}|AIza[A-Za-z0-9_-]{35})\b"),
-    re.compile(r"\bsk-[A-Za-z0-9]{20,}\b"),
-    re.compile(r"(?:^|[^A-Za-z0-9_])(?:aws_secret_access_key|db_password|client_secret|"
-               r"api[_-]?key|password|secret|access[_-]?token)\s*[:=]\s*['\"]?[A-Za-z0-9+/_=-]{12,}", re.I),
+    re.compile(r"\b(?:hf_[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
+    re.compile(r"\b(?:glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{35})\b"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"https?://[^/\s:@]+:[^/\s@]+@", re.I),
+    re.compile(r"\bBearer\s+[A-Za-z0-9._+/=-]{12,}", re.I),
+    re.compile(
+        r"[?&;](?:token|access[_-]?token|auth[_-]?token|api[_-]?key|secret|password|client[_-]?secret)=[^\s&#;]{8,}",
+        re.I,
+    ),
+    re.compile(
+        r"""(?:^|[^A-Za-z0-9_])['"]?(?:[A-Za-z0-9_]{1,64}[_-])?(?:aws_secret_access_key|db_password|client[_-]?secret|api[_-]?key|secret[_-]?key|secret[_-]?access[_-]?key|(?:access|auth|refresh|session)[_-]?token|password|passwd|secret|authorization)['"]?\s*[:=]\s*['"]?[^\s"',;}{]{8,}""",
+        re.I,
+    ),
+)
+_PRIVATE_PATH_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9])[A-Za-z]:[\\/]"
+    r"|\\\\[A-Za-z0-9_.-]+\\[A-Za-z0-9_.$+-]+"
+    r"|(?:(?<![A-Za-z0-9_./-])|(?<=/mnt/[A-Za-z])|(?<=/var))/(?:home|Users|users|root)/[A-Za-z0-9_.-]+"
+    r"|\bfile://)"
+)
+_SENSITIVE_KEYS = frozenset({
+    "apikey", "accesstoken", "authtoken", "clientsecret", "secretkey",
+    "secretaccesskey", "awssecretaccesskey", "awssessiontoken", "sessiontoken",
+    "password", "passwd", "credential", "credentials", "token", "authorization",
+    "bearertoken", "privatekey", "awsaccesskeyid", "accesskeyid", "hftoken",
+})
+_SENSITIVE_KEY_SUFFIXES = (
+    "apikey", "accesstoken", "authtoken", "clientsecret", "secretkey",
+    "secretaccesskey", "sessiontoken", "password", "passwd", "privatekey", "hftoken",
 )
 _FORBIDDEN_TERMS = re.compile(
     r"\b(?:A?GPL(?:v?[- ]?\d+(?:\.\d+)?)?|LGPL(?:v?[- ]?\d+(?:\.\d+)?)?|MPL(?:-\d+(?:\.\d+)?)?|"
@@ -102,15 +133,28 @@ def _scan_strings(value: Any) -> None:
         nodes += 1
         require(nodes <= 100_000, "record_too_complex")
         if isinstance(item, dict):
-            stack.extend(item.keys())
-            stack.extend(item.values())
+            for key, child in item.items():
+                if isinstance(key, str):
+                    normalized_key = "".join(
+                        ch for ch in unicodedata.normalize("NFKC", key).casefold()
+                        if ch.isascii() and ch.isalnum()
+                    )
+                    if (
+                        normalized_key in _SENSITIVE_KEYS
+                        or normalized_key.endswith(_SENSITIVE_KEY_SUFFIXES)
+                    ) and child not in (None, "", False):
+                        raise PackError("secret_pattern")
+                stack.append(key)
+                stack.append(child)
         elif isinstance(item, list):
             stack.extend(item)
         elif isinstance(item, str):
-            require(not _EMAIL.search(item), "contact_identifier")
+            text = unicodedata.normalize("NFKC", item)
             for pattern in _SECRET_PATTERNS:
-                require(not pattern.search(item), "secret_pattern")
-            require(not _FORBIDDEN_TERMS.search(item), "restricted_terms")
+                require(not pattern.search(text), "secret_pattern")
+            require(not _EMAIL.search(text), "contact_identifier")
+            require(not _PRIVATE_PATH_RE.search(text), "private_path")
+            require(not _FORBIDDEN_TERMS.search(text), "restricted_terms")
         elif isinstance(item, float):
             require(math.isfinite(item), "nonfinite_json_number")
 
@@ -200,12 +244,52 @@ def _iter_lines(path: Path):
                 yield raw
 
 
+def _is_link_or_reparse(path: Path) -> bool:
+    if path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction()):
+        return True
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return stat.S_ISLNK(st.st_mode) or bool(
+        getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def _preflight_path_chain(path: Path, *, reason: str) -> Path:
+    """Reject traversal, weight suffixes, symlinks, and Windows junctions before resolve()."""
+    require(".." not in path.parts, reason)
+    require(not any(s.lower() in FORBIDDEN_WEIGHT_SUFFIXES for s in path.suffixes), reason)
+    abs_path = path.absolute()
+    for cur in (abs_path, *abs_path.parents):
+        require(not _is_link_or_reparse(cur), reason)
+    return abs_path
+
+
 def _preflight_inputs(inputs: list[str]) -> list[Path]:
     paths: list[Path] = []
     for name in inputs:
         p = Path(name)
-        require(p.suffix.lower() == ".jsonl" and not p.is_symlink() and p.is_file(), "input_must_be_regular_jsonl")
-        paths.append(p.resolve())
+        abs_p = _preflight_path_chain(p, reason="input_must_be_regular_jsonl")
+        require(abs_p.suffix.lower() == ".jsonl", "input_must_be_regular_jsonl")
+        try:
+            st = os.lstat(abs_p)
+        except OSError:
+            raise PackError("input_must_be_regular_jsonl") from None
+        require(
+            stat.S_ISREG(st.st_mode)
+            and not stat.S_ISLNK(st.st_mode)
+            and not bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT),
+            "input_must_be_regular_jsonl",
+        )
+        resolved = abs_p.resolve()
+        require(
+            not any(s.lower() in FORBIDDEN_WEIGHT_SUFFIXES for s in resolved.suffixes),
+            "input_must_be_regular_jsonl",
+        )
+        paths.append(resolved)
     require(len(set(paths)) == len(paths), "duplicate_input")
     return paths
 
@@ -252,11 +336,20 @@ def run_packer(*, expert: str, families: tuple[str, ...], validator: Callable[[d
     try:
         inputs = _preflight_inputs(args.input)
         require(args.dry_run or bool(args.output_dir), "output_dir_required")
-        output = Path(args.output_dir).resolve() if args.output_dir else None
+        output: Path | None = None
+        if args.output_dir:
+            abs_out = _preflight_path_chain(Path(args.output_dir), reason="unsafe_output_path")
+            output = abs_out.resolve()
+            require(
+                not any(s.lower() in FORBIDDEN_WEIGHT_SUFFIXES for s in output.suffixes),
+                "unsafe_output_path",
+            )
         if output is not None and not args.dry_run:
-            require(not output.exists(), "output_dir_exists")
+            require(not output.exists() and not _is_link_or_reparse(output), "output_dir_exists")
             require(output not in inputs, "output_is_input")
             output.parent.mkdir(parents=True, exist_ok=True)
+            for cur in (output.parent, *output.parent.parents):
+                require(not _is_link_or_reparse(cur), "unsafe_output_path")
             stage = output.parent / f".{output.name}.stage-{uuid4().hex}"
             stage.mkdir()
         seen = 0

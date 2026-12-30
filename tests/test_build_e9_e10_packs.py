@@ -512,3 +512,22 @@ def test_all_rejected_build_discards_staged_files(scratch):
     assert result.returncode != 0
     assert not output.exists()
     assert not list(scratch.glob(".pack-*"))
+
+
+def test_package_import_and_direct_callable_entrypoints(scratch, capsys):
+    from tools.corpus import build_e9_devops_packs as e9_pkg
+    from tools.corpus import build_e10_gamedev_shaders_packs as e10_pkg
+
+    assert e10_pkg.shader_language("core/sky.hlsl.vert") == "HLSL"
+    assert e10_pkg.shader_language("src/tint/sample.wgsl") == "WGSL"
+    assert e10_pkg.shader_language("docs/guide.md") is None
+
+    e9_recipe, _ = recipe_for(scratch, "E9")
+    assert e9_pkg.main(["--recipe", str(e9_recipe), "--dry-run"]) == 0
+    e9_plan = json.loads(capsys.readouterr().out.strip())
+    assert e9_plan["expert"] == "E9" and e9_plan["dry_run"] is True
+
+    e10_recipe, _ = recipe_for(scratch, "E10")
+    assert e10_pkg.main(["--recipe", str(e10_recipe), "--dry-run"]) == 0
+    e10_plan = json.loads(capsys.readouterr().out.strip())
+    assert e10_plan["expert"] == "E10" and e10_plan["dry_run"] is True

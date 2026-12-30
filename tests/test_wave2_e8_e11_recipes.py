@@ -313,3 +313,48 @@ def test_rustsec_embedded_cc_by_cannot_be_mislabeled_cc0(tmp_path: Path) -> None
     )
     kinds = {f["type"] for f in recipes.validate_corpus_jsonl(corpus, recipe_path, eval_reference)}
     assert any("license" in kind for kind in kinds)
+
+
+def test_root_only_include_globs_reject_unapproved_subdirectories(tmp_path: Path) -> None:
+    output = _generate(tmp_path)
+    recipe_path = output / "e9_recipe_node1.json"
+    recipe = json.loads(recipe_path.read_text(encoding="utf-8"), parse_float=Decimal)
+    source = next(
+        s
+        for s in recipe["sources"]
+        if s["id"] == "terraform-google-modules/terraform-google-kubernetes-engine"
+    )
+    source["revision"] = "a" * 40
+    source["license_sha256"] = "b" * 64
+    recipe_path.write_text(recipes._dumps(recipe) + "\n", encoding="utf-8")
+    eval_reference = tmp_path / "heldout.jsonl"
+    eval_reference.write_text(
+        json.dumps({"text": "unrelated sample words one two three four five six seven eight nine ten"})
+        + "\n",
+        encoding="utf-8",
+    )
+    corpus = tmp_path / "candidate.jsonl"
+
+    def make_row(source_path: str, idx: int) -> dict[str, object]:
+        return {
+            "text": f"variable \"cluster_name_{idx}\" {{ type = string }}",
+            "source_id": source["id"],
+            "source_path": source_path,
+            "source_revision": source["revision"],
+            "license": "Apache-2.0",
+            "attribution": "Terraform Google GKE module contributors",
+            "file_license_evidence": {
+                "license": "Apache-2.0",
+                "license_sha256": source["license_sha256"],
+                "reviewed": True,
+            },
+        }
+
+    for idx, allowed_path in enumerate(("main.tf", "README.md", "modules/private-cluster/main.tf")):
+        corpus.write_text(json.dumps(make_row(allowed_path, idx)) + "\n", encoding="utf-8")
+        assert recipes.validate_corpus_jsonl(corpus, recipe_path, eval_reference) == []
+
+    for idx, disallowed_path in enumerate(("unapproved_subdir/secret.tf", "unapproved_subdir/README.md")):
+        corpus.write_text(json.dumps(make_row(disallowed_path, idx + 10)) + "\n", encoding="utf-8")
+        kinds = {f["type"] for f in recipes.validate_corpus_jsonl(corpus, recipe_path, eval_reference)}
+        assert "source_path_not_allowed" in kinds

@@ -141,7 +141,10 @@ def _loads(text: str) -> Any:
 
 
 def _no_symlink(path: Path) -> bool:
-    return not any(p.is_symlink() for p in (path, *path.parents))
+    return not any(
+        p.is_symlink() or (hasattr(p, "is_junction") and p.is_junction())
+        for p in (path, *path.parents)
+    )
 
 
 def _read_text(path: Path, max_bytes: int) -> str:
@@ -614,7 +617,13 @@ def validate_corpus_jsonl(path: Path, recipe_path: Path, eval_reference: Path) -
                 source_path = row["source_path"]
                 if not _safe_source_path(source_path):
                     add("unsafe_source_path", number)
-                elif not any(fnmatch.fnmatchcase(source_path, pattern) for pattern in source["include_globs"]) or any(fnmatch.fnmatchcase(source_path, pattern) or fnmatch.fnmatchcase("x/" + source_path, pattern) for pattern in source.get("exclude_globs", [])):
+                elif not any(
+                    fnmatch.fnmatchcase(source_path, pattern) and ("/" in pattern or "/" not in source_path)
+                    for pattern in source["include_globs"]
+                ) or any(
+                    fnmatch.fnmatchcase(source_path, pattern) or fnmatch.fnmatchcase("x/" + source_path, pattern)
+                    for pattern in source.get("exclude_globs", [])
+                ):
                     add("source_path_not_allowed", number)
                 normalized = " ".join(_words(text)).encode("utf-8")
                 digest = hashlib.sha256(normalized).digest()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from fractions import Fraction
 import hashlib
 import json
 import math
@@ -65,7 +66,13 @@ def _json_equal(left: object, right: object) -> bool:
     return left == right
 
 
-def _check_subschema_stdlib(node: object, depth: int = 0) -> None:
+def _check_subschema_stdlib(
+    node: object,
+    depth: int = 0,
+    *,
+    root_schema: dict | None = None,
+    seen_refs: frozenset[str] = frozenset(),
+) -> None:
     """Fail-closed Draft 2020-12 safe-profile meta-validator when optional jsonschema is absent."""
     if depth > 64:
         raise PackError("schema_too_complex")
@@ -73,10 +80,17 @@ def _check_subschema_stdlib(node: object, depth: int = 0) -> None:
         return
     if not isinstance(node, dict):
         raise PackError("invalid_schema")
+    if root_schema is None:
+        root_schema = node
     unknown = set(node.keys()) - _STDLIB_SCHEMA_KEYS
     if unknown:
         raise PackError("jsonschema_dependency_required")
-    for key in ("$schema", "$id", "title", "description", "$comment"):
+    if "$id" in node:
+        if not isinstance(node["$id"], str):
+            raise PackError("invalid_schema")
+        if depth > 0:
+            raise PackError("jsonschema_dependency_required")
+    for key in ("$schema", "title", "description", "$comment"):
         if key in node and not isinstance(node[key], str):
             raise PackError("invalid_schema")
     for key in ("readOnly", "writeOnly", "deprecated", "uniqueItems"):
@@ -90,11 +104,27 @@ def _check_subschema_stdlib(node: object, depth: int = 0) -> None:
             if not isinstance(mapping, dict) or not all(isinstance(k, str) for k in mapping):
                 raise PackError("invalid_schema")
             for sub in mapping.values():
-                _check_subschema_stdlib(sub, depth + 1)
+                _check_subschema_stdlib(
+                    sub, depth + 1, root_schema=root_schema, seen_refs=seen_refs
+                )
     if "$ref" in node:
         ref = node["$ref"]
         if not isinstance(ref, str) or not ref.startswith("#/"):
             raise PackError("remote_or_recursive_schema_ref")
+        if ref not in seen_refs:
+            try:
+                target = _resolve_local_pointer(root_schema, ref)
+            except PackError:
+                # Defer unresolvable pointer failure to instance validation so the
+                # rejection code ("schema_validation_failed") matches jsonschema.
+                target = None
+            if target is not None:
+                _check_subschema_stdlib(
+                    target,
+                    depth + 1,
+                    root_schema=root_schema,
+                    seen_refs=seen_refs | {ref},
+                )
     if "type" in node:
         t = node["type"]
         if isinstance(t, str):
@@ -112,10 +142,14 @@ def _check_subschema_stdlib(node: object, depth: int = 0) -> None:
             if not isinstance(seq, list) or not seq:
                 raise PackError("invalid_schema")
             for sub in seq:
-                _check_subschema_stdlib(sub, depth + 1)
+                _check_subschema_stdlib(
+                    sub, depth + 1, root_schema=root_schema, seen_refs=seen_refs
+                )
     for key in ("not", "if", "then", "else", "additionalProperties", "propertyNames", "items", "contains"):
         if key in node:
-            _check_subschema_stdlib(node[key], depth + 1)
+            _check_subschema_stdlib(
+                node[key], depth + 1, root_schema=root_schema, seen_refs=seen_refs
+            )
     if "required" in node:
         req = node["required"]
         if not isinstance(req, list) or not all(isinstance(x, str) for x in req) or len(set(req)) != len(req):
@@ -177,7 +211,13 @@ def _matches_type(instance: object, expected: str) -> bool:
     return False
 
 
-def _eval_subschema_stdlib(root_schema: dict, node: object, instance: object, depth: int = 0) -> bool:
+def _eval_subschema_stdlib(
+    root_schema: dict,
+    node: object,
+    instance: object,
+    depth: int = 0,
+    active_refs: frozenset[tuple[str, int]] = frozenset(),
+) -> bool:
     if depth > 64:
         raise PackError("schema_validation_failed")
     if isinstance(node, bool):
@@ -185,8 +225,17 @@ def _eval_subschema_stdlib(root_schema: dict, node: object, instance: object, de
     if not isinstance(node, dict):
         raise PackError("schema_validation_failed")
     if "$ref" in node:
-        target = _resolve_local_pointer(root_schema, node["$ref"])
-        if not _eval_subschema_stdlib(root_schema, target, instance, depth + 1):
+        ref = node["$ref"]
+        ref_key = (ref, id(instance))
+        if ref_key in active_refs:
+            raise PackError("schema_validation_failed")
+        target = _resolve_local_pointer(root_schema, ref)
+        _check_subschema_stdlib(
+            target, depth + 1, root_schema=root_schema, seen_refs=frozenset({ref})
+        )
+        if not _eval_subschema_stdlib(
+            root_schema, target, instance, depth + 1, active_refs | {ref_key}
+        ):
             return False
     if "type" in node:
         t = node["type"]
@@ -197,19 +246,19 @@ def _eval_subschema_stdlib(root_schema: dict, node: object, instance: object, de
         return False
     if "enum" in node and not any(_json_equal(instance, candidate) for candidate in node["enum"]):
         return False
-    if "allOf" in node and not all(_eval_subschema_stdlib(root_schema, sub, instance, depth + 1) for sub in node["allOf"]):
+    if "allOf" in node and not all(_eval_subschema_stdlib(root_schema, sub, instance, depth + 1, active_refs) for sub in node["allOf"]):
         return False
-    if "anyOf" in node and not any(_eval_subschema_stdlib(root_schema, sub, instance, depth + 1) for sub in node["anyOf"]):
+    if "anyOf" in node and not any(_eval_subschema_stdlib(root_schema, sub, instance, depth + 1, active_refs) for sub in node["anyOf"]):
         return False
-    if "oneOf" in node and sum(1 for sub in node["oneOf"] if _eval_subschema_stdlib(root_schema, sub, instance, depth + 1)) != 1:
+    if "oneOf" in node and sum(1 for sub in node["oneOf"] if _eval_subschema_stdlib(root_schema, sub, instance, depth + 1, active_refs)) != 1:
         return False
-    if "not" in node and _eval_subschema_stdlib(root_schema, node["not"], instance, depth + 1):
+    if "not" in node and _eval_subschema_stdlib(root_schema, node["not"], instance, depth + 1, active_refs):
         return False
     if "if" in node:
-        cond = _eval_subschema_stdlib(root_schema, node["if"], instance, depth + 1)
-        if cond and "then" in node and not _eval_subschema_stdlib(root_schema, node["then"], instance, depth + 1):
+        cond = _eval_subschema_stdlib(root_schema, node["if"], instance, depth + 1, active_refs)
+        if cond and "then" in node and not _eval_subschema_stdlib(root_schema, node["then"], instance, depth + 1, active_refs):
             return False
-        if not cond and "else" in node and not _eval_subschema_stdlib(root_schema, node["else"], instance, depth + 1):
+        if not cond and "else" in node and not _eval_subschema_stdlib(root_schema, node["else"], instance, depth + 1, active_refs):
             return False
     if isinstance(instance, dict):
         if "minProperties" in node and len(instance) < node["minProperties"]:
@@ -276,9 +325,13 @@ def _eval_subschema_stdlib(root_schema: dict, node: object, instance: object, de
         if "exclusiveMaximum" in node and instance >= node["exclusiveMaximum"]:
             return False
         if "multipleOf" in node:
-            quotient = instance / node["multipleOf"]
-            if not math.isclose(quotient, round(quotient), rel_tol=0.0, abs_tol=1e-12):
-                return False
+            try:
+                denom = Fraction(str(node["multipleOf"]))
+                numer = Fraction(str(instance))
+                if denom <= 0 or numer % denom != 0:
+                    return False
+            except (ValueError, ZeroDivisionError, OverflowError):
+                raise PackError("schema_validation_failed") from None
     return True
 
 

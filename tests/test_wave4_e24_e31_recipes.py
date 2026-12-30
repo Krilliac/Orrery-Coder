@@ -1,8 +1,9 @@
 """Offline Wave-4 contracts and adversarial preflight tests.
 
-The numeric format, framing and manifest layout follow Wave-31 Lane03 and the
-user's exact six-decimal contract. Records here are synthetic validator fixtures,
-not training data, source samples, rights evidence, or corpus readiness claims.
+The numeric format, framing and manifest layout follow the Wave-2 E12-E15
+builder contract and exact six-decimal apportionment. Records here are synthetic
+validator fixtures, not training data, source samples, rights evidence, or
+corpus readiness claims.
 """
 import os
 

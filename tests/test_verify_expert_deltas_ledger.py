@@ -395,3 +395,42 @@ def test_duplicate_locations_and_out_of_range_inventory(tiny, capsys, tmp_path):
     flat.rename(tmp_path / "expert_32.safetensors")
     code, report = invoke(tiny, capsys, tmp_path, experts=None)
     assert code == 1 and "expert_32" in report["errors"][0]
+
+
+def test_dangling_symlink_sidecar_fails_closed_and_base_dir_is_sanitized(
+    tiny, capsys, tmp_path, monkeypatch
+):
+    path, _ = write_package(tmp_path, receipt=None, flat=True)
+    ledger_out = tmp_path / "verified.json"
+    sidecar = path.with_suffix(".sha256")
+    raw_bytes = path.read_bytes()
+    sidecar.write_text(f"{hashlib.sha256(raw_bytes).hexdigest()}  {path.name}\n", encoding="ascii")
+    assert tiny.main([str(tmp_path), "--experts", "0", "--out", str(ledger_out)]) == 0
+    sidecar.unlink()
+
+    code, report = invoke(tiny, capsys, tmp_path, "--ledger", ledger_out)
+    assert code == 0
+    base = write_base(tmp_path, [0] * 60)
+    code, base_report = invoke(tiny, capsys, tmp_path, "--ledger", ledger_out, "--base-dir", base)
+    assert code == 0 and base_report["base_dir"] == base.name
+
+    dangling_target = tmp_path / "nonexistent_target.sha256"
+    symlink_created = True
+    try:
+        os.symlink(dangling_target, sidecar)
+    except OSError:
+        symlink_created = False
+
+    if symlink_created:
+        bad_report = rejected(tiny, capsys, tmp_path, "--ledger", ledger_out)
+        assert "expected regular file: expert_0.sha256" in bad_report["experts"][0]["errors"][0]
+        sidecar.unlink()
+    else:
+        orig_is_symlink = Path.is_symlink
+        monkeypatch.setattr(
+            Path,
+            "is_symlink",
+            lambda self: self == sidecar or orig_is_symlink(self),
+        )
+        bad_report = rejected(tiny, capsys, tmp_path, "--ledger", ledger_out)
+        assert "expected regular file: expert_0.sha256" in bad_report["experts"][0]["errors"][0]
