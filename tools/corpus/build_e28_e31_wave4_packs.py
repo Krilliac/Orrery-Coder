@@ -37,6 +37,9 @@ LANE = Path(__file__).resolve().parent
 WAVE4_CONFIGS_DIR = LANE / "configs" / "wave4_e24_e31"
 DEFAULT_BUILDERS_DIR = WAVE4_CONFIGS_DIR / "builders"
 MAX_LINE = 2 * 1024 * 1024
+# Keep the same JSON nesting bound as orrery.cplm_turnkey, before recursive decoding.
+MAX_JSON_DEPTH = 256
+_JSON_STRUCTURE = re.compile(r'["\\{}\[\]]')
 TOKENIZER_SHA256 = "4fd99c5408976bba5de83b7ad31ea21c2fecdf97e0e82b9916ebf497899166ba"
 SHARD_TOKENS = 64_000_000
 FORBIDDEN_WEIGHT_SUFFIXES = frozenset({
@@ -289,11 +292,38 @@ def invalid_number(_):
     raise Rejected("invalid_number")
 
 
+def _check_json_depth(text):
+    """Apply a portable container-depth limit without counting string content."""
+    depth = 0
+    in_string = False
+    escaped_at = -1
+    # Skip nonstructural runs (which include most document text) in the regex engine.
+    for match in _JSON_STRUCTURE.finditer(text):
+        ch = match.group()
+        if in_string:
+            if match.start() == escaped_at:
+                continue
+            if ch == "\\":
+                escaped_at = match.start() + 1
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "[{":
+            depth += 1
+            require(depth <= MAX_JSON_DEPTH, "invalid_json")
+        elif ch in "]}":
+            depth -= 1
+            require(depth >= 0, "invalid_json")
+
+
 def parse(raw):
     try:
+        text = raw.decode("utf-8")
+        _check_json_depth(text)
         # The record schema has no floating-point fields. Reject exponent overflow too.
         return json.loads(
-            raw.decode("utf-8"),
+            text,
             object_pairs_hook=unique_keys,
             parse_float=invalid_number,
             parse_constant=invalid_number,

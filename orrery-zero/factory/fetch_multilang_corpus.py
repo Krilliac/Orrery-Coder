@@ -161,7 +161,7 @@ class DiskLowError(Exception):
 
 
 class SchemaError(Exception):
-    """Parquet columns do not match what the adapter needs."""
+    """Invalid Parquet data, or columns/values the adapter cannot consume."""
 
 
 class UnrecordedOutputError(RuntimeError):
@@ -1005,6 +1005,7 @@ def process_shard(adapter: Adapter, parquet_path: Path, unit_lang: Optional[str]
     ``State.commit`` can skip a chunk an antivirus removed, correct the totals and record only the
     digests of committed chunks.
     """
+    from pyarrow import ArrowInvalid
     import pyarrow.parquet as pq
 
     revision = _revision(adapter)  # fail before touching the staging dir
@@ -1116,6 +1117,11 @@ def process_shard(adapter: Adapter, parquet_path: Path, unit_lang: Optional[str]
                     f"passed both language mapping and the license filter (drop counters: {dict(counters)}); "
                     "the source schema or value formats are probably not what this adapter assumes, or the "
                     "whole shard is outside the allowed licenses (resume would pick the same shard again)")
+    except ArrowInvalid:
+        # Untrusted Parquet can fail at open, metadata decoding or during a batch.
+        # Treat it as a schema error before State.commit, without exposing raw
+        # reader diagnostics (which can contain source data).
+        raise SchemaError(f"shard {parquet_path.name}: invalid Parquet data") from None
     finally:
         for fh in handles.values():
             fh.flush()

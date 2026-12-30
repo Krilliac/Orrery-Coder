@@ -518,6 +518,27 @@ def test_malformed_rows_drained_and_reasons_are_private(scratch, capsys):
     assert "fixture@example" not in json.dumps(info)
 
 
+@pytest.mark.parametrize("opener,closer", [(b"[", b"]"), (b'{"k":', b"}")])
+def test_json_depth_limit_is_explicit_and_platform_independent(opener, closer, monkeypatch):
+    # An array or object at the permitted boundary parses on both platforms.
+    depth = 256  # The repository's explicit JSON admission limit.
+    assert p.MAX_JSON_DEPTH == depth
+    at_limit = opener * depth + b"null" + closer * depth
+    assert p.parse(at_limit) is not None
+
+    # Reject before recursive JSON decoding, regardless of the host parser's stack limit.
+    with monkeypatch.context() as patch:
+        patch.setattr(p.json, "loads", lambda *a, **kw: pytest.fail("depth guard ran after JSON decoding"))
+        with pytest.raises(p.Rejected, match="^invalid_json$"):
+            p.parse(opener + at_limit + closer)
+
+
+def test_json_depth_guard_ignores_brackets_and_escaped_quotes_inside_strings():
+    text = '"' + '[' * 5000 + '}' * 5000 + '\\' + '"' + '{' * 5000 + '\\' * 2
+    row_with_literal = {"text": text, "checks": {"valid": True}, "tail": [1, 2]}
+    assert p.parse(p.canonical(row_with_literal)) == row_with_literal
+
+
 def test_cross_input_dedup_group_split_and_expert_filter(scratch, capsys):
     original = dict(row(HISTORY), text="Explain how history works in this fixture.")
     another = dict(row("e29_tutoring"), text="  " + original["text"].upper().replace(" ", "  "))
