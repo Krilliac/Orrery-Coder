@@ -1,0 +1,30 @@
+[
+  {
+    "name": "e21_pytest_dev_pytest_clean",
+    "manifest": "/bucket/moe-32x1-v1/data/e21_pytest_dev_pytest_clean/manifest.json",
+    "weight": 0.300000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e21_google_googletest_clean",
+    "manifest": "/bucket/moe-32x1-v1/data/e21_google_googletest_clean/manifest.json",
+    "weight": 0.250000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e21_google_oss_fuzz_clean",
+    "manifest": "/bucket/moe-32x1-v1/data/e21_google_oss_fuzz_clean/manifest.json",
+    "weight": 0.250000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e21_leanovate_gopter_clean",
+    "manifest": "/bucket/moe-32x1-v1/data/e21_leanovate_gopter_clean/manifest.json",
+    "weight": 0.200000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  }
+]

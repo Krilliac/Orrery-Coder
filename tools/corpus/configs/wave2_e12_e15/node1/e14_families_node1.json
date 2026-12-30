@@ -1,0 +1,37 @@
+[
+  {
+    "name": "e14_fiction",
+    "manifest": "/data/orrery/moe-16x1/e14_packs/e14_fiction/manifest.json",
+    "weight": 0.280000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e14_dialogue",
+    "manifest": "/data/orrery/moe-16x1/e14_packs/e14_dialogue/manifest.json",
+    "weight": 0.220000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e14_worldbuilding",
+    "manifest": "/data/orrery/moe-16x1/e14_packs/e14_worldbuilding/manifest.json",
+    "weight": 0.170000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e14_style_tone",
+    "manifest": "/data/orrery/moe-16x1/e14_packs/e14_style_tone/manifest.json",
+    "weight": 0.170000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": "lossmask"
+  },
+  {
+    "name": "e14_conversational_prose",
+    "manifest": "/data/orrery/moe-16x1/e14_packs/e14_conversational_prose/manifest.json",
+    "weight": 0.160000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": ""
+  }
+]

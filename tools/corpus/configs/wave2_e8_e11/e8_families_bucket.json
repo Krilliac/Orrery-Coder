@@ -1,0 +1,37 @@
+[
+  {
+    "name": "e8_pyca_cryptography_clean",
+    "manifest": "/bucket/moe-16x1-v1/data/e8_pyca_cryptography_clean/manifest.json",
+    "weight": 0.300000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e8_openssl_openssl_clean",
+    "manifest": "/bucket/moe-16x1-v1/data/e8_openssl_openssl_clean/manifest.json",
+    "weight": 0.200000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e8_ossf_scorecard_clean",
+    "manifest": "/bucket/moe-16x1-v1/data/e8_ossf_scorecard_clean/manifest.json",
+    "weight": 0.200000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e8_google_oss_fuzz_clean",
+    "manifest": "/bucket/moe-16x1-v1/data/e8_google_oss_fuzz_clean/manifest.json",
+    "weight": 0.150000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e8_rustsec_advisory_db_clean",
+    "manifest": "/bucket/moe-16x1-v1/data/e8_rustsec_advisory_db_clean/manifest.json",
+    "weight": 0.150000,
+    "fim_rate": 0.000000,
+    "loss_mask_sidecar": ""
+  }
+]

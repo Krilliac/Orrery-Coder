@@ -1,0 +1,374 @@
+{
+  "schema_version": 1,
+  "expert": "E21",
+  "specialty": "Testing, QA & Debugging",
+  "profile": "bucket",
+  "storage_root": "/bucket/moe-32x1-v1",
+  "status": "recipe_ready_corpus_admission_blocked_until_pinned",
+  "topics": [
+    "unit tests",
+    "property testing",
+    "fuzz tests",
+    "crash triage",
+    "sanitizers",
+    "profiling"
+  ],
+  "coverage_limits": [
+    "OSS-Fuzz supplies defensive fuzzing/sanitizer workflows; vulnerability payloads and exploit directories are excluded.",
+    "Gopter supplies a dedicated property-testing implementation; profiler implementations remain outside the initial source selection."
+  ],
+  "sources": [
+    {
+      "id": "pytest-dev/pytest",
+      "url": "https://github.com/pytest-dev/pytest",
+      "revision": null,
+      "admission_status": "blocked_until_revision_pinned",
+      "license": "MIT",
+      "license_url": "https://github.com/pytest-dev/pytest/blob/main/LICENSE",
+      "license_evidence_status": "project_license_observed_file_license_review_required",
+      "license_sha256": null,
+      "include_globs": [
+        "src/**",
+        "doc/en/**"
+      ],
+      "exclude_globs": [
+        "**/vendor/**",
+        "**/third_party/**",
+        "**/thirdparty/**",
+        "**/external/**",
+        "**/generated/**",
+        "**/assets/**",
+        "**/weights/**",
+        "**/checkpoints/**",
+        "**/datasets/**",
+        "**/testdata/**",
+        "**/fixtures/**",
+        "**/benchmarks/**",
+        "**/HumanEval/**",
+        "**/MBPP/**",
+        "**/cryptanalysis/**",
+        "**/attacks/**",
+        "**/exploits/**"
+      ],
+      "file_license_required": true,
+      "attribution_required": true,
+      "preserve_license_and_notice": true
+    },
+    {
+      "id": "google/googletest",
+      "url": "https://github.com/google/googletest",
+      "revision": null,
+      "admission_status": "blocked_until_revision_pinned",
+      "license": "BSD-3-Clause",
+      "license_url": "https://github.com/google/googletest/blob/main/LICENSE",
+      "license_evidence_status": "project_license_observed_file_license_review_required",
+      "license_sha256": null,
+      "include_globs": [
+        "googletest/include/**",
+        "googletest/src/**",
+        "googlemock/include/**",
+        "googlemock/src/**",
+        "docs/**"
+      ],
+      "exclude_globs": [
+        "**/vendor/**",
+        "**/third_party/**",
+        "**/thirdparty/**",
+        "**/external/**",
+        "**/generated/**",
+        "**/assets/**",
+        "**/weights/**",
+        "**/checkpoints/**",
+        "**/datasets/**",
+        "**/testdata/**",
+        "**/fixtures/**",
+        "**/benchmarks/**",
+        "**/HumanEval/**",
+        "**/MBPP/**",
+        "**/cryptanalysis/**",
+        "**/attacks/**",
+        "**/exploits/**"
+      ],
+      "file_license_required": true,
+      "attribution_required": true,
+      "preserve_license_and_notice": true
+    },
+    {
+      "id": "google/oss-fuzz",
+      "url": "https://github.com/google/oss-fuzz",
+      "revision": null,
+      "admission_status": "blocked_until_revision_pinned",
+      "license": "Apache-2.0",
+      "license_url": "https://github.com/google/oss-fuzz/blob/master/LICENSE",
+      "license_evidence_status": "project_license_observed_file_license_review_required",
+      "license_sha256": null,
+      "include_globs": [
+        "docs/**",
+        "infra/**"
+      ],
+      "exclude_globs": [
+        "**/vendor/**",
+        "**/third_party/**",
+        "**/thirdparty/**",
+        "**/external/**",
+        "**/generated/**",
+        "**/assets/**",
+        "**/weights/**",
+        "**/checkpoints/**",
+        "**/datasets/**",
+        "**/testdata/**",
+        "**/fixtures/**",
+        "**/benchmarks/**",
+        "**/HumanEval/**",
+        "**/MBPP/**",
+        "**/cryptanalysis/**",
+        "**/attacks/**",
+        "**/exploits/**"
+      ],
+      "file_license_required": true,
+      "attribution_required": true,
+      "preserve_license_and_notice": true
+    },
+    {
+      "id": "leanovate/gopter",
+      "url": "https://github.com/leanovate/gopter",
+      "revision": null,
+      "admission_status": "blocked_until_revision_pinned",
+      "license": "MIT",
+      "license_url": "https://github.com/leanovate/gopter/blob/master/LICENSE",
+      "license_evidence_status": "project_license_observed_file_license_review_required",
+      "license_sha256": null,
+      "include_globs": [
+        "*.go",
+        "gen/**",
+        "prop/**"
+      ],
+      "exclude_globs": [
+        "**/vendor/**",
+        "**/third_party/**",
+        "**/thirdparty/**",
+        "**/external/**",
+        "**/generated/**",
+        "**/assets/**",
+        "**/weights/**",
+        "**/checkpoints/**",
+        "**/datasets/**",
+        "**/testdata/**",
+        "**/fixtures/**",
+        "**/benchmarks/**",
+        "**/HumanEval/**",
+        "**/MBPP/**",
+        "**/cryptanalysis/**",
+        "**/attacks/**",
+        "**/exploits/**",
+        "*_test.go",
+        "**/*_test.go"
+      ],
+      "file_license_required": true,
+      "attribution_required": true,
+      "preserve_license_and_notice": true
+    }
+  ],
+  "families": [
+    {
+      "name": "e21_pytest_dev_pytest_clean",
+      "source_ids": [
+        "pytest-dev/pytest"
+      ],
+      "weight": 0.300000,
+      "train_token_target": 300000000,
+      "manifest": "/bucket/moe-32x1-v1/data/e21_pytest_dev_pytest_clean/manifest.json"
+    },
+    {
+      "name": "e21_google_googletest_clean",
+      "source_ids": [
+        "google/googletest"
+      ],
+      "weight": 0.250000,
+      "train_token_target": 250000000,
+      "manifest": "/bucket/moe-32x1-v1/data/e21_google_googletest_clean/manifest.json"
+    },
+    {
+      "name": "e21_google_oss_fuzz_clean",
+      "source_ids": [
+        "google/oss-fuzz"
+      ],
+      "weight": 0.250000,
+      "train_token_target": 250000000,
+      "manifest": "/bucket/moe-32x1-v1/data/e21_google_oss_fuzz_clean/manifest.json"
+    },
+    {
+      "name": "e21_leanovate_gopter_clean",
+      "source_ids": [
+        "leanovate/gopter"
+      ],
+      "weight": 0.200000,
+      "train_token_target": 200000000,
+      "manifest": "/bucket/moe-32x1-v1/data/e21_leanovate_gopter_clean/manifest.json"
+    }
+  ],
+  "builder": {
+    "implementation_contract": "offline_text_jsonl_v1",
+    "cpu_only": true,
+    "environment": {
+      "CUDA_VISIBLE_DEVICES": "-1"
+    },
+    "fetch_sources": false,
+    "execute_source_code": false,
+    "allowed_text_extensions": [
+      ".md",
+      ".rst",
+      ".txt",
+      ".adoc",
+      ".py",
+      ".c",
+      ".cc",
+      ".cpp",
+      ".h",
+      ".hpp",
+      ".rs",
+      ".go",
+      ".sh",
+      ".yaml",
+      ".yml",
+      ".json",
+      ".toml",
+      ".tf",
+      ".hcl",
+      ".hlsl",
+      ".glsl",
+      ".wgsl",
+      ".vert",
+      ".frag",
+      ".comp",
+      ".cu",
+      ".cuh",
+      ".hip",
+      ".cmake",
+      ".cs",
+      ".usf",
+      ".ush",
+      ".java",
+      ".kt",
+      ".kts",
+      ".scala",
+      ".sbt",
+      ".groovy",
+      ".gradle",
+      ".xml",
+      ".properties",
+      ".proto",
+      ".csproj",
+      ".props",
+      ".targets",
+      ".sln",
+      ".ps1",
+      ".psm1",
+      ".psd1",
+      ".idl",
+      ".rc",
+      ".sql",
+      ".v",
+      ".sv",
+      ".vh",
+      ".svh",
+      ".vhd",
+      ".vhdl",
+      ".s",
+      ".asm",
+      ".ld",
+      ".dts",
+      ".dtsi",
+      ".conf",
+      ".cfg",
+      ".ini",
+      ".ipynb"
+    ],
+    "max_document_bytes": 1048576,
+    "encoding": "utf-8-strict",
+    "exclude_components": [
+      ".git",
+      "assets",
+      "build",
+      "checkpoints",
+      "datasets",
+      "dependencies",
+      "dist",
+      "extern",
+      "external",
+      "generated",
+      "models",
+      "node_modules",
+      "third-party",
+      "third_party",
+      "thirdparty",
+      "vendor",
+      "vendored",
+      "weights"
+    ],
+    "reject_unknown_file_license": true,
+    "preserve_license_and_notice": true,
+    "provenance_fields": [
+      "text",
+      "source_id",
+      "source_path",
+      "source_revision",
+      "license",
+      "attribution",
+      "file_license_evidence"
+    ],
+    "file_license_evidence_schema": {
+      "license": "same SPDX license as row",
+      "license_sha256": "same 64-hex SHA256 as pinned source license",
+      "reviewed": true
+    },
+    "document_framing": "file_sep + source_path + newline + text + eos",
+    "dedup": {
+      "exact": "sha256_normalized_text",
+      "near_duplicate": "required_external_minhash_before_tokenization",
+      "cross_expert_global_index": true
+    },
+    "split": {
+      "unit": "source_revision_repository",
+      "train_fraction": "0.990000",
+      "validation_fraction": "0.010000",
+      "seed": 3811
+    },
+    "decontamination": {
+      "required_eval_reference": true,
+      "normalized_word_ngram": 13,
+      "drop_entire_document": true
+    },
+    "tokenizer": {
+      "relative_dir": "../../tok32k_ml_v2",
+      "require_sha256_match": true
+    },
+    "manifest_gates": [
+      "complete=true",
+      "nonempty train_shards",
+      "positive train token count",
+      "tokenizer SHA256 match",
+      "document start token check",
+      "license/provenance check",
+      "eval decontamination",
+      "leak scan"
+    ],
+    "permitted_licenses": [
+      "Apache-2.0",
+      "BSD-2-Clause",
+      "BSD-3-Clause",
+      "CC-BY-4.0",
+      "CC0-1.0",
+      "ISC",
+      "MIT"
+    ],
+    "security_scope": "defensive auditing, secure implementation, established cryptographic API use and remediation",
+    "excluded_security_content": [
+      "cryptanalysis",
+      "cryptographic protection bypass",
+      "exploit payloads",
+      "credential dumps"
+    ],
+    "publication": "private_staging_only_separate_publication_review_required"
+  }
+}

@@ -1,0 +1,471 @@
+{
+  "schema": "orrery-wave2-corpus-recipe-v1",
+  "expert": "E15",
+  "specialization": "Strict Formatting & RAG Grounding",
+  "tier": "16x1B",
+  "wave": 2,
+  "sources": {
+    "arxiv": {
+      "dataset_id": "common-pile/arxiv_papers_filtered",
+      "revision": "033cf7f53f9b348deec868c1a5a48484f3ee9e52",
+      "file_glob": "arxiv-papers-*.json.gz",
+      "text_field": "text",
+      "path_field": null,
+      "license_field": "metadata.license",
+      "license_allowlist": [
+        "CC-BY-4.0",
+        "CC0-1.0"
+      ],
+      "group_by": "canonical work or edition group"
+    },
+    "commit": {
+      "dataset_id": "bigcode/commitpackft",
+      "revision": "fc56fe33c030c6daa414c2b112c932b8eed085e6",
+      "file_glob": "**/*.jsonl",
+      "text_field": "new_contents",
+      "path_field": "new_file",
+      "license_field": "license",
+      "license_allowlist": [
+        "Apache-2.0",
+        "BSD-2-Clause",
+        "BSD-3-Clause",
+        "ISC",
+        "MIT",
+        "CC0-1.0"
+      ],
+      "group_by": "upstream repository"
+    },
+    "doab": {
+      "dataset_id": "common-pile/doab_filtered",
+      "revision": "defb24ca72ef6aba6ce0228b669eec06dcfbffbc",
+      "file_glob": "doab-*.json.gz",
+      "text_field": "text",
+      "path_field": null,
+      "license_field": "metadata.license",
+      "license_allowlist": [
+        "CC-BY-4.0",
+        "CC0-1.0"
+      ],
+      "group_by": "canonical work or edition group"
+    },
+    "libretexts": {
+      "dataset_id": "common-pile/libretexts_filtered",
+      "revision": "70388bca52b4a93515e14b1d56618fd7944988fd",
+      "file_glob": "libretexts-*.json.gz",
+      "text_field": "text",
+      "path_field": null,
+      "license_field": "metadata.license",
+      "license_allowlist": [
+        "CC-BY-4.0",
+        "CC0-1.0"
+      ],
+      "group_by": "canonical work or edition group"
+    },
+    "pressbooks": {
+      "dataset_id": "common-pile/pressbooks_filtered",
+      "revision": "1a1d3b50d77f834370f8eb4c0d174668dd1676bb",
+      "file_glob": "pressbooks-*.json.gz",
+      "text_field": "text",
+      "path_field": null,
+      "license_field": "metadata.license",
+      "license_allowlist": [
+        "CC-BY-4.0",
+        "CC0-1.0"
+      ],
+      "group_by": "canonical work or edition group"
+    },
+    "stack": {
+      "dataset_id": "common-pile/stackv2_edu_filtered",
+      "revision": "c354dbe88469a1153e97c6a63ac50591849654de",
+      "file_glob": "stack-edu-*.json.gz",
+      "text_field": "text",
+      "path_field": "metadata.path",
+      "license_field": "metadata.license",
+      "license_allowlist": [
+        "Apache-2.0",
+        "BSD-2-Clause",
+        "BSD-3-Clause",
+        "ISC",
+        "MIT",
+        "CC0-1.0"
+      ],
+      "group_by": "upstream repository"
+    }
+  },
+  "admission": {
+    "input": "reviewed human document JSONL",
+    "default": "reject",
+    "license_scope": "underlying file or work including context, targets and excerpts",
+    "raw_license_aliases": {
+      "Creative Commons - Attribution - https://creativecommons.org/licenses/by/4.0/": "CC-BY-4.0"
+    },
+    "require_single_allowed_license": true,
+    "retain_attribution_and_notices": true,
+    "reject": [
+      "unknown or conflicting terms",
+      "copyleft",
+      "share-alike",
+      "NC",
+      "ND",
+      "no-training terms",
+      "synthetic",
+      "private traces",
+      "generated or vendor files"
+    ],
+    "review": "Require true for every named check. Keep evidence and original notices in a private ledger.",
+    "routing": "One family per source passage across the wave. Use match terms for recall then review.",
+    "dedup": "Exact normalized body SHA-256 and near-duplicate cluster before splitting and chunking",
+    "validation_split": "First 64 bits of SHA-256(group_id UTF-8) as big-endian integer modulo 100 equals 0",
+    "heldout": {
+      "suites": [
+        "apps",
+        "arc_challenge",
+        "arc_easy",
+        "bfcl",
+        "boolq",
+        "codecontests",
+        "cruxeval",
+        "ds1000",
+        "hellaswag",
+        "humaneval",
+        "humaneval_plus",
+        "intercode",
+        "lambada",
+        "livecodebench",
+        "mbpp",
+        "mbpp_plus",
+        "mcp_universe",
+        "multipl_e",
+        "nl2bash",
+        "nl2sh_alfa",
+        "piqa",
+        "shio",
+        "tau2",
+        "winogrande"
+      ],
+      "word_ngram": 13,
+      "exact_short": true,
+      "before_tokenization": true,
+      "blocked_hits": 0,
+      "proof": "DECONTAMINATION-PROOF.json"
+    }
+  },
+  "packing": {
+    "tokenizer": "tok32k_ml_v2",
+    "tokenizer_json_sha256": "4fd99c5408976bba5de83b7ad31ea21c2fecdf97e0e82b9916ebf497899166ba",
+    "dtype": "uint16",
+    "file_sep_token_id": 15,
+    "eos_token_id": 2,
+    "shard_tokens": 64000000,
+    "body": {
+      "code": "path + newline + text",
+      "text": "text",
+      "paired": "context (unsupervised) then original text (supervised)"
+    },
+    "token_count_includes_framing": true,
+    "truncate": false,
+    "adapter": "writer_input",
+    "retain_private": [
+      "source notices",
+      "review and split evidence",
+      "doc_meta parquet",
+      "proof"
+    ],
+    "staging_checks": [
+      "complete",
+      "verify_manifest",
+      "check_doc_start_present",
+      "sidecar_specs_from_manifest",
+      "decoded_shard_leak_scan"
+    ]
+  },
+  "families": [
+    {
+      "name": "e15_json_schema",
+      "weight_millionths": 200000,
+      "sources": [
+        "stack",
+        "commit"
+      ],
+      "kind": "json",
+      "selection": "Exact JSON example paired with its JSON Schema. Reject duplicate keys, extras and prose wrappers.",
+      "match_any_casefold": [
+        "json schema",
+        "$schema",
+        "application/json"
+      ],
+      "extensions": [],
+      "min_tokens": 64,
+      "max_tokens": 8192,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks",
+        "context",
+        "schema_sha256"
+      ],
+      "required_checks": [
+        "rights_and_training_terms",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_24_clean",
+        "dedup_and_split",
+        "authored_pair_same_rights",
+        "offline_json_schema_exact"
+      ],
+      "writer": "build_midtrain_shards",
+      "writer_family": null,
+      "manifest": "e15_json_schema/manifest.json",
+      "loader": {
+        "fim_rate": 0.0,
+        "loss_mask_sidecar": "lossmask"
+      }
+    },
+    {
+      "name": "e15_xml_schema",
+      "weight_millionths": 130000,
+      "sources": [
+        "stack",
+        "commit"
+      ],
+      "kind": "xml",
+      "selection": "Validate XML against the accompanying XSD offline. Disable DTD, entities and network resolution.",
+      "match_any_casefold": [
+        "xml schema",
+        "xmlns:",
+        "xs:schema",
+        "xsd:"
+      ],
+      "extensions": [],
+      "min_tokens": 64,
+      "max_tokens": 8192,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks",
+        "context",
+        "schema_sha256"
+      ],
+      "required_checks": [
+        "rights_and_training_terms",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_24_clean",
+        "dedup_and_split",
+        "authored_pair_same_rights",
+        "offline_xml_schema_exact"
+      ],
+      "writer": "build_midtrain_shards",
+      "writer_family": null,
+      "manifest": "e15_xml_schema/manifest.json",
+      "loader": {
+        "fim_rate": 0.0,
+        "loss_mask_sidecar": "lossmask"
+      }
+    },
+    {
+      "name": "e15_yaml_schema",
+      "weight_millionths": 120000,
+      "sources": [
+        "stack",
+        "commit"
+      ],
+      "kind": "yaml",
+      "selection": "One safe YAML document validated against its schema. Refuse duplicate keys, tags and aliases.",
+      "match_any_casefold": [
+        "yaml",
+        "openapi:",
+        "json schema",
+        "$schema"
+      ],
+      "extensions": [],
+      "min_tokens": 64,
+      "max_tokens": 8192,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks",
+        "context",
+        "schema_sha256"
+      ],
+      "required_checks": [
+        "rights_and_training_terms",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_24_clean",
+        "dedup_and_split",
+        "authored_pair_same_rights",
+        "offline_yaml_schema_exact"
+      ],
+      "writer": "build_midtrain_shards",
+      "writer_family": null,
+      "manifest": "e15_yaml_schema/manifest.json",
+      "loader": {
+        "fim_rate": 0.0,
+        "loss_mask_sidecar": "lossmask"
+      }
+    },
+    {
+      "name": "e15_long_context",
+      "weight_millionths": 300000,
+      "sources": [
+        "pressbooks",
+        "doab",
+        "libretexts",
+        "arxiv"
+      ],
+      "kind": "synthesis",
+      "selection": "Source sections followed by their original synthesis. Exclude answer copies from context.",
+      "match_any_casefold": [
+        "summary",
+        "conclusion",
+        "synthesis",
+        "discussion"
+      ],
+      "extensions": [],
+      "min_tokens": 8192,
+      "max_tokens": 16384,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks",
+        "context"
+      ],
+      "required_checks": [
+        "rights_and_training_terms",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_24_clean",
+        "dedup_and_split",
+        "authored_pair_same_rights",
+        "multi_section_grounding"
+      ],
+      "writer": "build_midtrain_shards",
+      "writer_family": null,
+      "manifest": "e15_long_context/manifest.json",
+      "loader": {
+        "fim_rate": 0.0,
+        "loss_mask_sidecar": "lossmask"
+      }
+    },
+    {
+      "name": "e15_citation_faithfulness",
+      "weight_millionths": 250000,
+      "sources": [
+        "pressbooks",
+        "doab",
+        "libretexts",
+        "arxiv"
+      ],
+      "kind": "citation",
+      "selection": "Retain authored numeric citations and source passages. Verify every claim against cited evidence.",
+      "match_any_casefold": [
+        "references",
+        "bibliography",
+        "[1]",
+        "cited"
+      ],
+      "extensions": [],
+      "min_tokens": 512,
+      "max_tokens": 16384,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks",
+        "context",
+        "evidence"
+      ],
+      "required_checks": [
+        "rights_and_training_terms",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_24_clean",
+        "dedup_and_split",
+        "authored_pair_same_rights",
+        "claim_entailment"
+      ],
+      "writer": "build_midtrain_shards",
+      "writer_family": null,
+      "manifest": "e15_citation_faithfulness/manifest.json",
+      "loader": {
+        "fim_rate": 0.0,
+        "loss_mask_sidecar": "lossmask"
+      }
+    }
+  ]
+}

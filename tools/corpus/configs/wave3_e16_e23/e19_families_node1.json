@@ -1,0 +1,23 @@
+[
+  {
+    "name": "e19_zephyrproject_rtos_zephyr_clean",
+    "manifest": "/srv/orrery/moe-32x1-v1/data/e19_zephyrproject_rtos_zephyr_clean/manifest.json",
+    "weight": 0.400000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e19_freertos_freertos_kernel_clean",
+    "manifest": "/srv/orrery/moe-32x1-v1/data/e19_freertos_freertos_kernel_clean/manifest.json",
+    "weight": 0.300000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e19_lowrisc_opentitan_clean",
+    "manifest": "/srv/orrery/moe-32x1-v1/data/e19_lowrisc_opentitan_clean/manifest.json",
+    "weight": 0.300000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  }
+]

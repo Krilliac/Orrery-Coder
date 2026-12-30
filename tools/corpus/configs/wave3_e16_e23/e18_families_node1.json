@@ -1,0 +1,23 @@
+[
+  {
+    "name": "e18_dotnet_runtime_clean",
+    "manifest": "/srv/orrery/moe-32x1-v1/data/e18_dotnet_runtime_clean/manifest.json",
+    "weight": 0.500000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e18_powershell_powershell_clean",
+    "manifest": "/srv/orrery/moe-32x1-v1/data/e18_powershell_powershell_clean/manifest.json",
+    "weight": 0.250000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e18_dotnet_msbuild_clean",
+    "manifest": "/srv/orrery/moe-32x1-v1/data/e18_dotnet_msbuild_clean/manifest.json",
+    "weight": 0.250000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  }
+]

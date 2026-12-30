@@ -1,0 +1,37 @@
+[
+  {
+    "name": "e15_json_schema",
+    "manifest": "/data/orrery/moe-16x1/e15_packs/e15_json_schema/manifest.json",
+    "weight": 0.200000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": "lossmask"
+  },
+  {
+    "name": "e15_xml_schema",
+    "manifest": "/data/orrery/moe-16x1/e15_packs/e15_xml_schema/manifest.json",
+    "weight": 0.130000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": "lossmask"
+  },
+  {
+    "name": "e15_yaml_schema",
+    "manifest": "/data/orrery/moe-16x1/e15_packs/e15_yaml_schema/manifest.json",
+    "weight": 0.120000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": "lossmask"
+  },
+  {
+    "name": "e15_long_context",
+    "manifest": "/data/orrery/moe-16x1/e15_packs/e15_long_context/manifest.json",
+    "weight": 0.300000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": "lossmask"
+  },
+  {
+    "name": "e15_citation_faithfulness",
+    "manifest": "/data/orrery/moe-16x1/e15_packs/e15_citation_faithfulness/manifest.json",
+    "weight": 0.250000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": "lossmask"
+  }
+]

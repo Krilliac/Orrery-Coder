@@ -1,0 +1,472 @@
+{
+  "schema": "orrery-wave4-corpus-recipe-v1",
+  "expert": "E29",
+  "specialization": "Humanities, History & Tutoring",
+  "tier": "32x1B",
+  "wave": 4,
+  "status": "candidate recipe; no corpus acquired or admitted",
+  "sources": {
+    "open_book_history": {
+      "dataset_id": "open-book-publishers/10.11647-OBP.0074",
+      "revision": null,
+      "revision_kind": "snapshot_sha256",
+      "rights_evidence_sha256": null,
+      "revision_required_before_ingestion": true,
+      "source_url": "https://www.openbookpublishers.com/books/10.11647/obp.0074",
+      "rights_url": "https://www.openbookpublishers.com/books/10.11647/obp.0074",
+      "license_allowlist": [
+        "CC-BY-4.0"
+      ],
+      "license_field": "publisher edition license",
+      "text_field": "Erik Ringmar author prose",
+      "path_field": null,
+      "group_by": "book edition and chapter",
+      "include": [
+        "author prose of 2019 edition"
+      ],
+      "exclude": [
+        "separately credited images",
+        "external extracts",
+        "reviews"
+      ],
+      "rights_note": "Pin edition file hash; publisher page lists CC BY 4.0 for the work."
+    },
+    "open_book_philosophy": {
+      "dataset_id": "open-book-publishers/10.11647-OBP.0087",
+      "revision": null,
+      "revision_kind": "snapshot_sha256",
+      "rights_evidence_sha256": null,
+      "revision_required_before_ingestion": true,
+      "source_url": "https://www.openbookpublishers.com/books/10.11647/obp.0087",
+      "rights_url": "https://www.openbookpublishers.com/books/10.11647/obp.0087",
+      "license_allowlist": [
+        "CC-BY-4.0"
+      ],
+      "license_field": "publisher edition license",
+      "text_field": "Catherine Wilson author prose",
+      "path_field": null,
+      "group_by": "book edition and enquiry",
+      "include": [
+        "author prose of 2016 edition"
+      ],
+      "exclude": [
+        "separately credited images",
+        "external extracts",
+        "reviews"
+      ],
+      "rights_note": "Pin edition file hash; publisher page lists CC BY 4.0 for the work."
+    },
+    "programming_historian": {
+      "dataset_id": "programming-historian/lessons",
+      "revision": null,
+      "revision_kind": "snapshot_sha256",
+      "rights_evidence_sha256": null,
+      "revision_required_before_ingestion": true,
+      "source_url": "https://programminghistorian.org/en/about",
+      "rights_url": "https://programminghistorian.org/en/about",
+      "license_allowlist": [
+        "CC-BY-4.0"
+      ],
+      "license_field": "lesson and asset rights",
+      "text_field": "lesson prose",
+      "path_field": null,
+      "group_by": "lesson and translation group",
+      "include": [
+        "human-authored licensed lesson prose"
+      ],
+      "exclude": [
+        "external images",
+        "third-party excerpts",
+        "unreviewed translated rights"
+      ],
+      "rights_note": "Pin lesson revision and verify each lesson's rights and author attribution."
+    },
+    "smithsonian": {
+      "dataset_id": "smithsonian/open-access-metadata",
+      "revision": null,
+      "revision_kind": "snapshot_sha256",
+      "rights_evidence_sha256": null,
+      "revision_required_before_ingestion": true,
+      "source_url": "https://www.si.edu/openaccess/faq",
+      "rights_url": "https://www.si.edu/openaccess/faq",
+      "license_allowlist": [
+        "CC0-1.0"
+      ],
+      "license_field": "object-level CC0 designation",
+      "text_field": "original cultural metadata",
+      "path_field": null,
+      "group_by": "object ID",
+      "include": [
+        "explicitly CC0 metadata"
+      ],
+      "exclude": [
+        "non-CC0 media",
+        "external description",
+        "generated narrative"
+      ],
+      "rights_note": "Pin export; keep only records explicitly designated CC0."
+    }
+  },
+  "admission": {
+    "input": "reviewed human document JSONL",
+    "default": "reject",
+    "require_immutable_source_revision": true,
+    "license_scope": "each underlying file or work, including paired context and target",
+    "require_single_allowed_license": true,
+    "retain_attribution_and_notices": true,
+    "reject": [
+      "unknown or conflicting terms",
+      "copyleft",
+      "share-alike",
+      "NC",
+      "ND",
+      "no-training terms",
+      "synthetic or model-authored content",
+      "private traces",
+      "generated files",
+      "unlicensed embeds",
+      "personal or patient data"
+    ],
+    "review": "Require independent evidence for every true check; keep original notices in a private ledger.",
+    "routing": "One family per passage across the wave; match terms only propose candidates.",
+    "dedup": "Exact normalized text SHA-256 and near-duplicate clusters before splitting and chunking",
+    "validation_split": "First 64 bits of SHA-256(group_id UTF-8), big-endian, modulo 100 equals 0",
+    "heldout": {
+      "suites": [
+        "apps",
+        "arc_challenge",
+        "arc_easy",
+        "bfcl",
+        "boolq",
+        "codecontests",
+        "cruxeval",
+        "ds1000",
+        "hellaswag",
+        "humaneval",
+        "humaneval_plus",
+        "intercode",
+        "lambada",
+        "livecodebench",
+        "mbpp",
+        "mbpp_plus",
+        "mcp_universe",
+        "multipl_e",
+        "nl2bash",
+        "nl2sh_alfa",
+        "piqa",
+        "shio",
+        "tau2",
+        "winogrande"
+      ],
+      "additional_candidates": [
+        "mmlu_humanities"
+      ],
+      "word_ngram": 13,
+      "exact_short": true,
+      "before_tokenization": true,
+      "blocked_hits": 0,
+      "proof": "DECONTAMINATION-PROOF.json"
+    }
+  },
+  "packing": {
+    "tokenizer": "tok32k_ml_v2",
+    "tokenizer_json_sha256": "4fd99c5408976bba5de83b7ad31ea21c2fecdf97e0e82b9916ebf497899166ba",
+    "dtype": "uint16",
+    "file_sep_token_id": 15,
+    "eos_token_id": 2,
+    "shard_tokens": 64000000,
+    "body": {
+      "code": "path + newline + text",
+      "text": "text",
+      "paired": "context unsupervised, original correction supervised"
+    },
+    "token_count_includes_framing": true,
+    "truncate": false,
+    "adapter": "writer_input",
+    "retain_private": [
+      "source notices",
+      "review and split evidence",
+      "doc_meta parquet",
+      "proof"
+    ],
+    "staging_checks": [
+      "complete",
+      "verify_manifest",
+      "check_doc_start_present",
+      "sidecar_specs_from_manifest",
+      "decoded_shard_leak_scan"
+    ]
+  },
+  "families": [
+    {
+      "name": "e29_world_history",
+      "weight_millionths": 350000,
+      "sources": [
+        "open_book_history",
+        "programming_historian"
+      ],
+      "kind": "text",
+      "selection": "Historical arguments with citations and context.",
+      "match_any_casefold": [
+        "history",
+        "century",
+        "empire"
+      ],
+      "extensions": [],
+      "language": null,
+      "min_tokens": 16,
+      "max_tokens": 8192,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks"
+      ],
+      "required_checks": [
+        "rights_at_revision",
+        "file_or_work_license",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_clean",
+        "dedup_and_split",
+        "edition_and_asset_rights"
+      ],
+      "writer": "v5.FamilyShardWriter with GroupSplitMixin",
+      "writer_family": "open_licensed",
+      "manifest": "e29_world_history/manifest.json",
+      "loader": {
+        "fim_rate": 0.0,
+        "loss_mask_sidecar": ""
+      },
+      "writer_sources": [
+        {
+          "name": "open_book_history",
+          "dataset_id": "open-book-publishers/10.11647-OBP.0074",
+          "revision": null,
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "publisher edition license"
+        },
+        {
+          "name": "programming_historian",
+          "dataset_id": "programming-historian/lessons",
+          "revision": null,
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "lesson and asset rights"
+        }
+      ]
+    },
+    {
+      "name": "e29_philosophy",
+      "weight_millionths": 200000,
+      "sources": [
+        "open_book_philosophy"
+      ],
+      "kind": "text",
+      "selection": "Human-authored conceptual arguments and methods.",
+      "match_any_casefold": [
+        "philosoph",
+        "ethics",
+        "argument"
+      ],
+      "extensions": [],
+      "language": null,
+      "min_tokens": 16,
+      "max_tokens": 8192,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks"
+      ],
+      "required_checks": [
+        "rights_at_revision",
+        "file_or_work_license",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_clean",
+        "dedup_and_split",
+        "edition_and_asset_rights"
+      ],
+      "writer": "v5.FamilyShardWriter with GroupSplitMixin",
+      "writer_family": "open_licensed",
+      "manifest": "e29_philosophy/manifest.json",
+      "loader": {
+        "fim_rate": 0.0,
+        "loss_mask_sidecar": ""
+      },
+      "writer_sources": [
+        {
+          "name": "open_book_philosophy",
+          "dataset_id": "open-book-publishers/10.11647-OBP.0087",
+          "revision": null,
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "publisher edition license"
+        }
+      ]
+    },
+    {
+      "name": "e29_tutoring",
+      "weight_millionths": 250000,
+      "sources": [
+        "programming_historian",
+        "open_book_philosophy"
+      ],
+      "kind": "text",
+      "selection": "Original pedagogic explanations and worked lessons.",
+      "match_any_casefold": [
+        "lesson",
+        "learn",
+        "explain"
+      ],
+      "extensions": [],
+      "language": null,
+      "min_tokens": 16,
+      "max_tokens": 8192,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks"
+      ],
+      "required_checks": [
+        "rights_at_revision",
+        "file_or_work_license",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_clean",
+        "dedup_and_split",
+        "edition_and_asset_rights"
+      ],
+      "writer": "v5.FamilyShardWriter with GroupSplitMixin",
+      "writer_family": "open_licensed",
+      "manifest": "e29_tutoring/manifest.json",
+      "loader": {
+        "fim_rate": 0.0,
+        "loss_mask_sidecar": ""
+      },
+      "writer_sources": [
+        {
+          "name": "programming_historian",
+          "dataset_id": "programming-historian/lessons",
+          "revision": null,
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "lesson and asset rights"
+        },
+        {
+          "name": "open_book_philosophy",
+          "dataset_id": "open-book-publishers/10.11647-OBP.0087",
+          "revision": null,
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "publisher edition license"
+        }
+      ]
+    },
+    {
+      "name": "e29_cultural_metadata",
+      "weight_millionths": 200000,
+      "sources": [
+        "smithsonian"
+      ],
+      "kind": "text",
+      "selection": "Original CC0 catalog descriptions without generated narrative.",
+      "match_any_casefold": [],
+      "extensions": [],
+      "language": null,
+      "min_tokens": 16,
+      "max_tokens": 8192,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks"
+      ],
+      "required_checks": [
+        "rights_at_revision",
+        "file_or_work_license",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_clean",
+        "dedup_and_split",
+        "object_cc0_designation"
+      ],
+      "writer": "v5.FamilyShardWriter with GroupSplitMixin",
+      "writer_family": "open_licensed",
+      "manifest": "e29_cultural_metadata/manifest.json",
+      "loader": {
+        "fim_rate": 0.0,
+        "loss_mask_sidecar": ""
+      },
+      "writer_sources": [
+        {
+          "name": "smithsonian",
+          "dataset_id": "smithsonian/open-access-metadata",
+          "revision": null,
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "object-level CC0 designation"
+        }
+      ]
+    }
+  ]
+}

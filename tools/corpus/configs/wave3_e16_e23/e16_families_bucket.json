@@ -1,0 +1,23 @@
+[
+  {
+    "name": "e16_spring_projects_spring_framework_clean",
+    "manifest": "/bucket/moe-32x1-v1/data/e16_spring_projects_spring_framework_clean/manifest.json",
+    "weight": 0.450000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e16_ktorio_ktor_clean",
+    "manifest": "/bucket/moe-32x1-v1/data/e16_ktorio_ktor_clean/manifest.json",
+    "weight": 0.350000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e16_apache_pekko_clean",
+    "manifest": "/bucket/moe-32x1-v1/data/e16_apache_pekko_clean/manifest.json",
+    "weight": 0.200000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  }
+]

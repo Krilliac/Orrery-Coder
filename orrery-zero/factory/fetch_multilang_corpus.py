@@ -161,7 +161,7 @@ class DiskLowError(Exception):
 
 
 class SchemaError(Exception):
-    """Parquet columns do not match what the adapter needs."""
+    """Invalid Parquet data, or columns/values the adapter cannot consume."""
 
 
 class UnrecordedOutputError(RuntimeError):
@@ -1005,6 +1005,7 @@ def process_shard(adapter: Adapter, parquet_path: Path, unit_lang: Optional[str]
     ``State.commit`` can skip a chunk an antivirus removed, correct the totals and record only the
     digests of committed chunks.
     """
+    from pyarrow import ArrowInvalid, OSFile
     import pyarrow.parquet as pq
 
     revision = _revision(adapter)  # fail before touching the staging dir
@@ -1029,7 +1030,10 @@ def process_shard(adapter: Adapter, parquet_path: Path, unit_lang: Optional[str]
         d[reason] = d.get(reason, 0) + 1
 
     try:
-        with pq.ParquetFile(str(parquet_path)) as pf:
+        # Own the input stream independently of PyArrow: ParquetFile may
+        # raise during construction, before its context manager is entered.
+        # Closing the outer stream on that path allows Windows unlink/retry.
+        with OSFile(str(parquet_path), "rb") as source, pq.ParquetFile(source) as pf:
             cols = adapter.resolve_columns(list(pf.schema_arrow.names))
             wanted = [c for c in dict.fromkeys(cols.values()) if c]
             for rg in range(pf.num_row_groups):
@@ -1116,6 +1120,11 @@ def process_shard(adapter: Adapter, parquet_path: Path, unit_lang: Optional[str]
                     f"passed both language mapping and the license filter (drop counters: {dict(counters)}); "
                     "the source schema or value formats are probably not what this adapter assumes, or the "
                     "whole shard is outside the allowed licenses (resume would pick the same shard again)")
+    except ArrowInvalid:
+        # Untrusted Parquet can fail at open, metadata decoding or during a batch.
+        # Treat it as a schema error before State.commit, without exposing raw
+        # reader diagnostics (which can contain source data).
+        raise SchemaError(f"shard {parquet_path.name}: invalid Parquet data") from None
     finally:
         for fh in handles.values():
             fh.flush()

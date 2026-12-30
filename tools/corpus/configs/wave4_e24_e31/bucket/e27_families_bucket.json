@@ -1,0 +1,37 @@
+[
+  {
+    "name": "e27_japanese",
+    "manifest": "/bucket/moe-32x1-v1/data/e27_japanese/manifest.json",
+    "weight": 0.230000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e27_chinese",
+    "manifest": "/bucket/moe-32x1-v1/data/e27_chinese/manifest.json",
+    "weight": 0.230000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e27_korean",
+    "manifest": "/bucket/moe-32x1-v1/data/e27_korean/manifest.json",
+    "weight": 0.190000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e27_arabic",
+    "manifest": "/bucket/moe-32x1-v1/data/e27_arabic/manifest.json",
+    "weight": 0.180000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e27_hindi",
+    "manifest": "/bucket/moe-32x1-v1/data/e27_hindi/manifest.json",
+    "weight": 0.170000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": ""
+  }
+]

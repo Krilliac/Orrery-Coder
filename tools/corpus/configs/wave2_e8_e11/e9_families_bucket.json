@@ -1,0 +1,37 @@
+[
+  {
+    "name": "e9_docker_docs_clean",
+    "manifest": "/bucket/moe-16x1-v1/data/e9_docker_docs_clean/manifest.json",
+    "weight": 0.250000,
+    "fim_rate": 0.000000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e9_containers_podman_clean",
+    "manifest": "/bucket/moe-16x1-v1/data/e9_containers_podman_clean/manifest.json",
+    "weight": 0.200000,
+    "fim_rate": 0.000000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e9_kubernetes_kubernetes_clean",
+    "manifest": "/bucket/moe-16x1-v1/data/e9_kubernetes_kubernetes_clean/manifest.json",
+    "weight": 0.200000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e9_kubernetes_website_clean",
+    "manifest": "/bucket/moe-16x1-v1/data/e9_kubernetes_website_clean/manifest.json",
+    "weight": 0.200000,
+    "fim_rate": 0.000000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e9_terraform_google_modules_terraform_google_kubernetes_engine_clean",
+    "manifest": "/bucket/moe-16x1-v1/data/e9_terraform_google_modules_terraform_google_kubernetes_engine_clean/manifest.json",
+    "weight": 0.150000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  }
+]

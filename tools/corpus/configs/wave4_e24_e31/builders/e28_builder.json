@@ -1,0 +1,577 @@
+{
+  "schema": "orrery-wave4-corpus-recipe-v1",
+  "expert": "E28",
+  "specialization": "Medicine & Life Sciences",
+  "tier": "32x1B",
+  "wave": 4,
+  "status": "candidate recipe; no corpus acquired or admitted",
+  "sources": {
+    "ebi_training": {
+      "dataset_id": "embl-ebi/training",
+      "revision": null,
+      "revision_kind": "snapshot_sha256",
+      "rights_evidence_sha256": null,
+      "revision_required_before_ingestion": true,
+      "source_url": "https://www.ebi.ac.uk/about/faq/",
+      "rights_url": "https://www.ebi.ac.uk/about/faq/",
+      "license_allowlist": [
+        "CC-BY-4.0"
+      ],
+      "license_field": "course and item rights",
+      "text_field": "lesson prose",
+      "path_field": null,
+      "group_by": "course and lesson",
+      "include": [
+        "licensed educational prose"
+      ],
+      "exclude": [
+        "third-party diagrams",
+        "separately licensed examples",
+        "patient data"
+      ],
+      "rights_note": "Verify course-level rights and version because the general policy has exceptions."
+    },
+    "plos": {
+      "dataset_id": "plos/biomedical-articles",
+      "revision": null,
+      "revision_kind": "snapshot_sha256",
+      "rights_evidence_sha256": null,
+      "revision_required_before_ingestion": true,
+      "source_url": "https://plos.org/terms-of-use/",
+      "rights_url": "https://plos.org/terms-of-use/",
+      "license_allowlist": [
+        "CC-BY-4.0"
+      ],
+      "license_field": "article-level license and exceptions",
+      "text_field": "article body prose",
+      "path_field": null,
+      "group_by": "DOI",
+      "include": [
+        "original article prose"
+      ],
+      "exclude": [
+        "third-party figures",
+        "restricted supplements",
+        "patient narratives"
+      ],
+      "rights_note": "Verify each article and deduplicate against PMC by DOI; pin acquired snapshot."
+    },
+    "pmc_oa": {
+      "dataset_id": "pmc/open-access-subset",
+      "revision": null,
+      "revision_kind": "snapshot_sha256",
+      "rights_evidence_sha256": null,
+      "revision_required_before_ingestion": true,
+      "source_url": "https://pmc.ncbi.nlm.nih.gov/tools/openftlist/",
+      "rights_url": "https://pmc.ncbi.nlm.nih.gov/tools/openftlist/",
+      "license_allowlist": [
+        "CC-BY-4.0",
+        "CC0-1.0"
+      ],
+      "license_field": "article-level license in OA metadata",
+      "text_field": "article body prose",
+      "path_field": null,
+      "group_by": "PMCID and DOI",
+      "include": [
+        "licensed article body"
+      ],
+      "exclude": [
+        "patient narratives",
+        "PHI",
+        "third-party figures",
+        "supplements without matching rights"
+      ],
+      "rights_note": "The OA subset has mixed terms; select only article-level allowed licenses and pin snapshot."
+    }
+  },
+  "admission": {
+    "input": "reviewed human document JSONL",
+    "default": "reject",
+    "require_immutable_source_revision": true,
+    "license_scope": "each underlying file or work, including paired context and target",
+    "require_single_allowed_license": true,
+    "retain_attribution_and_notices": true,
+    "reject": [
+      "unknown or conflicting terms",
+      "copyleft",
+      "share-alike",
+      "NC",
+      "ND",
+      "no-training terms",
+      "synthetic or model-authored content",
+      "private traces",
+      "generated files",
+      "unlicensed embeds",
+      "personal or patient data"
+    ],
+    "review": "Require independent evidence for every true check; keep original notices in a private ledger.",
+    "routing": "One family per passage across the wave; match terms only propose candidates.",
+    "dedup": "Exact normalized text SHA-256 and near-duplicate clusters before splitting and chunking",
+    "validation_split": "First 64 bits of SHA-256(group_id UTF-8), big-endian, modulo 100 equals 0",
+    "heldout": {
+      "suites": [
+        "apps",
+        "arc_challenge",
+        "arc_easy",
+        "bfcl",
+        "boolq",
+        "codecontests",
+        "cruxeval",
+        "ds1000",
+        "hellaswag",
+        "humaneval",
+        "humaneval_plus",
+        "intercode",
+        "lambada",
+        "livecodebench",
+        "mbpp",
+        "mbpp_plus",
+        "mcp_universe",
+        "multipl_e",
+        "nl2bash",
+        "nl2sh_alfa",
+        "piqa",
+        "shio",
+        "tau2",
+        "winogrande"
+      ],
+      "additional_candidates": [
+        "medqa",
+        "pubmedqa"
+      ],
+      "word_ngram": 13,
+      "exact_short": true,
+      "before_tokenization": true,
+      "blocked_hits": 0,
+      "proof": "DECONTAMINATION-PROOF.json"
+    }
+  },
+  "packing": {
+    "tokenizer": "tok32k_ml_v2",
+    "tokenizer_json_sha256": "4fd99c5408976bba5de83b7ad31ea21c2fecdf97e0e82b9916ebf497899166ba",
+    "dtype": "uint16",
+    "file_sep_token_id": 15,
+    "eos_token_id": 2,
+    "shard_tokens": 64000000,
+    "body": {
+      "code": "path + newline + text",
+      "text": "text",
+      "paired": "context unsupervised, original correction supervised"
+    },
+    "token_count_includes_framing": true,
+    "truncate": false,
+    "adapter": "writer_input",
+    "retain_private": [
+      "source notices",
+      "review and split evidence",
+      "doc_meta parquet",
+      "proof"
+    ],
+    "staging_checks": [
+      "complete",
+      "verify_manifest",
+      "check_doc_start_present",
+      "sidecar_specs_from_manifest",
+      "decoded_shard_leak_scan"
+    ]
+  },
+  "families": [
+    {
+      "name": "e28_clinical_literature",
+      "weight_millionths": 300000,
+      "sources": [
+        "pmc_oa",
+        "plos"
+      ],
+      "kind": "text",
+      "selection": "Non-identifying clinical research prose.",
+      "match_any_casefold": [
+        "clinical",
+        "trial",
+        "patient cohort"
+      ],
+      "extensions": [],
+      "language": null,
+      "min_tokens": 16,
+      "max_tokens": 8192,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks"
+      ],
+      "required_checks": [
+        "rights_at_revision",
+        "file_or_work_license",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_clean",
+        "dedup_and_split",
+        "no_phi",
+        "article_license_and_exceptions"
+      ],
+      "writer": "v5.FamilyShardWriter with GroupSplitMixin",
+      "writer_family": "open_licensed",
+      "manifest": "e28_clinical_literature/manifest.json",
+      "loader": {
+        "fim_rate": 0.0,
+        "loss_mask_sidecar": ""
+      },
+      "writer_sources": [
+        {
+          "name": "pmc_oa",
+          "dataset_id": "pmc/open-access-subset",
+          "revision": null,
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "article-level license in OA metadata"
+        },
+        {
+          "name": "plos",
+          "dataset_id": "plos/biomedical-articles",
+          "revision": null,
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "article-level license and exceptions"
+        }
+      ]
+    },
+    {
+      "name": "e28_pharmacology",
+      "weight_millionths": 200000,
+      "sources": [
+        "pmc_oa",
+        "plos",
+        "ebi_training"
+      ],
+      "kind": "text",
+      "selection": "Drug mechanism and pharmacology education.",
+      "match_any_casefold": [
+        "pharmacolog",
+        "drug",
+        "receptor"
+      ],
+      "extensions": [],
+      "language": null,
+      "min_tokens": 16,
+      "max_tokens": 8192,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks"
+      ],
+      "required_checks": [
+        "rights_at_revision",
+        "file_or_work_license",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_clean",
+        "dedup_and_split",
+        "no_phi",
+        "article_license_and_exceptions"
+      ],
+      "writer": "v5.FamilyShardWriter with GroupSplitMixin",
+      "writer_family": "open_licensed",
+      "manifest": "e28_pharmacology/manifest.json",
+      "loader": {
+        "fim_rate": 0.0,
+        "loss_mask_sidecar": ""
+      },
+      "writer_sources": [
+        {
+          "name": "pmc_oa",
+          "dataset_id": "pmc/open-access-subset",
+          "revision": null,
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "article-level license in OA metadata"
+        },
+        {
+          "name": "plos",
+          "dataset_id": "plos/biomedical-articles",
+          "revision": null,
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "article-level license and exceptions"
+        },
+        {
+          "name": "ebi_training",
+          "dataset_id": "embl-ebi/training",
+          "revision": null,
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "course and item rights"
+        }
+      ]
+    },
+    {
+      "name": "e28_genomics",
+      "weight_millionths": 180000,
+      "sources": [
+        "pmc_oa",
+        "plos",
+        "ebi_training"
+      ],
+      "kind": "text",
+      "selection": "Genomics and variant interpretation prose.",
+      "match_any_casefold": [
+        "genom",
+        "gene",
+        "variant"
+      ],
+      "extensions": [],
+      "language": null,
+      "min_tokens": 16,
+      "max_tokens": 8192,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks"
+      ],
+      "required_checks": [
+        "rights_at_revision",
+        "file_or_work_license",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_clean",
+        "dedup_and_split",
+        "no_phi",
+        "article_license_and_exceptions"
+      ],
+      "writer": "v5.FamilyShardWriter with GroupSplitMixin",
+      "writer_family": "open_licensed",
+      "manifest": "e28_genomics/manifest.json",
+      "loader": {
+        "fim_rate": 0.0,
+        "loss_mask_sidecar": ""
+      },
+      "writer_sources": [
+        {
+          "name": "pmc_oa",
+          "dataset_id": "pmc/open-access-subset",
+          "revision": null,
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "article-level license in OA metadata"
+        },
+        {
+          "name": "plos",
+          "dataset_id": "plos/biomedical-articles",
+          "revision": null,
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "article-level license and exceptions"
+        },
+        {
+          "name": "ebi_training",
+          "dataset_id": "embl-ebi/training",
+          "revision": null,
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "course and item rights"
+        }
+      ]
+    },
+    {
+      "name": "e28_bioinformatics",
+      "weight_millionths": 170000,
+      "sources": [
+        "pmc_oa",
+        "plos",
+        "ebi_training"
+      ],
+      "kind": "text",
+      "selection": "Bioinformatics methods and interpretation.",
+      "match_any_casefold": [
+        "bioinformatic",
+        "sequence",
+        "alignment"
+      ],
+      "extensions": [],
+      "language": null,
+      "min_tokens": 16,
+      "max_tokens": 8192,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks"
+      ],
+      "required_checks": [
+        "rights_at_revision",
+        "file_or_work_license",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_clean",
+        "dedup_and_split",
+        "no_phi",
+        "article_license_and_exceptions"
+      ],
+      "writer": "v5.FamilyShardWriter with GroupSplitMixin",
+      "writer_family": "open_licensed",
+      "manifest": "e28_bioinformatics/manifest.json",
+      "loader": {
+        "fim_rate": 0.0,
+        "loss_mask_sidecar": ""
+      },
+      "writer_sources": [
+        {
+          "name": "pmc_oa",
+          "dataset_id": "pmc/open-access-subset",
+          "revision": null,
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "article-level license in OA metadata"
+        },
+        {
+          "name": "plos",
+          "dataset_id": "plos/biomedical-articles",
+          "revision": null,
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "article-level license and exceptions"
+        },
+        {
+          "name": "ebi_training",
+          "dataset_id": "embl-ebi/training",
+          "revision": null,
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "course and item rights"
+        }
+      ]
+    },
+    {
+      "name": "e28_medical_education",
+      "weight_millionths": 150000,
+      "sources": [
+        "ebi_training",
+        "pmc_oa"
+      ],
+      "kind": "text",
+      "selection": "Evidence-aware life-science teaching material.",
+      "match_any_casefold": [
+        "biology",
+        "clinical",
+        "training"
+      ],
+      "extensions": [],
+      "language": null,
+      "min_tokens": 16,
+      "max_tokens": 8192,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks"
+      ],
+      "required_checks": [
+        "rights_at_revision",
+        "file_or_work_license",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_clean",
+        "dedup_and_split",
+        "no_phi",
+        "article_license_and_exceptions"
+      ],
+      "writer": "v5.FamilyShardWriter with GroupSplitMixin",
+      "writer_family": "open_licensed",
+      "manifest": "e28_medical_education/manifest.json",
+      "loader": {
+        "fim_rate": 0.0,
+        "loss_mask_sidecar": ""
+      },
+      "writer_sources": [
+        {
+          "name": "ebi_training",
+          "dataset_id": "embl-ebi/training",
+          "revision": null,
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "course and item rights"
+        },
+        {
+          "name": "pmc_oa",
+          "dataset_id": "pmc/open-access-subset",
+          "revision": null,
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "article-level license in OA metadata"
+        }
+      ]
+    }
+  ]
+}

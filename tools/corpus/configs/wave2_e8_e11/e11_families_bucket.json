@@ -1,0 +1,44 @@
+[
+  {
+    "name": "e11_pytorch_pytorch_clean",
+    "manifest": "/bucket/moe-16x1-v1/data/e11_pytorch_pytorch_clean/manifest.json",
+    "weight": 0.250000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e11_triton_lang_triton_clean",
+    "manifest": "/bucket/moe-16x1-v1/data/e11_triton_lang_triton_clean/manifest.json",
+    "weight": 0.200000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e11_rocm_rocm_examples_clean",
+    "manifest": "/bucket/moe-16x1-v1/data/e11_rocm_rocm_examples_clean/manifest.json",
+    "weight": 0.150000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e11_huggingface_transformers_clean",
+    "manifest": "/bucket/moe-16x1-v1/data/e11_huggingface_transformers_clean/manifest.json",
+    "weight": 0.150000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e11_huggingface_peft_clean",
+    "manifest": "/bucket/moe-16x1-v1/data/e11_huggingface_peft_clean/manifest.json",
+    "weight": 0.150000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e11_ggml_org_llama_cpp_clean",
+    "manifest": "/bucket/moe-16x1-v1/data/e11_ggml_org_llama_cpp_clean/manifest.json",
+    "weight": 0.100000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  }
+]

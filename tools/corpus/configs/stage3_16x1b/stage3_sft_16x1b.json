@@ -1,0 +1,418 @@
+[
+  {
+    "name": "e0_systems",
+    "expert": "E0",
+    "domain": "Systems",
+    "stage": 3,
+    "model": "Orrery-MoE-16x1B",
+    "objective": "sft",
+    "context_length": 16384,
+    "reasoning_tags": [
+      "<think>",
+      "</think>"
+    ],
+    "task": "Review C, C++ or Rust resource lifetimes and OS interfaces.",
+    "manifest": "data/stage3/sft/e0_systems/manifest.json",
+    "fim_rate": 0,
+    "loss_mask_sidecar": "lossmask",
+    "loss_mask": {
+      "system": 0,
+      "user": 0,
+      "assistant": 1,
+      "tool": 0
+    },
+    "require_think": false,
+    "min_tool_rounds": 0,
+    "weight": 0.062500
+  },
+  {
+    "name": "e1_py_ts_web",
+    "expert": "E1",
+    "domain": "Python / TypeScript / Web / Scripting",
+    "stage": 3,
+    "model": "Orrery-MoE-16x1B",
+    "objective": "sft",
+    "context_length": 16384,
+    "reasoning_tags": [
+      "<think>",
+      "</think>"
+    ],
+    "task": "Implement and test a typed Python or TypeScript web client.",
+    "manifest": "data/stage3/sft/e1_py_ts_web/manifest.json",
+    "fim_rate": 0,
+    "loss_mask_sidecar": "lossmask",
+    "loss_mask": {
+      "system": 0,
+      "user": 0,
+      "assistant": 1,
+      "tool": 0
+    },
+    "require_think": false,
+    "min_tool_rounds": 0,
+    "weight": 0.062500
+  },
+  {
+    "name": "e2_agents",
+    "expert": "E2",
+    "domain": "Code & Agents",
+    "stage": 3,
+    "model": "Orrery-MoE-16x1B",
+    "objective": "sft",
+    "context_length": 16384,
+    "reasoning_tags": [
+      "<think>",
+      "</think>"
+    ],
+    "task": "Plan, call tools, inspect observations and verify the result.",
+    "manifest": "data/stage3/sft/e2_agents/manifest.json",
+    "fim_rate": 0,
+    "loss_mask_sidecar": "lossmask",
+    "loss_mask": {
+      "system": 0,
+      "user": 0,
+      "assistant": 1,
+      "tool": 0
+    },
+    "require_think": false,
+    "min_tool_rounds": 2,
+    "weight": 0.062500
+  },
+  {
+    "name": "e3_prose_docs",
+    "expert": "E3",
+    "domain": "Prose / General Knowledge / Docs",
+    "stage": 3,
+    "model": "Orrery-MoE-16x1B",
+    "objective": "sft",
+    "context_length": 16384,
+    "reasoning_tags": [
+      "<think>",
+      "</think>"
+    ],
+    "task": "Explain a concept or rewrite documentation for a specific audience.",
+    "manifest": "data/stage3/sft/e3_prose_docs/manifest.json",
+    "fim_rate": 0,
+    "loss_mask_sidecar": "lossmask",
+    "loss_mask": {
+      "system": 0,
+      "user": 0,
+      "assistant": 1,
+      "tool": 0
+    },
+    "require_think": false,
+    "min_tool_rounds": 0,
+    "weight": 0.062500
+  },
+  {
+    "name": "e4_swe_cli",
+    "expert": "E4",
+    "domain": "SWE / CLI / Repo-scale Engineering",
+    "stage": 3,
+    "model": "Orrery-MoE-16x1B",
+    "objective": "sft",
+    "context_length": 16384,
+    "reasoning_tags": [
+      "<think>",
+      "</think>"
+    ],
+    "task": "Trace a cross-file regression from CLI output and propose a patch.",
+    "manifest": "data/stage3/sft/e4_swe_cli/manifest.json",
+    "fim_rate": 0,
+    "loss_mask_sidecar": "lossmask",
+    "loss_mask": {
+      "system": 0,
+      "user": 0,
+      "assistant": 1,
+      "tool": 0
+    },
+    "require_think": false,
+    "min_tool_rounds": 0,
+    "weight": 0.062500
+  },
+  {
+    "name": "e5_sql_data",
+    "expert": "E5",
+    "domain": "Web / Data / SQL / Analytics",
+    "stage": 3,
+    "model": "Orrery-MoE-16x1B",
+    "objective": "sft",
+    "context_length": 16384,
+    "reasoning_tags": [
+      "<think>",
+      "</think>"
+    ],
+    "task": "Derive a SQL query and explain the resulting aggregates.",
+    "manifest": "data/stage3/sft/e5_sql_data/manifest.json",
+    "fim_rate": 0,
+    "loss_mask_sidecar": "lossmask",
+    "loss_mask": {
+      "system": 0,
+      "user": 0,
+      "assistant": 1,
+      "tool": 0
+    },
+    "require_think": false,
+    "min_tool_rounds": 0,
+    "weight": 0.062500
+  },
+  {
+    "name": "e6_math_logic",
+    "expert": "E6",
+    "domain": "Math / Logic / Reasoning",
+    "stage": 3,
+    "model": "Orrery-MoE-16x1B",
+    "objective": "sft",
+    "context_length": 16384,
+    "reasoning_tags": [
+      "<think>",
+      "</think>"
+    ],
+    "task": "Solve a constraint problem and check the result against the givens.",
+    "manifest": "data/stage3/sft/e6_math_logic/manifest.json",
+    "fim_rate": 0,
+    "loss_mask_sidecar": "lossmask",
+    "loss_mask": {
+      "system": 0,
+      "user": 0,
+      "assistant": 1,
+      "tool": 0
+    },
+    "require_think": true,
+    "min_tool_rounds": 0,
+    "weight": 0.062500
+  },
+  {
+    "name": "e7_review",
+    "expert": "E7",
+    "domain": "PRs / Issues / Code Review / Multilingual Repo",
+    "stage": 3,
+    "model": "Orrery-MoE-16x1B",
+    "objective": "sft",
+    "context_length": 16384,
+    "reasoning_tags": [
+      "<think>",
+      "</think>"
+    ],
+    "task": "Relate an issue to a multilingual diff and write review comments.",
+    "manifest": "data/stage3/sft/e7_review/manifest.json",
+    "fim_rate": 0,
+    "loss_mask_sidecar": "lossmask",
+    "loss_mask": {
+      "system": 0,
+      "user": 0,
+      "assistant": 1,
+      "tool": 0
+    },
+    "require_think": false,
+    "min_tool_rounds": 0,
+    "weight": 0.062500
+  },
+  {
+    "name": "e8_appsec",
+    "expert": "E8",
+    "domain": "Security & AppSec",
+    "stage": 3,
+    "model": "Orrery-MoE-16x1B",
+    "objective": "sft",
+    "context_length": 16384,
+    "reasoning_tags": [
+      "<think>",
+      "</think>"
+    ],
+    "task": "Explain secure defaults and recommend defensive coding practices.",
+    "manifest": "data/stage3/sft/e8_appsec/manifest.json",
+    "fim_rate": 0,
+    "loss_mask_sidecar": "lossmask",
+    "loss_mask": {
+      "system": 0,
+      "user": 0,
+      "assistant": 1,
+      "tool": 0
+    },
+    "require_think": false,
+    "min_tool_rounds": 0,
+    "weight": 0.062500
+  },
+  {
+    "name": "e9_devops",
+    "expert": "E9",
+    "domain": "DevOps, Cloud & Linux",
+    "stage": 3,
+    "model": "Orrery-MoE-16x1B",
+    "objective": "sft",
+    "context_length": 16384,
+    "reasoning_tags": [
+      "<think>",
+      "</think>"
+    ],
+    "task": "Diagnose a deployment from Linux logs and CI configuration.",
+    "manifest": "data/stage3/sft/e9_devops/manifest.json",
+    "fim_rate": 0,
+    "loss_mask_sidecar": "lossmask",
+    "loss_mask": {
+      "system": 0,
+      "user": 0,
+      "assistant": 1,
+      "tool": 0
+    },
+    "require_think": false,
+    "min_tool_rounds": 0,
+    "weight": 0.062500
+  },
+  {
+    "name": "e10_graphics",
+    "expert": "E10",
+    "domain": "Game Dev, Graphics & Shaders",
+    "stage": 3,
+    "model": "Orrery-MoE-16x1B",
+    "objective": "sft",
+    "context_length": 16384,
+    "reasoning_tags": [
+      "<think>",
+      "</think>"
+    ],
+    "task": "Explain a rendering artifact using shader and engine context.",
+    "manifest": "data/stage3/sft/e10_graphics/manifest.json",
+    "fim_rate": 0,
+    "loss_mask_sidecar": "lossmask",
+    "loss_mask": {
+      "system": 0,
+      "user": 0,
+      "assistant": 1,
+      "tool": 0
+    },
+    "require_think": false,
+    "min_tool_rounds": 0,
+    "weight": 0.062500
+  },
+  {
+    "name": "e11_ml_compute",
+    "expert": "E11",
+    "domain": "ML, AI & GPU Compute",
+    "stage": 3,
+    "model": "Orrery-MoE-16x1B",
+    "objective": "sft",
+    "context_length": 16384,
+    "reasoning_tags": [
+      "<think>",
+      "</think>"
+    ],
+    "task": "Interpret a training curve and design a controlled evaluation.",
+    "manifest": "data/stage3/sft/e11_ml_compute/manifest.json",
+    "fim_rate": 0,
+    "loss_mask_sidecar": "lossmask",
+    "loss_mask": {
+      "system": 0,
+      "user": 0,
+      "assistant": 1,
+      "tool": 0
+    },
+    "require_think": false,
+    "min_tool_rounds": 0,
+    "weight": 0.062500
+  },
+  {
+    "name": "e12_mobile_ui",
+    "expert": "E12",
+    "domain": "Mobile & Cross-Platform UI",
+    "stage": 3,
+    "model": "Orrery-MoE-16x1B",
+    "objective": "sft",
+    "context_length": 16384,
+    "reasoning_tags": [
+      "<think>",
+      "</think>"
+    ],
+    "task": "Adapt a responsive interface to mobile and assistive input.",
+    "manifest": "data/stage3/sft/e12_mobile_ui/manifest.json",
+    "fim_rate": 0,
+    "loss_mask_sidecar": "lossmask",
+    "loss_mask": {
+      "system": 0,
+      "user": 0,
+      "assistant": 1,
+      "tool": 0
+    },
+    "require_think": false,
+    "min_tool_rounds": 0,
+    "weight": 0.062500
+  },
+  {
+    "name": "e13_science",
+    "expert": "E13",
+    "domain": "Hard Sciences & Engineering",
+    "stage": 3,
+    "model": "Orrery-MoE-16x1B",
+    "objective": "sft",
+    "context_length": 16384,
+    "reasoning_tags": [
+      "<think>",
+      "</think>"
+    ],
+    "task": "Model a physical system and estimate measurement uncertainty.",
+    "manifest": "data/stage3/sft/e13_science/manifest.json",
+    "fim_rate": 0,
+    "loss_mask_sidecar": "lossmask",
+    "loss_mask": {
+      "system": 0,
+      "user": 0,
+      "assistant": 1,
+      "tool": 0
+    },
+    "require_think": false,
+    "min_tool_rounds": 0,
+    "weight": 0.062500
+  },
+  {
+    "name": "e14_creative",
+    "expert": "E14",
+    "domain": "Creative Writing & Dialogue",
+    "stage": 3,
+    "model": "Orrery-MoE-16x1B",
+    "objective": "sft",
+    "context_length": 16384,
+    "reasoning_tags": [
+      "<think>",
+      "</think>"
+    ],
+    "task": "Continue dialogue while preserving voice and narrative continuity.",
+    "manifest": "data/stage3/sft/e14_creative/manifest.json",
+    "fim_rate": 0,
+    "loss_mask_sidecar": "lossmask",
+    "loss_mask": {
+      "system": 0,
+      "user": 0,
+      "assistant": 1,
+      "tool": 0
+    },
+    "require_think": false,
+    "min_tool_rounds": 0,
+    "weight": 0.062500
+  },
+  {
+    "name": "e15_format_rag",
+    "expert": "E15",
+    "domain": "Strict Formatting & RAG Grounding",
+    "stage": 3,
+    "model": "Orrery-MoE-16x1B",
+    "objective": "sft",
+    "context_length": 16384,
+    "reasoning_tags": [
+      "<think>",
+      "</think>"
+    ],
+    "task": "Synthesize long sources into a schema with precise citations.",
+    "manifest": "data/stage3/sft/e15_format_rag/manifest.json",
+    "fim_rate": 0,
+    "loss_mask_sidecar": "lossmask",
+    "loss_mask": {
+      "system": 0,
+      "user": 0,
+      "assistant": 1,
+      "tool": 0
+    },
+    "require_think": false,
+    "min_tool_rounds": 0,
+    "weight": 0.062500
+  }
+]

@@ -1,0 +1,30 @@
+[
+  {
+    "name": "e23_apache_fineract_clean",
+    "manifest": "/bucket/moe-32x1-v1/data/e23_apache_fineract_clean/manifest.json",
+    "weight": 0.300000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e23_ledger_ledger_clean",
+    "manifest": "/bucket/moe-32x1-v1/data/e23_ledger_ledger_clean/manifest.json",
+    "weight": 0.200000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e23_oss_review_toolkit_ort_clean",
+    "manifest": "/bucket/moe-32x1-v1/data/e23_oss_review_toolkit_ort_clean/manifest.json",
+    "weight": 0.250000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e23_quantecon_quantecon_py_clean",
+    "manifest": "/bucket/moe-32x1-v1/data/e23_quantecon_quantecon_py_clean/manifest.json",
+    "weight": 0.250000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  }
+]

@@ -1,0 +1,492 @@
+{
+  "schema": "orrery-wave4-corpus-recipe-v1",
+  "expert": "E31",
+  "specialization": "Verification & Self-Correction",
+  "tier": "32x1B",
+  "wave": 4,
+  "status": "candidate recipe; no corpus acquired or admitted",
+  "sources": {
+    "proptest": {
+      "dataset_id": "github/proptest-rs/proptest",
+      "revision": "16f810ab7d8d492ab61b5e868bf1dd413734382f",
+      "revision_kind": "git_sha1",
+      "revision_required_before_ingestion": false,
+      "source_url": "https://github.com/proptest-rs/proptest/tree/16f810ab7d8d492ab61b5e868bf1dd413734382f",
+      "rights_url": "https://github.com/proptest-rs/proptest/blob/16f810ab7d8d492ab61b5e868bf1dd413734382f/LICENSE-MIT",
+      "license_allowlist": [
+        "MIT"
+      ],
+      "license_field": "per-file SPDX/header or reviewed repository notice",
+      "text_field": "source file body",
+      "path_field": "repository-relative path",
+      "group_by": "upstream repository and logical work",
+      "include": [
+        "proptest/src/**/*.rs",
+        "proptest/tests/**/*.rs",
+        "README.md"
+      ],
+      "exclude": [
+        "**/fixtures/**",
+        "vendor/**",
+        "third_party/**",
+        "generated/**",
+        "node_modules/**"
+      ],
+      "rights_note": "Keep original notices; reject overrides, vendored content and AI-authored contributions."
+    },
+    "pytest": {
+      "dataset_id": "github/pytest-dev/pytest",
+      "revision": "9ccaf9df2ba287d92b4e25588ec7dbe7e1d34ebc",
+      "revision_kind": "git_sha1",
+      "revision_required_before_ingestion": false,
+      "source_url": "https://github.com/pytest-dev/pytest/tree/9ccaf9df2ba287d92b4e25588ec7dbe7e1d34ebc",
+      "rights_url": "https://github.com/pytest-dev/pytest/blob/9ccaf9df2ba287d92b4e25588ec7dbe7e1d34ebc/LICENSE",
+      "license_allowlist": [
+        "MIT"
+      ],
+      "license_field": "per-file SPDX/header or reviewed repository notice",
+      "text_field": "source file body",
+      "path_field": "repository-relative path",
+      "group_by": "upstream repository and logical work",
+      "include": [
+        "src/**/*.py",
+        "testing/**/*.py",
+        "doc/**/*.rst"
+      ],
+      "exclude": [
+        "testing/**/data/**",
+        "vendor/**",
+        "third_party/**",
+        "generated/**",
+        "node_modules/**"
+      ],
+      "rights_note": "Keep original notices; reject overrides, vendored content and AI-authored contributions."
+    },
+    "sympy": {
+      "dataset_id": "github/sympy/sympy",
+      "revision": "81f462d5af0068abe0afc91b503134f3e0f4dbf1",
+      "revision_kind": "git_sha1",
+      "revision_required_before_ingestion": false,
+      "source_url": "https://github.com/sympy/sympy/tree/81f462d5af0068abe0afc91b503134f3e0f4dbf1",
+      "rights_url": "https://github.com/sympy/sympy/blob/81f462d5af0068abe0afc91b503134f3e0f4dbf1/LICENSE",
+      "license_allowlist": [
+        "BSD-3-Clause"
+      ],
+      "license_field": "per-file SPDX/header or reviewed repository notice",
+      "text_field": "source file body",
+      "path_field": "repository-relative path",
+      "group_by": "upstream repository and logical work",
+      "include": [
+        "sympy/stats/**/*.py",
+        "sympy/**/tests/**/*.py",
+        "doc/**/*.rst"
+      ],
+      "exclude": [
+        "sympy/crypto/**",
+        "**/test_external/**",
+        "vendor/**",
+        "third_party/**",
+        "generated/**",
+        "node_modules/**"
+      ],
+      "rights_note": "Keep original notices; reject overrides, vendored content and AI-authored contributions."
+    }
+  },
+  "admission": {
+    "input": "reviewed human document JSONL",
+    "default": "reject",
+    "require_immutable_source_revision": true,
+    "license_scope": "each underlying file or work, including paired context and target",
+    "require_single_allowed_license": true,
+    "retain_attribution_and_notices": true,
+    "reject": [
+      "unknown or conflicting terms",
+      "copyleft",
+      "share-alike",
+      "NC",
+      "ND",
+      "no-training terms",
+      "synthetic or model-authored content",
+      "private traces",
+      "generated files",
+      "unlicensed embeds",
+      "personal or patient data"
+    ],
+    "review": "Require independent evidence for every true check; keep original notices in a private ledger.",
+    "routing": "One family per passage across the wave; match terms only propose candidates.",
+    "dedup": "Exact normalized text SHA-256 and near-duplicate clusters before splitting and chunking",
+    "validation_split": "First 64 bits of SHA-256(group_id UTF-8), big-endian, modulo 100 equals 0",
+    "heldout": {
+      "suites": [
+        "apps",
+        "arc_challenge",
+        "arc_easy",
+        "bfcl",
+        "boolq",
+        "codecontests",
+        "cruxeval",
+        "ds1000",
+        "hellaswag",
+        "humaneval",
+        "humaneval_plus",
+        "intercode",
+        "lambada",
+        "livecodebench",
+        "mbpp",
+        "mbpp_plus",
+        "mcp_universe",
+        "multipl_e",
+        "nl2bash",
+        "nl2sh_alfa",
+        "piqa",
+        "shio",
+        "tau2",
+        "winogrande"
+      ],
+      "additional_candidates": [
+        "swe_bench",
+        "cruxeval"
+      ],
+      "word_ngram": 13,
+      "exact_short": true,
+      "before_tokenization": true,
+      "blocked_hits": 0,
+      "proof": "DECONTAMINATION-PROOF.json"
+    }
+  },
+  "packing": {
+    "tokenizer": "tok32k_ml_v2",
+    "tokenizer_json_sha256": "4fd99c5408976bba5de83b7ad31ea21c2fecdf97e0e82b9916ebf497899166ba",
+    "dtype": "uint16",
+    "file_sep_token_id": 15,
+    "eos_token_id": 2,
+    "shard_tokens": 64000000,
+    "body": {
+      "code": "path + newline + text",
+      "text": "text",
+      "paired": "context unsupervised, original correction supervised"
+    },
+    "token_count_includes_framing": true,
+    "truncate": false,
+    "adapter": "writer_input",
+    "retain_private": [
+      "source notices",
+      "review and split evidence",
+      "doc_meta parquet",
+      "proof"
+    ],
+    "staging_checks": [
+      "complete",
+      "verify_manifest",
+      "check_doc_start_present",
+      "sidecar_specs_from_manifest",
+      "decoded_shard_leak_scan"
+    ]
+  },
+  "families": [
+    {
+      "name": "e31_regression_assertions",
+      "weight_millionths": 300000,
+      "sources": [
+        "pytest",
+        "sympy"
+      ],
+      "kind": "code",
+      "selection": "Human-authored tests documenting failures and intended corrections.",
+      "match_any_casefold": [
+        "assert",
+        "regression",
+        "raises"
+      ],
+      "extensions": [
+        ".py",
+        ".rst"
+      ],
+      "language": null,
+      "min_tokens": 16,
+      "max_tokens": 8192,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks",
+        "path"
+      ],
+      "required_checks": [
+        "rights_at_revision",
+        "file_or_work_license",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_clean",
+        "dedup_and_split",
+        "human_correction_provenance",
+        "headers_and_repository_agree"
+      ],
+      "writer": "v5.FamilyShardWriter with GroupSplitMixin",
+      "writer_family": "code",
+      "manifest": "e31_regression_assertions/manifest.json",
+      "loader": {
+        "fim_rate": 0.25,
+        "fim_spm_rate": 0.5,
+        "fim_mode": "random",
+        "loss_mask_sidecar": ""
+      },
+      "writer_sources": [
+        {
+          "name": "pytest",
+          "dataset_id": "github/pytest-dev/pytest",
+          "revision": "9ccaf9df2ba287d92b4e25588ec7dbe7e1d34ebc",
+          "family": "code",
+          "provenance": "human",
+          "licence_field": "per-file SPDX/header or reviewed repository notice"
+        },
+        {
+          "name": "sympy",
+          "dataset_id": "github/sympy/sympy",
+          "revision": "81f462d5af0068abe0afc91b503134f3e0f4dbf1",
+          "family": "code",
+          "provenance": "human",
+          "licence_field": "per-file SPDX/header or reviewed repository notice"
+        }
+      ]
+    },
+    {
+      "name": "e31_property_tests",
+      "weight_millionths": 250000,
+      "sources": [
+        "proptest",
+        "pytest"
+      ],
+      "kind": "code",
+      "selection": "Property-based counterexamples and checks.",
+      "match_any_casefold": [
+        "proptest",
+        "property",
+        "given",
+        "assert"
+      ],
+      "extensions": [
+        ".rs",
+        ".py",
+        ".rst"
+      ],
+      "language": null,
+      "min_tokens": 16,
+      "max_tokens": 8192,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks",
+        "path"
+      ],
+      "required_checks": [
+        "rights_at_revision",
+        "file_or_work_license",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_clean",
+        "dedup_and_split",
+        "human_correction_provenance",
+        "headers_and_repository_agree"
+      ],
+      "writer": "v5.FamilyShardWriter with GroupSplitMixin",
+      "writer_family": "code",
+      "manifest": "e31_property_tests/manifest.json",
+      "loader": {
+        "fim_rate": 0.25,
+        "fim_spm_rate": 0.5,
+        "fim_mode": "random",
+        "loss_mask_sidecar": ""
+      },
+      "writer_sources": [
+        {
+          "name": "proptest",
+          "dataset_id": "github/proptest-rs/proptest",
+          "revision": "16f810ab7d8d492ab61b5e868bf1dd413734382f",
+          "family": "code",
+          "provenance": "human",
+          "licence_field": "per-file SPDX/header or reviewed repository notice"
+        },
+        {
+          "name": "pytest",
+          "dataset_id": "github/pytest-dev/pytest",
+          "revision": "9ccaf9df2ba287d92b4e25588ec7dbe7e1d34ebc",
+          "family": "code",
+          "provenance": "human",
+          "licence_field": "per-file SPDX/header or reviewed repository notice"
+        }
+      ]
+    },
+    {
+      "name": "e31_fix_pairs",
+      "weight_millionths": 250000,
+      "sources": [
+        "pytest",
+        "proptest",
+        "sympy"
+      ],
+      "kind": "paired",
+      "selection": "A licensed before state and corresponding human-authored correction from the same file/work.",
+      "match_any_casefold": [],
+      "extensions": [
+        ".py",
+        ".rs",
+        ".rst"
+      ],
+      "language": null,
+      "min_tokens": 16,
+      "max_tokens": 8192,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks",
+        "path",
+        "context",
+        "context_revision",
+        "target_revision",
+        "context_url"
+      ],
+      "required_checks": [
+        "rights_at_revision",
+        "file_or_work_license",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_clean",
+        "dedup_and_split",
+        "human_correction_provenance",
+        "before_after_same_rights",
+        "headers_and_repository_agree",
+        "authored_pair_same_rights"
+      ],
+      "writer": "build_midtrain_shards",
+      "writer_family": null,
+      "manifest": "e31_fix_pairs/manifest.json",
+      "loader": {
+        "fim_rate": 0.0,
+        "loss_mask_sidecar": "lossmask"
+      }
+    },
+    {
+      "name": "e31_review_guidance",
+      "weight_millionths": 200000,
+      "sources": [
+        "pytest",
+        "sympy"
+      ],
+      "kind": "text",
+      "selection": "Original guidance on debugging, review and error recovery.",
+      "match_any_casefold": [
+        "debug",
+        "review",
+        "error",
+        "test"
+      ],
+      "extensions": [
+        ".rst"
+      ],
+      "language": null,
+      "min_tokens": 16,
+      "max_tokens": 8192,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks",
+        "path"
+      ],
+      "required_checks": [
+        "rights_at_revision",
+        "file_or_work_license",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_clean",
+        "dedup_and_split",
+        "human_correction_provenance",
+        "headers_and_repository_agree"
+      ],
+      "writer": "v5.FamilyShardWriter with GroupSplitMixin",
+      "writer_family": "open_licensed",
+      "manifest": "e31_review_guidance/manifest.json",
+      "loader": {
+        "fim_rate": 0.0,
+        "loss_mask_sidecar": ""
+      },
+      "writer_sources": [
+        {
+          "name": "pytest",
+          "dataset_id": "github/pytest-dev/pytest",
+          "revision": "9ccaf9df2ba287d92b4e25588ec7dbe7e1d34ebc",
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "per-file SPDX/header or reviewed repository notice"
+        },
+        {
+          "name": "sympy",
+          "dataset_id": "github/sympy/sympy",
+          "revision": "81f462d5af0068abe0afc91b503134f3e0f4dbf1",
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "per-file SPDX/header or reviewed repository notice"
+        }
+      ]
+    }
+  ]
+}

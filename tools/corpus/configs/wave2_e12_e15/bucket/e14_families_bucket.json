@@ -1,0 +1,37 @@
+[
+  {
+    "name": "e14_fiction",
+    "manifest": "/bucket/moe-16x1-v1/data/e14_fiction/manifest.json",
+    "weight": 0.280000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e14_dialogue",
+    "manifest": "/bucket/moe-16x1-v1/data/e14_dialogue/manifest.json",
+    "weight": 0.220000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e14_worldbuilding",
+    "manifest": "/bucket/moe-16x1-v1/data/e14_worldbuilding/manifest.json",
+    "weight": 0.170000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e14_style_tone",
+    "manifest": "/bucket/moe-16x1-v1/data/e14_style_tone/manifest.json",
+    "weight": 0.170000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": "lossmask"
+  },
+  {
+    "name": "e14_conversational_prose",
+    "manifest": "/bucket/moe-16x1-v1/data/e14_conversational_prose/manifest.json",
+    "weight": 0.160000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": ""
+  }
+]

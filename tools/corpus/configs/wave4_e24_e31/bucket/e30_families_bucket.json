@@ -1,0 +1,38 @@
+[
+  {
+    "name": "e30_statistical_models",
+    "manifest": "/bucket/moe-32x1-v1/data/e30_statistical_models/manifest.json",
+    "weight": 0.300000,
+    "fim_rate": 0.25,
+    "fim_spm_rate": 0.5,
+    "fim_mode": "random",
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e30_causal_inference",
+    "manifest": "/bucket/moe-32x1-v1/data/e30_causal_inference/manifest.json",
+    "weight": 0.200000,
+    "fim_rate": 0.25,
+    "fim_spm_rate": 0.5,
+    "fim_mode": "random",
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e30_data_pipelines",
+    "manifest": "/bucket/moe-32x1-v1/data/e30_data_pipelines/manifest.json",
+    "weight": 0.250000,
+    "fim_rate": 0.25,
+    "fim_spm_rate": 0.5,
+    "fim_mode": "random",
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e30_probability",
+    "manifest": "/bucket/moe-32x1-v1/data/e30_probability/manifest.json",
+    "weight": 0.250000,
+    "fim_rate": 0.25,
+    "fim_spm_rate": 0.5,
+    "fim_mode": "random",
+    "loss_mask_sidecar": ""
+  }
+]

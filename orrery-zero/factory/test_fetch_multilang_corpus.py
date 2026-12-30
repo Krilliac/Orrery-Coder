@@ -577,16 +577,93 @@ def test_empty_shard_is_not_a_schema_error(tmp_path):
     assert done == 1
 
 
+def _single_shard_cli(env, monkeypatch):
+    qf = env.root / "q.json"
+    qf.write_text(json.dumps({"quotas_mb": {"python": 1}}))
+    # GitHub uses a fixed shard list, not _list_files. Give the planner exactly
+    # the fixture unit and honor that unit in fetch; otherwise prefetch can
+    # truncate the current file while its Parquet reader is opening it.
+    monkeypatch.setattr(fm.Planner, "for_github",
+                        classmethod(lambda cls, seed, adapter: cls(adapter, {None: list(env.files)}, seed)))
+    return fm.main(["--revision", "a" * 40, "--source", "github-code-clean", "--out-dir", str(env.out),
+                    "--tmp-dir", str(env.tmp), "--quotas", str(qf)], fetch_factory=lambda *a: env.fetch)
+
+
+def _assert_no_shard_committed(env):
+    data = json.loads((env.out / "state.json").read_text(encoding="utf-8"))
+    assert data["processed"] == []
+    assert data["committed_sizes"] == {}
+    assert data["dedup_committed_bytes"] == 0
+    assert data["stats"]["shards_processed"] == 0
+    assert not list(env.out.glob("*.jsonl"))
+    assert not (env.tmp / "python/a.parquet").exists()
+
+
 def test_fail_closed_shard_exits_2_from_cli(tmp_path, monkeypatch, capsys):
     env = Env(tmp_path, {"python/a.parquet": gh_table([(good(1), "Klingon", "mit")])})
-    qf = tmp_path / "q.json"
-    qf.write_text(json.dumps({"quotas_mb": {"python": 1}}))
-    monkeypatch.setattr(fm, "_list_files", lambda a: ["python/a.parquet"])
-    rc = fm.main(["--revision", "a" * 40, "--source", "github-code-clean", "--out-dir", str(env.out),
-                  "--tmp-dir", str(env.tmp), "--quotas", str(qf)],
-                 fetch_factory=lambda *a: (lambda unit: env.fetch(("", "python/a.parquet", None))))
-    assert rc == 2
+    assert _single_shard_cli(env, monkeypatch) == 2
     assert "schema error" in capsys.readouterr().err
+    _assert_no_shard_committed(env)
+
+
+@pytest.mark.parametrize("invalid_bytes", [b"", b"not a parquet file"])
+def test_malformed_parquet_exits_2_from_cli(tmp_path, monkeypatch, capsys, invalid_bytes):
+    env = Env(tmp_path, {"python/a.parquet": gh_table([(good(1), "Python", "mit")])})
+    (env.src / "python/a.parquet").write_bytes(invalid_bytes)
+    real_parquet = pq.ParquetFile
+    real_cleanup = fm.cleanup_download
+    inputs = []
+    closed_at_cleanup = []
+
+    def track_parquet(source):
+        inputs.append(source)
+        return real_parquet(source)
+
+    def track_cleanup(tmp_dir, filename):
+        # On Windows an open source handle prevents unlinking a download.
+        # Check the lifetime at the cleanup boundary even on POSIX, which
+        # permits unlinking open files and would otherwise miss the leak.
+        closed_at_cleanup.append([getattr(source, "closed", False) for source in inputs])
+        return real_cleanup(tmp_dir, filename)
+
+    monkeypatch.setattr(pq, "ParquetFile", track_parquet)
+    monkeypatch.setattr(fm, "cleanup_download", track_cleanup)
+    assert _single_shard_cli(env, monkeypatch) == 2
+    assert closed_at_cleanup == [[True]]
+    err = capsys.readouterr().err
+    assert "schema error: shard a.parquet: invalid Parquet data" in err
+    _assert_no_shard_committed(env)
+
+
+def test_parquet_read_failure_does_not_commit_partial_shard(tmp_path, monkeypatch, capsys):
+    env = Env(tmp_path, {"python/a.parquet": gh_table([(good(1), "Python", "mit")])})
+    real = pq.ParquetFile
+    yielded = []
+
+    class MalformedParquet:
+        def __init__(self, path):
+            self.inner = real(path)
+            self.schema_arrow = self.inner.schema_arrow
+            self.num_row_groups = self.inner.num_row_groups
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.inner.close()
+
+        def iter_batches(self, **kwargs):
+            yield next(self.inner.iter_batches(**kwargs))
+            yielded.append(True)
+            raise pa.ArrowInvalid("private payload from broken column")
+
+    monkeypatch.setattr(pq, "ParquetFile", MalformedParquet)
+    assert _single_shard_cli(env, monkeypatch) == 2
+    err = capsys.readouterr().err
+    assert yielded == [True]  # the first valid batch reached staging
+    assert "schema error: shard a.parquet: invalid Parquet data" in err
+    assert "private payload" not in err
+    _assert_no_shard_committed(env)
 
 
 def test_commit_retries_transient_open_failure(tmp_path, monkeypatch):

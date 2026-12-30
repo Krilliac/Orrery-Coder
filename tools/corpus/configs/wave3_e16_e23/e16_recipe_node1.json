@@ -1,0 +1,326 @@
+{
+  "schema_version": 1,
+  "expert": "E16",
+  "specialty": "JVM & Enterprise Backend",
+  "profile": "node1",
+  "storage_root": "/srv/orrery/moe-32x1-v1",
+  "status": "recipe_ready_corpus_admission_blocked_until_pinned",
+  "topics": [
+    "Java",
+    "Kotlin",
+    "Scala",
+    "distributed services",
+    "enterprise backend"
+  ],
+  "coverage_limits": [
+    "Candidate application/framework code is selected; proprietary enterprise applications and JVM runtime binaries are excluded."
+  ],
+  "sources": [
+    {
+      "id": "spring-projects/spring-framework",
+      "url": "https://github.com/spring-projects/spring-framework",
+      "revision": null,
+      "admission_status": "blocked_until_revision_pinned",
+      "license": "Apache-2.0",
+      "license_url": "https://github.com/spring-projects/spring-framework/blob/main/LICENSE.txt",
+      "license_evidence_status": "project_license_observed_file_license_review_required",
+      "license_sha256": null,
+      "include_globs": [
+        "spring-core/src/main/**",
+        "spring-context/src/main/**",
+        "spring-web/src/main/**",
+        "framework-docs/**"
+      ],
+      "exclude_globs": [
+        "**/vendor/**",
+        "**/third_party/**",
+        "**/thirdparty/**",
+        "**/external/**",
+        "**/generated/**",
+        "**/assets/**",
+        "**/weights/**",
+        "**/checkpoints/**",
+        "**/datasets/**",
+        "**/testdata/**",
+        "**/fixtures/**",
+        "**/benchmarks/**",
+        "**/HumanEval/**",
+        "**/MBPP/**",
+        "**/cryptanalysis/**",
+        "**/attacks/**",
+        "**/exploits/**"
+      ],
+      "file_license_required": true,
+      "attribution_required": true,
+      "preserve_license_and_notice": true
+    },
+    {
+      "id": "ktorio/ktor",
+      "url": "https://github.com/ktorio/ktor",
+      "revision": null,
+      "admission_status": "blocked_until_revision_pinned",
+      "license": "Apache-2.0",
+      "license_url": "https://github.com/ktorio/ktor/blob/main/LICENSE",
+      "license_evidence_status": "project_license_observed_file_license_review_required",
+      "license_sha256": null,
+      "include_globs": [
+        "ktor-server/**",
+        "ktor-client/**",
+        "ktor-http/**"
+      ],
+      "exclude_globs": [
+        "**/vendor/**",
+        "**/third_party/**",
+        "**/thirdparty/**",
+        "**/external/**",
+        "**/generated/**",
+        "**/assets/**",
+        "**/weights/**",
+        "**/checkpoints/**",
+        "**/datasets/**",
+        "**/testdata/**",
+        "**/fixtures/**",
+        "**/benchmarks/**",
+        "**/HumanEval/**",
+        "**/MBPP/**",
+        "**/cryptanalysis/**",
+        "**/attacks/**",
+        "**/exploits/**"
+      ],
+      "file_license_required": true,
+      "attribution_required": true,
+      "preserve_license_and_notice": true
+    },
+    {
+      "id": "apache/pekko",
+      "url": "https://github.com/apache/pekko",
+      "revision": null,
+      "admission_status": "blocked_until_revision_pinned",
+      "license": "Apache-2.0",
+      "license_url": "https://github.com/apache/pekko/blob/main/LICENSE",
+      "license_evidence_status": "project_license_observed_file_license_review_required",
+      "license_sha256": null,
+      "include_globs": [
+        "actor/src/main/**",
+        "remote/src/main/**",
+        "cluster/src/main/**",
+        "docs/src/main/**"
+      ],
+      "exclude_globs": [
+        "**/vendor/**",
+        "**/third_party/**",
+        "**/thirdparty/**",
+        "**/external/**",
+        "**/generated/**",
+        "**/assets/**",
+        "**/weights/**",
+        "**/checkpoints/**",
+        "**/datasets/**",
+        "**/testdata/**",
+        "**/fixtures/**",
+        "**/benchmarks/**",
+        "**/HumanEval/**",
+        "**/MBPP/**",
+        "**/cryptanalysis/**",
+        "**/attacks/**",
+        "**/exploits/**"
+      ],
+      "file_license_required": true,
+      "attribution_required": true,
+      "preserve_license_and_notice": true
+    }
+  ],
+  "families": [
+    {
+      "name": "e16_spring_projects_spring_framework_clean",
+      "source_ids": [
+        "spring-projects/spring-framework"
+      ],
+      "weight": 0.450000,
+      "train_token_target": 450000000,
+      "manifest": "/srv/orrery/moe-32x1-v1/data/e16_spring_projects_spring_framework_clean/manifest.json"
+    },
+    {
+      "name": "e16_ktorio_ktor_clean",
+      "source_ids": [
+        "ktorio/ktor"
+      ],
+      "weight": 0.350000,
+      "train_token_target": 350000000,
+      "manifest": "/srv/orrery/moe-32x1-v1/data/e16_ktorio_ktor_clean/manifest.json"
+    },
+    {
+      "name": "e16_apache_pekko_clean",
+      "source_ids": [
+        "apache/pekko"
+      ],
+      "weight": 0.200000,
+      "train_token_target": 200000000,
+      "manifest": "/srv/orrery/moe-32x1-v1/data/e16_apache_pekko_clean/manifest.json"
+    }
+  ],
+  "builder": {
+    "implementation_contract": "offline_text_jsonl_v1",
+    "cpu_only": true,
+    "environment": {
+      "CUDA_VISIBLE_DEVICES": "-1"
+    },
+    "fetch_sources": false,
+    "execute_source_code": false,
+    "allowed_text_extensions": [
+      ".md",
+      ".rst",
+      ".txt",
+      ".adoc",
+      ".py",
+      ".c",
+      ".cc",
+      ".cpp",
+      ".h",
+      ".hpp",
+      ".rs",
+      ".go",
+      ".sh",
+      ".yaml",
+      ".yml",
+      ".json",
+      ".toml",
+      ".tf",
+      ".hcl",
+      ".hlsl",
+      ".glsl",
+      ".wgsl",
+      ".vert",
+      ".frag",
+      ".comp",
+      ".cu",
+      ".cuh",
+      ".hip",
+      ".cmake",
+      ".cs",
+      ".usf",
+      ".ush",
+      ".java",
+      ".kt",
+      ".kts",
+      ".scala",
+      ".sbt",
+      ".groovy",
+      ".gradle",
+      ".xml",
+      ".properties",
+      ".proto",
+      ".csproj",
+      ".props",
+      ".targets",
+      ".sln",
+      ".ps1",
+      ".psm1",
+      ".psd1",
+      ".idl",
+      ".rc",
+      ".sql",
+      ".v",
+      ".sv",
+      ".vh",
+      ".svh",
+      ".vhd",
+      ".vhdl",
+      ".s",
+      ".asm",
+      ".ld",
+      ".dts",
+      ".dtsi",
+      ".conf",
+      ".cfg",
+      ".ini",
+      ".ipynb"
+    ],
+    "max_document_bytes": 1048576,
+    "encoding": "utf-8-strict",
+    "exclude_components": [
+      ".git",
+      "assets",
+      "build",
+      "checkpoints",
+      "datasets",
+      "dependencies",
+      "dist",
+      "extern",
+      "external",
+      "generated",
+      "models",
+      "node_modules",
+      "third-party",
+      "third_party",
+      "thirdparty",
+      "vendor",
+      "vendored",
+      "weights"
+    ],
+    "reject_unknown_file_license": true,
+    "preserve_license_and_notice": true,
+    "provenance_fields": [
+      "text",
+      "source_id",
+      "source_path",
+      "source_revision",
+      "license",
+      "attribution",
+      "file_license_evidence"
+    ],
+    "file_license_evidence_schema": {
+      "license": "same SPDX license as row",
+      "license_sha256": "same 64-hex SHA256 as pinned source license",
+      "reviewed": true
+    },
+    "document_framing": "file_sep + source_path + newline + text + eos",
+    "dedup": {
+      "exact": "sha256_normalized_text",
+      "near_duplicate": "required_external_minhash_before_tokenization",
+      "cross_expert_global_index": true
+    },
+    "split": {
+      "unit": "source_revision_repository",
+      "train_fraction": "0.990000",
+      "validation_fraction": "0.010000",
+      "seed": 3811
+    },
+    "decontamination": {
+      "required_eval_reference": true,
+      "normalized_word_ngram": 13,
+      "drop_entire_document": true
+    },
+    "tokenizer": {
+      "relative_dir": "../../tok32k_ml_v2",
+      "require_sha256_match": true
+    },
+    "manifest_gates": [
+      "complete=true",
+      "nonempty train_shards",
+      "positive train token count",
+      "tokenizer SHA256 match",
+      "document start token check",
+      "license/provenance check",
+      "eval decontamination",
+      "leak scan"
+    ],
+    "permitted_licenses": [
+      "Apache-2.0",
+      "BSD-2-Clause",
+      "BSD-3-Clause",
+      "CC-BY-4.0",
+      "CC0-1.0",
+      "ISC",
+      "MIT"
+    ],
+    "security_scope": "defensive auditing, secure implementation, established cryptographic API use and remediation",
+    "excluded_security_content": [
+      "cryptanalysis",
+      "cryptographic protection bypass",
+      "exploit payloads",
+      "credential dumps"
+    ],
+    "publication": "private_staging_only_separate_publication_review_required"
+  }
+}

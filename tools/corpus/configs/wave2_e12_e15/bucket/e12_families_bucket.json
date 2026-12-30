@@ -1,0 +1,47 @@
+[
+  {
+    "name": "e12_flutter_dart",
+    "manifest": "/bucket/moe-16x1-v1/data/e12_flutter_dart/manifest.json",
+    "weight": 0.240000,
+    "fim_rate": 0.25,
+    "fim_spm_rate": 0.5,
+    "fim_mode": "random",
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e12_swift_ui",
+    "manifest": "/bucket/moe-16x1-v1/data/e12_swift_ui/manifest.json",
+    "weight": 0.190000,
+    "fim_rate": 0.25,
+    "fim_spm_rate": 0.5,
+    "fim_mode": "random",
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e12_kotlin_android",
+    "manifest": "/bucket/moe-16x1-v1/data/e12_kotlin_android/manifest.json",
+    "weight": 0.210000,
+    "fim_rate": 0.25,
+    "fim_spm_rate": 0.5,
+    "fim_mode": "random",
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e12_react_native",
+    "manifest": "/bucket/moe-16x1-v1/data/e12_react_native/manifest.json",
+    "weight": 0.200000,
+    "fim_rate": 0.25,
+    "fim_spm_rate": 0.5,
+    "fim_mode": "random",
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e12_css_a11y",
+    "manifest": "/bucket/moe-16x1-v1/data/e12_css_a11y/manifest.json",
+    "weight": 0.160000,
+    "fim_rate": 0.25,
+    "fim_spm_rate": 0.5,
+    "fim_mode": "random",
+    "loss_mask_sidecar": ""
+  }
+]

@@ -1,0 +1,58 @@
+[
+  {
+    "name": "e10_godotengine_godot_clean",
+    "manifest": "/bucket/moe-16x1-v1/data/e10_godotengine_godot_clean/manifest.json",
+    "weight": 0.200000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e10_microsoft_directx_graphics_samples_clean",
+    "manifest": "/bucket/moe-16x1-v1/data/e10_microsoft_directx_graphics_samples_clean/manifest.json",
+    "weight": 0.180000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e10_khronosgroup_vulkan_samples_clean",
+    "manifest": "/bucket/moe-16x1-v1/data/e10_khronosgroup_vulkan_samples_clean/manifest.json",
+    "weight": 0.150000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e10_isl_org_open3d_clean",
+    "manifest": "/bucket/moe-16x1-v1/data/e10_isl_org_open3d_clean/manifest.json",
+    "weight": 0.100000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e10_bkaradzic_bgfx_clean",
+    "manifest": "/bucket/moe-16x1-v1/data/e10_bkaradzic_bgfx_clean/manifest.json",
+    "weight": 0.070000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e10_google_dawn_clean",
+    "manifest": "/bucket/moe-16x1-v1/data/e10_google_dawn_clean/manifest.json",
+    "weight": 0.100000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e10_cesiumgs_cesium_unreal_clean",
+    "manifest": "/bucket/moe-16x1-v1/data/e10_cesiumgs_cesium_unreal_clean/manifest.json",
+    "weight": 0.100000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e10_cesiumgs_cesium_unity_clean",
+    "manifest": "/bucket/moe-16x1-v1/data/e10_cesiumgs_cesium_unity_clean/manifest.json",
+    "weight": 0.100000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  }
+]

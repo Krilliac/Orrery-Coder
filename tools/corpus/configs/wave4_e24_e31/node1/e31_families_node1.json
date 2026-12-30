@@ -1,0 +1,34 @@
+[
+  {
+    "name": "e31_regression_assertions",
+    "manifest": "/data/orrery/moe-32x1/e31_packs/e31_regression_assertions/manifest.json",
+    "weight": 0.300000,
+    "fim_rate": 0.25,
+    "fim_spm_rate": 0.5,
+    "fim_mode": "random",
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e31_property_tests",
+    "manifest": "/data/orrery/moe-32x1/e31_packs/e31_property_tests/manifest.json",
+    "weight": 0.250000,
+    "fim_rate": 0.25,
+    "fim_spm_rate": 0.5,
+    "fim_mode": "random",
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e31_fix_pairs",
+    "manifest": "/data/orrery/moe-32x1/e31_packs/e31_fix_pairs/manifest.json",
+    "weight": 0.250000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": "lossmask"
+  },
+  {
+    "name": "e31_review_guidance",
+    "manifest": "/data/orrery/moe-32x1/e31_packs/e31_review_guidance/manifest.json",
+    "weight": 0.200000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": ""
+  }
+]
