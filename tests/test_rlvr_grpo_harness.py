@@ -414,3 +414,47 @@ def test_worker_memory_validation_and_bounded_pipe_drain():
     assert ok.status == "pass" and ok.reward == 1.0
     if os.name == "nt":
         assert ok.mem_limit_enforced is True
+
+
+@pytest.mark.parametrize(
+    "forged_stdout",
+    [
+        "",
+        '{"ok": true, "nonce": "00000000000000000000000000000000"}\n',
+        '{"ok": false}\n',
+    ],
+)
+def test_code_reward_rejects_exit_zero_without_authenticated_nonce_receipt(monkeypatch, forged_stdout):
+    real_popen = h.subprocess.Popen
+
+    def fake_zero_worker(args, **kwargs):
+        # Replace worker invocation with an isolated exit-0 child emitting unauthenticated stdout
+        spoof_args = [
+            sys.executable,
+            "-I",
+            "-S",
+            "-B",
+            "-c",
+            f"import sys; sys.stdout.write({forged_stdout!r}); sys.stdout.flush(); raise SystemExit(0)",
+        ]
+        return real_popen(spoof_args, **kwargs)
+
+    monkeypatch.setattr(h.subprocess, "Popen", fake_zero_worker)
+    res = h.code_reward("def f(x):\n    return x + 1", "assert f(2) == 3")
+    assert res.status == "worker_error"
+    assert res.exit_code == 0
+    assert res.reward == 0.0
+    with pytest.raises(RuntimeError, match="exited unexpectedly"):
+        h.score_group(h.CodeTask("assert f(2) == 3"), [completion("def f(x):\n    return x + 1")])
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Job Object containment failure path")
+def test_windows_rlvr_uncontained_child_is_killed_without_resume(monkeypatch):
+    resumed = []
+    monkeypatch.setattr(h, "_assign_windows_worker_job", lambda child, mem: (None, False))
+    monkeypatch.setattr(h, "_resume_windows_child", lambda *a, **kw: resumed.append(a))
+    res = h.code_reward("def f():\n    return 1", "assert f() == 1")
+    assert res.status == "worker_error"
+    assert res.reward == 0.0
+    assert res.mem_limit_enforced is False
+    assert resumed == []

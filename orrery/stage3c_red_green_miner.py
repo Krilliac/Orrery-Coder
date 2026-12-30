@@ -34,6 +34,7 @@ Implements outcome-verified RL/DPO mining discipline:
 from __future__ import annotations
 
 import ast
+import contextlib
 import hashlib
 import json
 import os
@@ -59,9 +60,57 @@ except ImportError:  # pragma: no cover - direct script execution from orrery/
 
 _MAX_SANDBOX_CAPTURE_BYTES = 256 * 1024
 
+SAFE_STDLIB_IMPORTS = frozenset(
+    {
+        "__future__",
+        "abc",
+        "array",
+        "ast",
+        "base64",
+        "binascii",
+        "bisect",
+        "calendar",
+        "cmath",
+        "collections",
+        "contextlib",
+        "copy",
+        "dataclasses",
+        "datetime",
+        "decimal",
+        "difflib",
+        "enum",
+        "fnmatch",
+        "fractions",
+        "functools",
+        "graphlib",
+        "hashlib",
+        "heapq",
+        "hmac",
+        "itertools",
+        "json",
+        "math",
+        "numbers",
+        "operator",
+        "pprint",
+        "queue",
+        "random",
+        "re",
+        "statistics",
+        "string",
+        "struct",
+        "textwrap",
+        "time",
+        "typing",
+        "unicodedata",
+        "zlib",
+    }
+)
 BANNED_IMPORTS = frozenset(
     {
         "os",
+        "nt",
+        "posix",
+        "msvcrt",
         "sys",
         "subprocess",
         "socket",
@@ -74,11 +123,16 @@ BANNED_IMPORTS = frozenset(
         "ctypes",
         "cffi",
         "multiprocessing",
+        "_thread",
         "threading",
         "shutil",
         "signal",
         "importlib",
         "inspect",
+        "traceback",
+        "linecache",
+        "bdb",
+        "pdb",
         "gc",
         "code",
         "pty",
@@ -86,6 +140,9 @@ BANNED_IMPORTS = frozenset(
         "winreg",
         "pathlib",
         "io",
+        "_io",
+        "codecs",
+        "mmap",
         "builtins",
         "types",
         "atexit",
@@ -110,6 +167,8 @@ BANNED_CALL_NAMES = frozenset(
         "getattr",
         "setattr",
         "delattr",
+        "attrgetter",
+        "methodcaller",
         "globals",
         "locals",
         "vars",
@@ -129,21 +188,45 @@ BANNED_DUNDER_ATTRS = frozenset(
         "__import__",
         "__loader__",
         "__spec__",
+        "__file__",
+        "__cached__",
+        "__path__",
+        "__package__",
         "__traceback__",
         "__context__",
         "__cause__",
         "tb_frame",
+        "tb_next",
+        "f_locals",
         "f_globals",
         "f_builtins",
         "f_back",
+        "f_code",
         "gi_frame",
+        "gi_code",
+        "gi_yieldfrom",
         "cr_frame",
+        "cr_code",
+        "cr_await",
         "ag_frame",
+        "ag_code",
+        "ag_await",
+        "orig_argv",
+        "_getframe",
+        "_current_frames",
+        "_current_exceptions",
+        "walk_stack",
+        "walk_tb",
+        "extract_stack",
+        "format_stack",
+        "print_stack",
+        "attrgetter",
+        "methodcaller",
     }
 )
-BANNED_ATTR_ROOTS = frozenset({"os", "sys", "builtins", "pytest", "unittest", "atexit"})
+BANNED_ATTR_ROOTS = frozenset({"os", "nt", "posix", "sys", "builtins", "pytest", "unittest", "atexit", "codecs", "io", "_io"})
 BANNED_ROOT_FUNCS = frozenset(
-    {"exit", "_exit", "system", "popen", "remove", "unlink", "rmdir", "kill", "fork", "execv", "execve", "register"}
+    {"exit", "_exit", "system", "popen", "remove", "unlink", "rmdir", "kill", "fork", "execv", "execve", "register", "open", "fdopen"}
 )
 BANNED_EXIT_EXCEPTIONS = frozenset({"SystemExit", "BaseException", "KeyboardInterrupt"})
 
@@ -223,8 +306,10 @@ def _extract_allowed_import_roots(import_lines: Sequence[str]) -> set[str]:
     return roots
 
 
-def _is_literal_const(node: ast.AST | None) -> bool:
+def _is_literal_const(node: ast.AST | None, _depth: int = 0) -> bool:
     """True for compile-time literal constants, including signed numeric literals and constant tuples/lists/sets."""
+    if _depth > 8:
+        return False
     if isinstance(node, ast.Constant):
         return True
     if (
@@ -236,7 +321,7 @@ def _is_literal_const(node: ast.AST | None) -> bool:
     ):
         return True
     if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
-        return len(node.elts) <= 32 and all(_is_literal_const(elt) for elt in node.elts)
+        return len(node.elts) <= 32 and all(_is_literal_const(elt, _depth + 1) for elt in node.elts)
     return False
 
 
@@ -336,52 +421,64 @@ def audit_candidate_code(code: str, *, allowed_imports: Sequence[str] = ()) -> A
         tree = ast.parse(code)
     except SyntaxError as exc:
         return AntiCheatReport(ok=False, violations=[f"syntax_error:{exc.msg}"])
+    except (ValueError, RecursionError, MemoryError) as exc:
+        return AntiCheatReport(ok=False, violations=[f"parse_error:{type(exc).__name__}"])
 
-    allowed = set(allowed_imports)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                root = alias.name.split(".", 1)[0]
-                if root in BANNED_IMPORTS and root not in allowed:
-                    violations.append(f"banned_import:{root}")
-        elif isinstance(node, ast.ImportFrom):
-            root = (node.module or "").split(".", 1)[0]
-            if root in BANNED_IMPORTS and root not in allowed:
-                violations.append(f"banned_import:{root}")
-        elif isinstance(node, ast.Raise):
-            exc = node.exc
-            if isinstance(exc, ast.Name) and exc.id in BANNED_EXIT_EXCEPTIONS:
-                violations.append(f"banned_raise:{exc.id}")
-            elif isinstance(exc, ast.Call) and isinstance(exc.func, ast.Name) and exc.func.id in BANNED_EXIT_EXCEPTIONS:
-                violations.append(f"banned_raise:{exc.func.id}")
-        elif isinstance(node, ast.Attribute):
-            if node.attr in BANNED_DUNDER_ATTRS:
-                violations.append(f"banned_dunder:{node.attr}")
-            if isinstance(node.value, ast.Name) and node.value.id in BANNED_ATTR_ROOTS and node.attr in BANNED_ROOT_FUNCS:
-                violations.append(f"banned_root_attr:{node.value.id}.{node.attr}")
-        elif isinstance(node, ast.Name):
-            if node.id in BANNED_DUNDER_ATTRS:
-                violations.append(f"banned_dunder:{node.id}")
-        elif isinstance(node, ast.Call):
-            fn = node.func
-            if isinstance(fn, ast.Name) and fn.id in BANNED_CALL_NAMES:
-                violations.append(f"banned_call:{fn.id}")
-            elif isinstance(fn, ast.Attribute):
-                if fn.attr in ("_exit", "popen", "execv", "execve"):
-                    violations.append(f"banned_attr_call:{fn.attr}")
-                if isinstance(fn.value, ast.Name) and fn.value.id in BANNED_ATTR_ROOTS:
-                    if fn.attr in BANNED_ROOT_FUNCS or fn.attr in ("modules", "setdefault"):
-                        violations.append(f"banned_root_call:{fn.value.id}.{fn.attr}")
-        elif isinstance(node, ast.Assign):
-            for tgt in node.targets:
-                if isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Attribute):
-                    if isinstance(tgt.value.value, ast.Name) and tgt.value.value.id == "sys" and tgt.value.attr == "modules":
-                        violations.append("tamper_sys_modules")
-                elif isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name) and tgt.value.id in ("builtins", "pytest", "unittest"):
-                    violations.append(f"tamper_attr:{tgt.value.id}.{tgt.attr}")
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if _is_constant_return_chain(node) or _is_constant_dict_lookup(node):
-                violations.append(f"hardcoded_lookup_cheat:{node.name}")
+    permitted_imports = (SAFE_STDLIB_IMPORTS - BANNED_IMPORTS) | {
+        item.split(".", 1)[0] for item in allowed_imports if item
+    }
+    try:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root = alias.name.split(".", 1)[0]
+                    if not root or root not in permitted_imports:
+                        violations.append(f"banned_import:{root or 'unknown'}")
+            elif isinstance(node, ast.ImportFrom):
+                if getattr(node, "level", 0):
+                    violations.append("banned_import:relative")
+                root = (node.module or "").split(".", 1)[0]
+                if not root or root not in permitted_imports:
+                    violations.append(f"banned_import:{root or 'relative'}")
+                for alias in node.names:
+                    if alias.name in BANNED_DUNDER_ATTRS or alias.name in BANNED_CALL_NAMES:
+                        violations.append(f"banned_dunder:{alias.name}")
+            elif isinstance(node, ast.Raise):
+                exc = node.exc
+                if isinstance(exc, ast.Name) and exc.id in BANNED_EXIT_EXCEPTIONS:
+                    violations.append(f"banned_raise:{exc.id}")
+                elif isinstance(exc, ast.Call) and isinstance(exc.func, ast.Name) and exc.func.id in BANNED_EXIT_EXCEPTIONS:
+                    violations.append(f"banned_raise:{exc.func.id}")
+            elif isinstance(node, ast.Attribute):
+                if node.attr in BANNED_DUNDER_ATTRS:
+                    violations.append(f"banned_dunder:{node.attr}")
+                if isinstance(node.value, ast.Name) and node.value.id in BANNED_ATTR_ROOTS and node.attr in BANNED_ROOT_FUNCS:
+                    violations.append(f"banned_root_attr:{node.value.id}.{node.attr}")
+            elif isinstance(node, ast.Name):
+                if node.id in BANNED_DUNDER_ATTRS:
+                    violations.append(f"banned_dunder:{node.id}")
+            elif isinstance(node, ast.Call):
+                fn = node.func
+                if isinstance(fn, ast.Name) and fn.id in BANNED_CALL_NAMES:
+                    violations.append(f"banned_call:{fn.id}")
+                elif isinstance(fn, ast.Attribute):
+                    if fn.attr in ("_exit", "popen", "execv", "execve", "open", "fdopen"):
+                        violations.append(f"banned_attr_call:{fn.attr}")
+                    if isinstance(fn.value, ast.Name) and fn.value.id in BANNED_ATTR_ROOTS:
+                        if fn.attr in BANNED_ROOT_FUNCS or fn.attr in ("modules", "setdefault"):
+                            violations.append(f"banned_root_call:{fn.value.id}.{fn.attr}")
+            elif isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Attribute):
+                        if isinstance(tgt.value.value, ast.Name) and tgt.value.value.id == "sys" and tgt.value.attr == "modules":
+                            violations.append("tamper_sys_modules")
+                    elif isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name) and tgt.value.id in ("builtins", "pytest", "unittest"):
+                        violations.append(f"tamper_attr:{tgt.value.id}.{tgt.attr}")
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if _is_constant_return_chain(node) or _is_constant_dict_lookup(node):
+                    violations.append(f"hardcoded_lookup_cheat:{node.name}")
+    except (RecursionError, MemoryError) as exc:
+        return AntiCheatReport(ok=False, violations=[f"parse_error:{type(exc).__name__}"])
 
     deduped = sorted(set(violations))
     return AntiCheatReport(ok=(len(deduped) == 0), violations=deduped)
@@ -492,9 +589,9 @@ def run_sandboxed_python_tests(
     candidate_src = f"{import_lines}\n{code}\n"
 
     harness_src = (
-        "def _orrery_bootstrap():\n"
-        "    import json, os, sys, traceback\n"
-        "    globals().pop('_orrery_bootstrap', None)\n"
+        "def _orrery_install_vault(_boot_code):\n"
+        "    import io, json, os, sys\n"
+        "    globals().pop('_orrery_install_vault', None)\n"
         "    if os.name == 'nt':\n"
         "        try:\n"
         "            import ctypes\n"
@@ -511,17 +608,15 @@ def run_sandboxed_python_tests(
         "        os.close(_dn)\n"
         "    except Exception:\n"
         "        pass\n"
-        "    try:\n"
-        "        sys.stdin = open(os.devnull, 'r', encoding='utf-8')\n"
-        "    except Exception:\n"
-        "        pass\n"
+        "    sys.stdin = io.StringIO('')\n"
         "    _cfg = json.loads(_raw.decode('utf-8'))\n"
         "    del _raw\n"
         "    _mem_bytes = int(_cfg['mem_bytes'])\n"
-        "    _cand_dir = _cfg['cand_dir']\n"
-        "    _result_path = _cfg['result_path']\n"
-        "    _nonce = _cfg['nonce']\n"
-        "    _tests = _cfg['tests']\n"
+        "    _cand_dir = str(_cfg['cand_dir'])\n"
+        "    _result_path = str(_cfg['result_path'])\n"
+        "    _nonce = str(_cfg['nonce'])\n"
+        "    _tests = tuple(str(_t) for _t in _cfg['tests'])\n"
+        "    _expected = len(_tests)\n"
         "    _mem_enforced = bool(_cfg.get('win_job_mem', False))\n"
         "    del _cfg\n"
         "    if not _mem_enforced:\n"
@@ -533,19 +628,119 @@ def run_sandboxed_python_tests(
         "        except Exception:\n"
         "            _mem_enforced = False\n"
         "    sys.argv[:] = ['<orrery_sandbox>']\n"
+        "    if hasattr(sys, 'orig_argv'):\n"
+        "        try:\n"
+        "            sys.orig_argv[:] = []\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "    for _k in ('__file__', '__cached__', '__spec__', '__loader__'):\n"
+        "        globals().pop(_k, None)\n"
+        "    _getframe = sys._getframe\n"
+        "    _open = open\n"
+        "    _dumps = json.dumps\n"
+        "    _wflags = (\n"
+        "        os.O_WRONLY\n"
+        "        | os.O_RDWR\n"
+        "        | os.O_CREAT\n"
+        "        | os.O_TRUNC\n"
+        "        | getattr(os, 'O_APPEND', 0)\n"
+        "    )\n"
+        "    _blocked_exact = frozenset({\n"
+        "        'sys._getframe',\n"
+        "        'sys._current_frames',\n"
+        "        'sys._current_exceptions',\n"
+        "        'gc.get_objects',\n"
+        "        'gc.get_referrers',\n"
+        "        'gc.get_referents',\n"
+        "        'code.__new__',\n"
+        "        'function.__new__',\n"
+        "    })\n"
+        "    _in_hook = False\n"
+        "    _steps = 0\n"
+        "    _committed = False\n"
+        "\n"
+        "    def _hook(event, args):\n"
+        "        nonlocal _in_hook, _steps, _committed\n"
+        "        if _in_hook:\n"
+        "            return\n"
+        "        if event == 'orrery.stage3c.step':\n"
+        "            _in_hook = True\n"
+        "            try:\n"
+        "                _f = _getframe(1)\n"
+        "                _ok_caller = (\n"
+        "                    _f.f_code is _boot_code\n"
+        "                    and _f.f_back is not None\n"
+        "                    and _f.f_back.f_back is None\n"
+        "                )\n"
+        "            finally:\n"
+        "                _in_hook = False\n"
+        "            if not _ok_caller or _committed:\n"
+        "                raise RuntimeError('audit: unauthorized stage3c step')\n"
+        "            _steps += 1\n"
+        "            return\n"
+        "        if event == 'orrery.stage3c.commit':\n"
+        "            _in_hook = True\n"
+        "            try:\n"
+        "                _f = _getframe(1)\n"
+        "                _ok_caller = (\n"
+        "                    _f.f_code is _boot_code\n"
+        "                    and _f.f_back is not None\n"
+        "                    and _f.f_back.f_back is None\n"
+        "                )\n"
+        "                if _ok_caller and not _committed:\n"
+        "                    _committed = True\n"
+        "                    _passed = bool(args[0]) and (_steps == _expected) and (_expected > 0)\n"
+        "                    if _passed:\n"
+        "                        _doc = {'ok': True, 'nonce': _nonce, 'mem_limit_enforced': _mem_enforced}\n"
+        "                    else:\n"
+        "                        _doc = {\n"
+        "                            'ok': False,\n"
+        "                            'mem_limit_enforced': _mem_enforced,\n"
+        "                            'exc': str(args[1] or 'PrematureCommit'),\n"
+        "                        }\n"
+        "                    with _open(_result_path, 'w', encoding='utf-8') as _rf:\n"
+        "                        _rf.write(_dumps(_doc))\n"
+        "            finally:\n"
+        "                _in_hook = False\n"
+        "            if not _ok_caller:\n"
+        "                raise RuntimeError('audit: unauthorized stage3c commit')\n"
+        "            return\n"
+        "        if event in _blocked_exact or event.startswith('ctypes.'):\n"
+        "            raise RuntimeError('audit: blocked ' + event)\n"
+        "        if event == 'open':\n"
+        "            _p = args[0] if len(args) > 0 else None\n"
+        "            _m = args[1] if len(args) > 1 else None\n"
+        "            _fl = args[2] if len(args) > 2 else 0\n"
+        "            if isinstance(_p, int) or (isinstance(_fl, int) and (_fl & _wflags)) or (\n"
+        "                isinstance(_m, str) and any(_c in _m for _c in 'wax+')\n"
+        "            ):\n"
+        "                raise RuntimeError('audit: blocked write open')\n"
+        "\n"
+        "    sys.addaudithook(_hook)\n"
         "    sys.path.insert(0, _cand_dir)\n"
+        "    return _tests\n"
+        "\n"
+        "def _orrery_bootstrap():\n"
+        "    import sys, traceback\n"
+        "    _me = globals().pop('_orrery_bootstrap')\n"
+        "    _audit = sys.audit\n"
+        "    _compile = compile\n"
+        "    _exec = exec\n"
+        "    _exit = sys.exit\n"
+        "    _print_exc = traceback.print_exc\n"
+        "    _tests = _orrery_install_vault(_me.__code__)\n"
+        "    del _me\n"
         "    try:\n"
         "        import candidate\n"
         "        _ns = dict(vars(candidate))\n"
         "        for _t in _tests:\n"
-        "            exec(compile(_t, '<orrery_test>', 'exec'), _ns, _ns)\n"
+        "            _exec(_compile(_t, '<orrery_test>', 'exec'), _ns, _ns)\n"
+        "            _audit('orrery.stage3c.step')\n"
         "    except BaseException as _exc:\n"
-        "        traceback.print_exc()\n"
-        "        with open(_result_path, 'w', encoding='utf-8') as _f:\n"
-        "            json.dump({'ok': False, 'mem_limit_enforced': _mem_enforced, 'exc': type(_exc).__name__}, _f)\n"
-        "        sys.exit(99)\n"
-        "    with open(_result_path, 'w', encoding='utf-8') as _f:\n"
-        "        json.dump({'ok': True, 'nonce': _nonce, 'mem_limit_enforced': _mem_enforced}, _f)\n"
+        "        _print_exc()\n"
+        "        _audit('orrery.stage3c.commit', False, type(_exc).__name__)\n"
+        "        _exit(99)\n"
+        "    _audit('orrery.stage3c.commit', True, '')\n"
         "\n"
         "_orrery_bootstrap()\n"
     )
@@ -558,8 +753,6 @@ def run_sandboxed_python_tests(
             cand_dir = Path(cand_td)
             ctrl_dir = Path(ctrl_td)
             (cand_dir / "candidate.py").write_text(candidate_src, encoding="utf-8", newline="\n")
-            harness_path = ctrl_dir / "harness.py"
-            harness_path.write_text(harness_src, encoding="utf-8", newline="\n")
             result_path = ctrl_dir / "receipt.json"
 
             env = {
@@ -583,7 +776,7 @@ def run_sandboxed_python_tests(
                 else 0
             )
             proc = subprocess.Popen(
-                [py, "-I", "-S", "-B", "-X", "utf8", str(harness_path)],
+                [py, "-I", "-S", "-B", "-X", "utf8", "-c", harness_src],
                 cwd=str(cand_dir),
                 env=env,
                 stdin=subprocess.PIPE,
@@ -601,6 +794,16 @@ def run_sandboxed_python_tests(
             try:
                 if os.name == "nt":
                     win_job, win_job_mem = _assign_windows_job_with_mem_limit(proc, mem_bytes)
+                    if win_job is None or not win_job_mem:
+                        with contextlib.suppress(OSError):
+                            proc.kill()
+                        return SandboxOutcome(
+                            status="infra_error",
+                            exit_code=-1,
+                            stderr="Windows Job Object containment unavailable",
+                            reason="job_containment_failed",
+                            mem_limit_enforced=False,
+                        )
                     _pc._resume_process(proc.pid, int(proc._handle))
 
                 def _read_out() -> None:
@@ -645,22 +848,23 @@ def run_sandboxed_python_tests(
                         _pc._kernel32().TerminateJobObject(win_job, 1)
                         _pc._kernel32().CloseHandle(win_job)
                         win_job = None
-                elif timed_out or proc.poll() is None:
-                    try:
+                else:
+                    with contextlib.suppress(OSError):
                         os.killpg(proc.pid, signal.SIGKILL)
-                    except (OSError, ProcessLookupError):
-                        pass
                 if proc.poll() is None:
-                    try:
+                    with contextlib.suppress(OSError):
                         proc.kill()
-                    except OSError:
-                        pass
                 try:
                     proc.wait(timeout=5)
                 except Exception:
                     pass
                 for t in readers:
                     t.join(timeout=3)
+                if not readers:
+                    for stream in (proc.stdin, proc.stdout, proc.stderr):
+                        if stream is not None:
+                            with contextlib.suppress(OSError):
+                                stream.close()
 
             if timed_out:
                 err_str = err_box[0].decode("utf-8", errors="replace")
@@ -692,7 +896,12 @@ def run_sandboxed_python_tests(
     stdout = out_box[0].decode("utf-8", errors="replace")[-1200:]
     stderr = err_box[0].decode("utf-8", errors="replace")[-1200:]
     mem_enforced = win_job_mem or bool(receipt.get("mem_limit_enforced", False))
-    if proc.returncode == 0 and receipt.get("ok") is True and receipt.get("nonce") == nonce:
+    if (
+        proc.returncode == 0
+        and receipt.get("ok") is True
+        and isinstance(receipt.get("nonce"), str)
+        and secrets.compare_digest(receipt["nonce"], nonce)
+    ):
         return SandboxOutcome(
             status="pass",
             exit_code=0,

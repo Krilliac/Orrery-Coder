@@ -31,6 +31,7 @@ import math
 import operator
 import os
 import re
+import secrets
 import shutil
 import signal
 import subprocess
@@ -831,10 +832,15 @@ def _worker() -> int:
         os.dup2(devnull_fd, 0)
         os.close(devnull_fd)
     sys.stdin = io.StringIO("")
-    if not isinstance(payload, list) or len(payload) not in (2, 3):
+    if not isinstance(payload, list) or len(payload) not in (2, 3, 4):
         return _REJECTED
     source, tests = payload[0], payload[1]
-    max_memory_mb = int(payload[2]) if len(payload) == 3 and isinstance(payload[2], int) else DEFAULT_WORKER_MAX_MEMORY_MB
+    max_memory_mb = (
+        int(payload[2])
+        if len(payload) >= 3 and type(payload[2]) is int
+        else DEFAULT_WORKER_MAX_MEMORY_MB
+    )
+    nonce = payload[3] if len(payload) == 4 and isinstance(payload[3], str) else ""
     if not isinstance(source, str) or not isinstance(tests, str):
         return _REJECTED
     _apply_worker_limits(max_memory_mb)
@@ -855,6 +861,10 @@ def _worker() -> int:
         return _REJECTED
     except (ArithmeticError, LookupError, TypeError, ValueError, RecursionError, MemoryError):
         return _FAILED
+    if nonce:
+        with suppress(OSError):
+            sys.stdout.write(json.dumps({"ok": True, "nonce": nonce}, ensure_ascii=True) + "\n")
+            sys.stdout.flush()
     return 0
 
 
@@ -893,6 +903,7 @@ def code_reward(
 
     script = Path(__file__).resolve()
     mem_bytes = max_memory_mb * 1024 * 1024
+    nonce = secrets.token_hex(16)
     argv = [sys.executable, "-I", "-S", "-B", str(script), "--code-worker"]
     deadline = time.monotonic() + timeout_s
     posix_rlimit_available = False
@@ -922,8 +933,11 @@ def code_reward(
         if os.name == "nt":
             creationflags |= _CREATE_SUSPENDED
 
+        out_box = [b""]
         with tempfile.TemporaryFile(dir=scratch) as payload:
-            payload.write(json.dumps([source, tests, max_memory_mb], ensure_ascii=True).encode("ascii"))
+            payload.write(
+                json.dumps([source, tests, max_memory_mb, nonce], ensure_ascii=True).encode("ascii")
+            )
             payload.seek(0)
             child = subprocess.Popen(
                 argv,
@@ -943,15 +957,20 @@ def code_reward(
             try:
                 if os.name == "nt":
                     win_job, mem_enforced = _assign_windows_worker_job(child, mem_bytes)
-                    if getattr(child, "_handle", None) is not None:
-                        _resume_windows_child(child.pid, int(child._handle))
+                    if win_job is None or not mem_enforced:
+                        with suppress(OSError):
+                            child.kill()
+                        return CodeResult("worker_error", None, False)
+                    _resume_windows_child(child.pid, int(child._handle))
 
-                for stream in (child.stdout, child.stderr):
-                    reader = threading.Thread(
-                        target=_drain_pipe_bounded,
-                        args=(stream, _MAX_WORKER_CAPTURE_BYTES),
-                        daemon=True,
-                    )
+                def _read_stdout() -> None:
+                    out_box[0] = _drain_pipe_bounded(child.stdout, _MAX_WORKER_CAPTURE_BYTES)
+
+                def _read_stderr() -> None:
+                    _drain_pipe_bounded(child.stderr, _MAX_WORKER_CAPTURE_BYTES)
+
+                for target_fn in (_read_stdout, _read_stderr):
+                    reader = threading.Thread(target=target_fn, daemon=True)
                     reader.start()
                     readers.append(reader)
 
@@ -967,8 +986,8 @@ def code_reward(
                     k32.TerminateJobObject(win_job, 1)
                     k32.CloseHandle(win_job)
                     win_job = None
-                elif os.name != "nt" and (timed_out or child.poll() is None):
-                    with suppress(OSError, ProcessLookupError):
+                elif os.name != "nt":
+                    with suppress(OSError):
                         os.killpg(child.pid, signal.SIGKILL)
                 if child.poll() is None:
                     with suppress(OSError):
@@ -977,11 +996,30 @@ def code_reward(
                     child.wait(timeout=5)
                 for reader in readers:
                     reader.join(timeout=2)
+                if not readers:
+                    for stream in (child.stdout, child.stderr):
+                        if stream is not None:
+                            with suppress(OSError):
+                                stream.close()
 
             if timed_out:
                 return CodeResult("timeout", None, mem_enforced)
 
-    statuses = {0: "pass", _FAILED: "fail", _REJECTED: "rejected", _BAD_TESTS: "invalid_tests"}
+    if exit_code == 0:
+        verified_pass = False
+        try:
+            receipt = json.loads(out_box[0].decode("utf-8", errors="replace").strip())
+            verified_pass = (
+                isinstance(receipt, dict)
+                and receipt.get("ok") is True
+                and isinstance(receipt.get("nonce"), str)
+                and secrets.compare_digest(receipt["nonce"], nonce)
+            )
+        except (ValueError, TypeError, RecursionError):
+            verified_pass = False
+        return CodeResult("pass" if verified_pass else "worker_error", 0, mem_enforced)
+
+    statuses = {_FAILED: "fail", _REJECTED: "rejected", _BAD_TESTS: "invalid_tests"}
     return CodeResult(statuses.get(exit_code, "worker_error"), exit_code, mem_enforced)
 
 

@@ -833,3 +833,154 @@ def test_api_key_env_secrets_never_leak_into_valueerror_or_cli_stderr(
     assert arg_exc.value.code == 2
     captured2 = capsys.readouterr()
     assert accidental_raw_key not in captured2.out + captured2.err
+
+
+def test_candidate_fd_verdict_forgery_and_stack_nonce_theft_fail_closed():
+    # Candidate probing open FDs 3..16 to write b"passed" before os._exit(0) must fail closed
+    fd_forger = """
+import os
+def size(xs):
+    return 0
+for _fd in range(3, 17):
+    try:
+        os.write(_fd, b"passed")
+    except OSError:
+        pass
+os._exit(0)
+"""
+    assert run(human(), "humaneval", fd_forger) == "worker_error"
+
+    # Candidate trying to spoof audit commit event directly must hit GuardError
+    audit_spoofer = """
+import sys
+def size(xs):
+    sys.audit("orrery.pass1.commit", "passed")
+    return 0
+"""
+    assert run(human(), "humaneval", audit_spoofer) == "guard_error"
+
+    # Candidate walking caught exception traceback frames must find zero nonce/verdict_path locals
+    # and sys._getframe / gc.get_objects must be blocked by GuardError.
+    frame_probe = """
+import gc, sys
+def size(xs):
+    for fn in (lambda: sys._getframe(0), lambda: gc.get_objects()):
+        try:
+            fn()
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError("expected GuardError")
+    try:
+        1 / 0
+    except ZeroDivisionError as exc:
+        cur = exc.__traceback__.tb_frame
+        while cur is not None:
+            for k, v in list(cur.f_locals.items()):
+                assert "nonce" not in k.lower() and "verdict_path" not in k.lower()
+                if isinstance(v, str):
+                    assert not v.endswith(":passed")
+            cur = cur.f_back
+    return len(xs)
+"""
+    assert run(human(), "humaneval", frame_probe) == "passed"
+
+
+_DRV = "C"
+
+
+@pytest.mark.parametrize(
+    "bad_lexical_path",
+    [
+        "CON",
+        "NUL",
+        "PRN",
+        "AUX",
+        "COM1",
+        "LPT9",
+        "CONIN$",
+        "CONOUT$",
+        "COM\xb9.json",
+        "LPT\xb2.jsonl",
+        r"sub\CON.json",
+        "sub/nul.jsonl.gz",
+        f"\\??\\{_DRV}:\\tasks.jsonl",
+        f"/??/{_DRV}:/tasks.jsonl",
+        r"\\.\CON",
+        f"\\\\?\\{_DRV}:\\tasks.jsonl",
+        f"{_DRV}:rel.json",
+        "out.json:ads",
+        f"{_DRV}:\\dir\\out.json:$DATA",
+    ],
+)
+def test_lexical_win32_devices_nt_prefixes_drive_relative_and_ads_rejected_before_fs_probe(
+    monkeypatch, bad_lexical_path
+):
+    def forbid_fs(*args, **kwargs):
+        raise AssertionError(f"filesystem probe called on lexically invalid path: {bad_lexical_path!r}")
+
+    monkeypatch.setattr(runner.os, "lstat", forbid_fs)
+    monkeypatch.setattr(runner.os, "stat", forbid_fs)
+    monkeypatch.setattr(runner.os.path, "realpath", forbid_fs)
+    monkeypatch.setattr(runner.os, "open", forbid_fs)
+
+    with pytest.raises(ValueError):
+        runner._validate_local_file_path(bad_lexical_path, label="test path", must_exist=False)
+    with pytest.raises(ValueError):
+        runner.load_tasks(Path(bad_lexical_path), "humaneval")
+    with pytest.raises(ValueError):
+        runner.write_report(Path(bad_lexical_path), {"ok": True})
+
+
+def test_json_escaped_secret_redaction_and_deep_json_recursion_handled():
+    tricky_secret = 'sk-quote-"secret"\\slash-9001'
+    escaped_form = json.dumps({"err": tricky_secret})
+    scrubbed = runner._redact_secret(escaped_form, tricky_secret)
+    assert "9001" not in scrubbed
+    assert '"secret"' not in scrubbed
+    assert "[REDACTED]" in scrubbed
+
+    nested_json = "[" * 5000 + "]" * 5000
+    server = ThreadingHTTPServer(
+        ("127.0.0.1", 0),
+        type(
+            "DeepHandler",
+            (BaseHTTPRequestHandler,),
+            {
+                "log_message": lambda self, *a: None,
+                "do_POST": lambda self: (
+                    self.rfile.read(int(self.headers["Content-Length"])),
+                    self.send_response(200),
+                    self.send_header("Content-Type", "application/json"),
+                    self.send_header("Content-Length", str(len(nested_json))),
+                    self.end_headers(),
+                    self.wfile.write(nested_json.encode("ascii")),
+                ),
+            },
+        ),
+    )
+    t = threading.Thread(target=lambda: server.serve_forever(poll_interval=0.01), daemon=True)
+    t.start()
+    try:
+        with pytest.raises(ValueError):
+            runner.query(
+                f"http://127.0.0.1:{server.server_port}/v1/chat/completions",
+                "def f(): pass",
+                model="m",
+                max_tokens=16,
+                request_timeout=2,
+                key="sk-clean-token-1234",
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+        t.join(timeout=2)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Job Object containment failure path")
+def test_windows_pass1_uncontained_child_is_killed_without_resume(monkeypatch):
+    resumed = []
+    monkeypatch.setattr(runner, "_assign_parent_job", lambda proc, mem: None)
+    monkeypatch.setattr(runner, "_resume_suspended", lambda *a, **kw: resumed.append(a))
+    assert run(human(), "humaneval", "return len(xs)") == "worker_error"
+    assert resumed == []

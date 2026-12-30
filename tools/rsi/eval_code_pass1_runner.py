@@ -25,8 +25,10 @@ import io
 import json
 import keyword
 import math
+import ntpath
 import os
 import re
+import secrets
 import shutil
 import signal
 import stat
@@ -47,9 +49,30 @@ MAX_RESPONSE = 2 * 1024 * 1024
 BENCHMARKS = ("humaneval", "humaneval+", "mbpp", "mbpp+")
 
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_DRIVE_REL_RE = re.compile(r"^[A-Za-z]:(?![\\/])")
+_DRIVE_ABS_RE = re.compile(r"^[A-Za-z]:[\\/]")
 _REPARSE_FLAG = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400))
 _CREATE_SUSPENDED = 0x00000004
 _SEM_NO_CRASH_DIALOGS = 0x0001 | 0x0002 | 0x8000
+_WIN32_RESERVED_DEVICES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        "CONIN$",
+        "CONOUT$",
+        "CLOCK$",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+        "COM\xb9",
+        "COM\xb2",
+        "COM\xb3",
+        "LPT\xb9",
+        "LPT\xb2",
+        "LPT\xb3",
+    }
+)
 
 
 def _redact_secret(message: str, *secrets_to_scrub: str | None) -> str:
@@ -57,10 +80,13 @@ def _redact_secret(message: str, *secrets_to_scrub: str | None) -> str:
     for item in secrets_to_scrub:
         if not item or not isinstance(item, str):
             continue
-        redacted = redacted.replace(item, "[REDACTED]")
+        candidates = [item, json.dumps(item)[1:-1]]
         trimmed = item.strip()
         if trimmed and trimmed != item:
-            redacted = redacted.replace(trimmed, "[REDACTED]")
+            candidates.extend((trimmed, json.dumps(trimmed)[1:-1]))
+        for token in candidates:
+            if token:
+                redacted = redacted.replace(token, "[REDACTED]")
     return redacted
 
 
@@ -72,6 +98,30 @@ def _is_unc_path(raw: str) -> bool:
         or PureWindowsPath(raw).drive.startswith("\\\\")
         or PureWindowsPath(stripped).drive.startswith("\\\\")
     )
+
+
+def _assert_lexical_local_path(candidate: str, *, label: str) -> None:
+    """Reject UNC, Win32 device namespaces, drive-relative paths, NTFS ADS, and reserved device stems."""
+    for variant in (candidate, candidate.lstrip(), candidate.strip()):
+        norm = variant.replace("/", "\\")
+        if norm.startswith(("\\\\", "\\??\\")) or PureWindowsPath(variant).drive.startswith("\\\\"):
+            raise ValueError(f"{label} must be a local non-UNC file path")
+        if _DRIVE_REL_RE.match(variant):
+            raise ValueError(f"{label} must not be a drive-relative path")
+        if ":" in variant and (not _DRIVE_ABS_RE.match(variant) or ":" in variant[2:]):
+            raise ValueError(f"{label} must not contain NTFS alternate data streams or device colons")
+
+    raw_segments = [seg for seg in re.split(r"[\\/]+", candidate) if seg]
+    win_parts = list(PureWindowsPath(candidate).parts)
+    for idx, comp in enumerate((*raw_segments, *win_parts)):
+        if comp in (".", "..") or (idx == 0 and re.fullmatch(r"[A-Za-z]:[\\/]?", comp)):
+            continue
+        if re.fullmatch(r"[A-Za-z]:[\\/]?", comp):
+            continue
+        stem = comp.split(".", 1)[0].rstrip(" .").upper()
+        trimmed = comp.rstrip(" .").upper()
+        if stem in _WIN32_RESERVED_DEVICES or trimmed in _WIN32_RESERVED_DEVICES:
+            raise ValueError(f"{label} must not reference a reserved Windows device name")
 
 
 def _check_component_not_symlink_or_reparse(path_str: str, *, label: str) -> None:
@@ -86,14 +136,19 @@ def _check_component_not_symlink_or_reparse(path_str: str, *, label: str) -> Non
 
 
 def _validate_local_file_path(path: Path | str, *, label: str, must_exist: bool) -> Path:
-    """Reject UNC paths, control characters, URI schemes, symlinks, and Windows junctions."""
+    """Reject UNC/device paths, ADS, reserved Win32 names, symlinks, and junctions before use."""
     if not isinstance(path, (Path, str)):
         raise TypeError(f"invalid {label}")
     raw = str(path)
     if not raw or not raw.strip() or any(ord(c) < 32 for c in raw):
         raise ValueError(f"{label} must be a valid non-empty local file path")
-    if _is_unc_path(raw) or "://" in raw:
+    if "://" in raw:
         raise ValueError(f"{label} must be a local non-UNC file path")
+
+    # Pure-lexical checks run BEFORE any os.lstat / os.path.realpath filesystem probe.
+    _assert_lexical_local_path(raw, label=label)
+    nt_abs = ntpath.abspath(raw)
+    _assert_lexical_local_path(nt_abs, label=label)
 
     p_raw = Path(raw)
     if not p_raw.is_absolute():
@@ -106,14 +161,12 @@ def _validate_local_file_path(path: Path | str, *, label: str, must_exist: bool)
                 _check_component_not_symlink_or_reparse(acc, label=label)
 
     abs_cand = Path(os.path.abspath(raw))
-    if _is_unc_path(str(abs_cand)):
-        raise ValueError(f"{label} must be a local non-UNC file path")
+    _assert_lexical_local_path(str(abs_cand), label=label)
     for comp in (*reversed(abs_cand.parents), abs_cand):
         _check_component_not_symlink_or_reparse(str(comp), label=label)
 
     resolved = Path(os.path.realpath(str(abs_cand)))
-    if _is_unc_path(str(resolved)):
-        raise ValueError(f"{label} must be a local non-UNC file path")
+    _assert_lexical_local_path(str(resolved), label=label)
     _check_component_not_symlink_or_reparse(str(resolved), label=label)
 
     if must_exist:
@@ -243,7 +296,14 @@ def query(endpoint, prompt, *, model, max_tokens, request_timeout, key):
         raise TimeoutError("request timed out") from None
     except TypeError as exc:
         raise TypeError(_redact_secret(str(exc), key, clean_key)) from None
-    except (ValueError, KeyError, IndexError, UnicodeError, http.client.HTTPException) as exc:
+    except (
+        ValueError,
+        KeyError,
+        IndexError,
+        UnicodeError,
+        RecursionError,
+        http.client.HTTPException,
+    ) as exc:
         msg = _redact_secret(str(exc), key, clean_key)
         raise ValueError(msg or "HTTP failure") from None
     except OSError as exc:
@@ -607,8 +667,13 @@ def worker_limits(memory_mb):
         resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
 
 
-def install_guard():
-    """Reduce accidental side effects. Python audit hooks are not a sandbox."""
+def install_guard(
+    *,
+    nonce: str | None = None,
+    verdict_path: str | None = None,
+    worker_code: object | None = None,
+):
+    """Reduce accidental side effects and vault the post-grade authenticated verdict commit."""
     roots = tuple(os.path.normcase(os.path.abspath(p)) + os.sep for p in sys.path if p)
     blocked = (
         "socket.",
@@ -634,9 +699,65 @@ def install_guard():
         "os.putenv",
         "os.unsetenv",
     )
+    blocked_exact = frozenset(
+        {
+            "sys._getframe",
+            "sys._current_frames",
+            "sys._current_exceptions",
+            "gc.get_objects",
+            "gc.get_referrers",
+            "gc.get_referents",
+            "code.__new__",
+            "function.__new__",
+        }
+    )
+    os_open = os.open
+    os_write = os.write
+    os_close = os.close
+    getframe = sys._getframe
+    verdict_flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    in_hook = False
+    committed = False
 
     def audit(event, args):
-        if event.startswith(blocked):
+        nonlocal in_hook, committed
+        if in_hook:
+            return
+        if event == "orrery.pass1.commit":
+            if nonce is None or verdict_path is None or worker_code is None:
+                raise GuardError(event)
+            in_hook = True
+            try:
+                frame = getframe(1)
+                ok_caller = (
+                    frame.f_code is worker_code
+                    and frame.f_back is not None
+                    and frame.f_back.f_back is None
+                )
+                if ok_caller and not committed:
+                    verdict_val = (
+                        args[0]
+                        if args and isinstance(args[0], str) and args[0] in VERDICTS
+                        else "worker_error"
+                    )
+                    committed = True
+                    fd = os_open(verdict_path, verdict_flags, 0o600)
+                    try:
+                        os_write(fd, f"{nonce}:{verdict_val}".encode("ascii"))
+                    finally:
+                        os_close(fd)
+            finally:
+                in_hook = False
+            if not ok_caller:
+                raise GuardError(event)
+            return
+        if event in blocked_exact or event.startswith(blocked):
             raise GuardError(event)
         if event == "import":
             module = args[0].split(".")[0]
@@ -901,33 +1022,61 @@ def _grade(task, code):
         return "runtime_error"
 
 
+def _prepare_worker_session(worker_code) -> tuple[Task | None, str, str]:
+    verdict_path = os.path.abspath("verdict")
+    raw_bytes = Path("input.json").read_bytes()
+    Path("input.json").unlink()
+    data = json.loads(raw_bytes)
+    del raw_bytes
+    nonce = str(data.pop("nonce"))
+    worker_limits(data["memory_mb"])
+    task = Task(**data["task"])
+    code = str(data["code"])
+    lib_dirs = list(data["library_dirs"])
+    del data
+    # -S omits site customizations. Only expose the installed NumPy
+    # dependency when the problem or solution needs it.
+    material = [*task.checks, task.setup, task.prompt, code]
+    if task.vectors:
+        material.append(task.vectors["reference"])
+    if any("numpy" in s for s in material):
+        sys.path.extend(lib_dirs)
+        try:
+            import numpy  # noqa: F401
+        except ImportError:
+            install_guard(nonce=nonce, verdict_path=verdict_path, worker_code=worker_code)
+            del nonce
+            return None, "", "dependency_error"
+    install_guard(nonce=nonce, verdict_path=verdict_path, worker_code=worker_code)
+    del nonce
+    return task, code, ""
+
+
 def worker():
     if os.name == "nt":
         with suppress(OSError):
             _win32()[0].SetErrorMode(_SEM_NO_CRASH_DIALOGS)
     if not Path.cwd().name.startswith(".pass1-"):
         raise SystemExit(2)
-    with open("verdict", "x", encoding="ascii") as result:
-        try:
-            data = json.loads(Path("input.json").read_bytes())
-            Path("input.json").unlink()
-            worker_limits(data["memory_mb"])
-            task = Task(**data["task"])
-            # -S omits site customizations. Only expose the installed NumPy
-            # dependency when the problem or solution needs it.
-            material = [*task.checks, task.setup, task.prompt, data["code"]]
-            if task.vectors:
-                material.append(task.vectors["reference"])
-            if any("numpy" in s for s in material):
-                sys.path.extend(data["library_dirs"])
-                import numpy  # noqa: F401
-            install_guard()
-            verdict = _grade(task, data["code"])
-        except ImportError:
-            verdict = "dependency_error"
-        except (OSError, ValueError, MemoryError):
-            verdict = "worker_error"
-        result.write(verdict)
+    me = globals().pop("worker", None)
+    prep = globals().pop("_prepare_worker_session")
+    wcode = me.__code__ if me is not None else None
+    del me
+    audit_fn = sys.audit
+    try:
+        task, code, early_verdict = prep(wcode)
+    except (OSError, ValueError, KeyError, TypeError, MemoryError):
+        return
+    finally:
+        del prep, wcode
+    if early_verdict:
+        audit_fn("orrery.pass1.commit", early_verdict)
+        return
+    if task is None:
+        audit_fn("orrery.pass1.commit", "worker_error")
+        return
+    verdict = _grade(task, code)
+    audit_fn("orrery.pass1.commit", verdict)
 
 
 VERDICTS = {
@@ -971,10 +1120,12 @@ def run_candidate(task, code, *, timeout=5.0, memory_mb=512, work_root: Path | N
 
     if not code.strip():
         return "empty_response"
+    nonce = secrets.token_hex(16)
     payload = {
         "task": asdict(task),
         "code": code,
         "memory_mb": memory_mb,
+        "nonce": nonce,
         "library_dirs": sorted({sysconfig.get_path(p) for p in ("purelib", "platlib")}),
     }
     script = Path(__file__).resolve()
@@ -1007,15 +1158,18 @@ def run_candidate(task, code, *, timeout=5.0, memory_mb=512, work_root: Path | N
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            start_new_session=(os.name == "posix"),
+            start_new_session=(os.name != "nt"),
             creationflags=creationflags,
         )
         parent_job = None
         try:
             if os.name == "nt":
                 parent_job = _assign_parent_job(proc, mem_bytes)
-                if getattr(proc, "_handle", None) is not None:
-                    _resume_suspended(proc.pid, int(proc._handle))
+                if parent_job is None:
+                    with suppress(OSError):
+                        proc.kill()
+                    return "worker_error"
+                _resume_suspended(proc.pid, int(proc._handle))
             proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             return "timeout"
@@ -1025,8 +1179,8 @@ def run_candidate(task, code, *, timeout=5.0, memory_mb=512, work_root: Path | N
                 k32.TerminateJobObject(parent_job, 1)
                 k32.CloseHandle(parent_job)
                 parent_job = None
-            elif os.name == "posix":
-                with suppress(ProcessLookupError):
+            elif os.name != "nt":
+                with suppress(OSError):
                     os.killpg(proc.pid, signal.SIGKILL)
             if proc.poll() is None:
                 with suppress(OSError):
@@ -1034,10 +1188,13 @@ def run_candidate(task, code, *, timeout=5.0, memory_mb=512, work_root: Path | N
             with suppress(OSError, subprocess.SubprocessError):
                 proc.wait(timeout=5)
         verdict = root / "verdict"
-        if proc.returncode or not verdict.is_file() or verdict.stat().st_size > 32:
+        if proc.returncode or not verdict.is_file() or verdict.stat().st_size > 80:
             return "worker_error"
-        value = verdict.read_bytes().decode("ascii", "replace")
-        return value if value in VERDICTS else "worker_error"
+        raw_verdict = verdict.read_bytes().decode("ascii", "replace")
+        got_nonce, sep, value = raw_verdict.partition(":")
+        if sep != ":" or not secrets.compare_digest(got_nonce, nonce) or value not in VERDICTS:
+            return "worker_error"
+        return value
 
 
 def evaluate(tasks, args, *, resolved_key: str | None = None):
@@ -1118,7 +1275,7 @@ def evaluate(tasks, args, *, resolved_key: str | None = None):
 
 def write_report(output, report, *, scrub_secret: str | None = None):
     text = json.dumps(report, indent=2, allow_nan=False) + "\n"
-    if scrub_secret and scrub_secret.strip() and scrub_secret.strip() in text:
+    if scrub_secret:
         text = _redact_secret(text, scrub_secret)
     if not output:
         sys.stdout.write(text)

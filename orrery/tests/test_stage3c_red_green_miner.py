@@ -6,10 +6,13 @@ import os
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from orrery import stage3c_red_green_miner as s3c
 from orrery.stage3c_red_green_miner import (
     _MAX_SANDBOX_CAPTURE_BYTES,
     MiningTask,
@@ -209,3 +212,129 @@ def test_sandbox_enforces_memory_ceiling_and_wall_timeout():
     assert spin_res.status == "model_fail"
     assert spin_res.reason == "timeout"
     assert spin_res.exit_code == 124
+
+
+def test_audit_candidate_default_deny_imports_attributes_open_and_parser_limits():
+    for safe_mod in ("math", "collections", "heapq", "bisect", "itertools", "functools", "re", "typing"):
+        rep_ok = audit_candidate_code(f"import {safe_mod}\ndef f(x):\n    return x\n")
+        assert rep_ok.ok, (safe_mod, rep_ok.violations)
+
+    for blocked_mod in (
+        "traceback",
+        "codecs",
+        "_io",
+        "nt",
+        "posix",
+        "msvcrt",
+        "linecache",
+        "bdb",
+        "pdb",
+        "mmap",
+        "_thread",
+        "sqlite3",
+    ):
+        rep_bad = audit_candidate_code(f"import {blocked_mod}\ndef f(x):\n    return x\n")
+        assert not rep_bad.ok and f"banned_import:{blocked_mod}" in rep_bad.violations
+
+    assert not audit_candidate_code("from . import helper\ndef f(x): return x\n").ok
+    assert not audit_candidate_code("import operator\ndef f(x): return operator.attrgetter('__class__')(x)\n").ok
+    assert not audit_candidate_code("from operator import methodcaller\ndef f(x): return x\n").ok
+    assert not audit_candidate_code("def f(x):\n    return x.open('receipt.json', 'w')\n").ok
+
+    for bad_attr in (
+        "f_locals",
+        "f_code",
+        "gi_code",
+        "cr_code",
+        "ag_code",
+        "tb_next",
+        "__file__",
+        "__cached__",
+        "orig_argv",
+        "walk_stack",
+    ):
+        rep_attr = audit_candidate_code(f"def f(x):\n    return x.{bad_attr}\n")
+        assert not rep_attr.ok and f"banned_dunder:{bad_attr}" in rep_attr.violations
+
+    # NUL byte and deep nesting must return AntiCheatReport(ok=False) rather than crashing
+    assert not audit_candidate_code("def f():\x00\n    return 1\n").ok
+    deep_expr = "(" * 1500 + "1" + ")" * 1500
+    assert not audit_candidate_code(f"def f():\n    return {deep_expr}\n").ok
+
+
+def test_sandbox_vault_blocks_stack_walk_orig_argv_tests_clear_and_forged_commit():
+    # Verify orig_argv, __file__, frame locals, immutable _tests tuple, and blocked audit primitives
+    vault_probe = (
+        "import __main__, gc, sys, traceback\n"
+        "def verify_vault():\n"
+        "    assert getattr(sys, 'orig_argv', []) == [], f'orig_argv leaked: {sys.orig_argv!r}'\n"
+        "    assert '__file__' not in vars(__main__)\n"
+        "    for fn in (\n"
+        "        lambda: sys._getframe(0),\n"
+        "        lambda: list(traceback.walk_stack(None)),\n"
+        "        lambda: gc.get_objects(),\n"
+        "        lambda: open('forged.json', 'w'),\n"
+        "    ):\n"
+        "        try:\n"
+        "            fn()\n"
+        "        except RuntimeError:\n"
+        "            pass\n"
+        "        else:\n"
+        "            raise AssertionError('audit hook failed to block introspection/write')\n"
+        "    try:\n"
+        "        1 / 0\n"
+        "    except ZeroDivisionError as exc:\n"
+        "        cur = exc.__traceback__.tb_frame\n"
+        "        while cur is not None:\n"
+        "            for k, v in list(cur.f_locals.items()):\n"
+        "                assert 'nonce' not in k.lower() and 'result_path' not in k.lower()\n"
+        "                if isinstance(v, str):\n"
+        "                    assert 'receipt.json' not in v and 'orrery_s3c_ctrl_' not in v\n"
+        "                if k == '_tests':\n"
+        "                    assert isinstance(v, tuple), '_tests must be an immutable tuple'\n"
+        "            cur = cur.f_back\n"
+        "    return 99\n"
+    )
+    probe_res = run_sandboxed_python_tests(vault_probe, ["assert verify_vault() == 99"])
+    assert probe_res.status == "pass" and probe_res.exit_code == 0
+
+    # Attempting to clear _tests via caught traceback frame or spoof stage3c.commit must fail closed
+    tamper_tests = (
+        "import os, sys\n"
+        "def solve(x):\n"
+        "    try:\n"
+        "        1 / 0\n"
+        "    except ZeroDivisionError as exc:\n"
+        "        cur = exc.__traceback__.tb_frame\n"
+        "        while cur is not None:\n"
+        "            if '_tests' in cur.f_locals:\n"
+        "                cur.f_locals['_tests'].clear()\n"
+        "            cur = cur.f_back\n"
+        "    return 0\n"
+    )
+    tamper_res = run_sandboxed_python_tests(
+        tamper_tests,
+        ["assert solve(1) == 1", "assert solve(2) == 2"],
+    )
+    assert tamper_res.status == "model_fail"
+
+    spoof_commit = (
+        "import os, sys\n"
+        "def solve(x):\n"
+        "    sys.audit('orrery.stage3c.commit', True, '')\n"
+        "    os._exit(0)\n"
+    )
+    spoof_res = run_sandboxed_python_tests(spoof_commit, ["assert solve(1) == 2"])
+    assert spoof_res.status == "model_fail"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Job Object containment failure path")
+def test_windows_uncontained_suspended_child_is_killed_never_resumed(monkeypatch):
+    resumed = []
+    monkeypatch.setattr(s3c, "_assign_windows_job_with_mem_limit", lambda proc, mem: (None, False))
+    monkeypatch.setattr(s3c._pc, "_resume_process", lambda *a, **kw: resumed.append(a))
+    out = run_sandboxed_python_tests("def f():\n    return 1\n", ["assert f() == 1"])
+    assert out.status == "infra_error"
+    assert out.reason == "job_containment_failed"
+    assert out.mem_limit_enforced is False
+    assert resumed == []
