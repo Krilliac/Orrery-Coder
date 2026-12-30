@@ -1005,7 +1005,7 @@ def process_shard(adapter: Adapter, parquet_path: Path, unit_lang: Optional[str]
     ``State.commit`` can skip a chunk an antivirus removed, correct the totals and record only the
     digests of committed chunks.
     """
-    from pyarrow import ArrowInvalid
+    from pyarrow import ArrowInvalid, OSFile
     import pyarrow.parquet as pq
 
     revision = _revision(adapter)  # fail before touching the staging dir
@@ -1030,7 +1030,10 @@ def process_shard(adapter: Adapter, parquet_path: Path, unit_lang: Optional[str]
         d[reason] = d.get(reason, 0) + 1
 
     try:
-        with pq.ParquetFile(str(parquet_path)) as pf:
+        # Own the input stream independently of PyArrow: ParquetFile may
+        # raise during construction, before its context manager is entered.
+        # Closing the outer stream on that path allows Windows unlink/retry.
+        with OSFile(str(parquet_path), "rb") as source, pq.ParquetFile(source) as pf:
             cols = adapter.resolve_columns(list(pf.schema_arrow.names))
             wanted = [c for c in dict.fromkeys(cols.values()) if c]
             for rg in range(pf.num_row_groups):

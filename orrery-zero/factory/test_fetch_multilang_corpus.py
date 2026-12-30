@@ -610,7 +610,26 @@ def test_fail_closed_shard_exits_2_from_cli(tmp_path, monkeypatch, capsys):
 def test_malformed_parquet_exits_2_from_cli(tmp_path, monkeypatch, capsys, invalid_bytes):
     env = Env(tmp_path, {"python/a.parquet": gh_table([(good(1), "Python", "mit")])})
     (env.src / "python/a.parquet").write_bytes(invalid_bytes)
+    real_parquet = pq.ParquetFile
+    real_cleanup = fm.cleanup_download
+    inputs = []
+    closed_at_cleanup = []
+
+    def track_parquet(source):
+        inputs.append(source)
+        return real_parquet(source)
+
+    def track_cleanup(tmp_dir, filename):
+        # On Windows an open source handle prevents unlinking a download.
+        # Check the lifetime at the cleanup boundary even on POSIX, which
+        # permits unlinking open files and would otherwise miss the leak.
+        closed_at_cleanup.append([getattr(source, "closed", False) for source in inputs])
+        return real_cleanup(tmp_dir, filename)
+
+    monkeypatch.setattr(pq, "ParquetFile", track_parquet)
+    monkeypatch.setattr(fm, "cleanup_download", track_cleanup)
     assert _single_shard_cli(env, monkeypatch) == 2
+    assert closed_at_cleanup == [[True]]
     err = capsys.readouterr().err
     assert "schema error: shard a.parquet: invalid Parquet data" in err
     _assert_no_shard_committed(env)
