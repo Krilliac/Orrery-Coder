@@ -1,0 +1,101 @@
+{%- set first_system = messages | length > 0 and messages[0]['role'] == 'system' %}
+{%- set system_text = messages[0]['content'] if first_system else '' %}
+{%- if system_text is not string %}
+    {{- raise_exception('System content must be text') }}
+{%- endif %}
+{%- if tools is defined and tools %}
+    {{- '<|im_start|>system\n' }}
+    {%- if system_text %}
+        {{- system_text + '\n\n' }}
+    {%- endif %}
+    {{- '# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>' }}
+    {%- for tool in tools %}
+        {{- '\n' }}{{- tool | tojson | replace('<', '\\u003c') }}
+    {%- endfor %}
+    {{- '\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{"name": <function-name>, "arguments": <args-json-object>}\n</tool_call><|im_end|>\n' }}
+{%- elif system_text %}
+    {{- '<|im_start|>system\n' + system_text + '<|im_end|>\n' }}
+{%- endif %}
+{%- for message in messages %}
+    {%- set role = message['role'] %}
+    {%- set content = message['content'] if message['content'] is defined else none %}
+    {%- if content is string and ('<|im_start|>' in content or '<|im_end|>' in content or '<bos>' in content or '<eos>' in content) %}
+        {{- raise_exception('Reserved turn marker in message content') }}
+    {%- endif %}
+    {%- if role == 'system' or role == 'user' %}
+        {%- if content is not string %}
+            {{- raise_exception('System and user content must be text') }}
+        {%- endif %}
+        {%- if role == 'user' %}
+            {{- '<|im_start|>user\n' + content + '<|im_end|>\n' }}
+        {%- elif not loop.first %}
+            {{- '<|im_start|>system\n' + content + '<|im_end|>\n' }}
+        {%- endif %}
+    {%- elif role == 'assistant' %}
+        {{- '<|im_start|>assistant\n' }}
+        {%- if message['reasoning_content'] is defined and message['reasoning_content'] is not none and (preserve_thinking is not defined or preserve_thinking) %}
+            {%- set reasoning = message['reasoning_content'] %}
+            {%- if reasoning is not string or '<think>' in reasoning or '</think>' in reasoning or '<|im_start|>' in reasoning or '<|im_end|>' in reasoning or '<bos>' in reasoning or '<eos>' in reasoning %}
+                {{- raise_exception('Invalid assistant reasoning_content') }}
+            {%- endif %}
+            {%- if reasoning %}{{- '<think>\n' + reasoning + '\n</think>\n' }}{%- endif %}
+        {%- endif %}
+        {%- if content is not none and content is not string %}
+            {{- raise_exception('Assistant content must be text or null') }}
+        {%- endif %}
+        {%- if content %}{{- content }}{%- endif %}
+        {%- if message['tool_calls'] is defined and message['tool_calls'] %}
+            {%- if message['tool_calls'] | length > 64 %}
+                {{- raise_exception('Too many tool calls in one turn') }}
+            {%- endif %}
+            {%- for call in message['tool_calls'] %}
+                {%- if call['type'] is defined and call['type'] != 'function' %}
+                    {{- raise_exception('Only function calls are supported') }}
+                {%- endif %}
+                {%- set fn = call['function'] if call['function'] is defined else call %}
+                {%- if fn['name'] is not string or not fn['name'] or fn['name'] | length > 128 %}
+                    {{- raise_exception('Invalid tool name') }}
+                {%- endif %}
+                {%- for ch in fn['name'] %}
+                    {%- if ch not in 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-' %}
+                        {{- raise_exception('Invalid character in tool name') }}
+                    {%- endif %}
+                {%- endfor %}
+                {%- set args = fn['arguments'] if fn['arguments'] is defined else {} %}
+                {%- set encoded = args | trim if args is string else args | tojson %}
+                {%- if not encoded or encoded[0] != '{' or encoded[-1] != '}' %}
+                    {{- raise_exception('Tool arguments must be a JSON object') }}
+                {%- endif %}
+                {%- if content or not loop.first %}{{- '\n' }}{%- endif %}
+                {{- '<tool_call>\n{"name": ' }}{{- fn['name'] | tojson | replace('<', '\\u003c') }}
+                {{- ', "arguments": ' }}{{- encoded | replace('<', '\\u003c') }}{{- '}\n</tool_call>' }}
+            {%- endfor %}
+        {%- endif %}
+        {{- '<|im_end|>\n' }}
+    {%- elif role == 'tool' %}
+        {%- if message['content'] is not defined %}
+            {{- raise_exception('Tool result requires content') }}
+        {%- endif %}
+        {%- if loop.first or messages[loop.index0 - 1]['role'] != 'tool' %}
+            {{- '<|im_start|>user' }}
+        {%- endif %}
+        {{- '\n<tool_response>\n' }}
+        {%- if content is string %}
+            {{- content | replace('<tool_response>', '&lt;tool_response>') | replace('</tool_response>', '&lt;/tool_response>') }}
+        {%- else %}
+            {{- content | tojson | replace('<', '\\u003c') }}
+        {%- endif %}
+        {{- '\n</tool_response>' }}
+        {%- if loop.last or messages[loop.index0 + 1]['role'] != 'tool' %}
+            {{- '<|im_end|>\n' }}
+        {%- endif %}
+    {%- else %}
+        {{- raise_exception('Only system, user, assistant and tool roles are supported') }}
+    {%- endif %}
+{%- endfor %}
+{%- if add_generation_prompt is defined and add_generation_prompt %}
+    {{- '<|im_start|>assistant\n' }}
+    {%- if enable_thinking is defined and enable_thinking == false %}
+        {{- '<think>\n\n</think>\n' }}
+    {%- endif %}
+{%- endif -%}
