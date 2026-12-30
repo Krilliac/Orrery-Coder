@@ -1,0 +1,38 @@
+[
+  {
+    "name": "e24_dynamic_programming",
+    "manifest": "/data/orrery/moe-32x1/e24_packs/e24_dynamic_programming/manifest.json",
+    "weight": 0.280000,
+    "fim_rate": 0.25,
+    "fim_spm_rate": 0.5,
+    "fim_mode": "random",
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e24_graph_algorithms",
+    "manifest": "/data/orrery/moe-32x1/e24_packs/e24_graph_algorithms/manifest.json",
+    "weight": 0.280000,
+    "fim_rate": 0.25,
+    "fim_spm_rate": 0.5,
+    "fim_mode": "random",
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e24_data_structures",
+    "manifest": "/data/orrery/moe-32x1/e24_packs/e24_data_structures/manifest.json",
+    "weight": 0.220000,
+    "fim_rate": 0.25,
+    "fim_spm_rate": 0.5,
+    "fim_mode": "random",
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e24_complexity_optimization",
+    "manifest": "/data/orrery/moe-32x1/e24_packs/e24_complexity_optimization/manifest.json",
+    "weight": 0.220000,
+    "fim_rate": 0.25,
+    "fim_spm_rate": 0.5,
+    "fim_mode": "random",
+    "loss_mask_sidecar": ""
+  }
+]

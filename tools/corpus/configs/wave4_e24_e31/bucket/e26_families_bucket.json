@@ -1,0 +1,44 @@
+[
+  {
+    "name": "e26_spanish",
+    "manifest": "/bucket/moe-32x1-v1/data/e26_spanish/manifest.json",
+    "weight": 0.190000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e26_french",
+    "manifest": "/bucket/moe-32x1-v1/data/e26_french/manifest.json",
+    "weight": 0.170000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e26_german",
+    "manifest": "/bucket/moe-32x1-v1/data/e26_german/manifest.json",
+    "weight": 0.170000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e26_italian",
+    "manifest": "/bucket/moe-32x1-v1/data/e26_italian/manifest.json",
+    "weight": 0.160000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e26_portuguese",
+    "manifest": "/bucket/moe-32x1-v1/data/e26_portuguese/manifest.json",
+    "weight": 0.160000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e26_polish",
+    "manifest": "/bucket/moe-32x1-v1/data/e26_polish/manifest.json",
+    "weight": 0.150000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": ""
+  }
+]

@@ -1,0 +1,519 @@
+{
+  "schema": "orrery-wave4-corpus-recipe-v1",
+  "expert": "E30",
+  "specialization": "Statistics & Data Science",
+  "tier": "32x1B",
+  "wave": 4,
+  "status": "candidate recipe; no corpus acquired or admitted",
+  "sources": {
+    "sklearn": {
+      "dataset_id": "github/scikit-learn/scikit-learn",
+      "revision": "af6b2ded95bc87cde6f62a328260deaf922dcd43",
+      "revision_kind": "git_sha1",
+      "revision_required_before_ingestion": false,
+      "source_url": "https://github.com/scikit-learn/scikit-learn/tree/af6b2ded95bc87cde6f62a328260deaf922dcd43",
+      "rights_url": "https://github.com/scikit-learn/scikit-learn/blob/af6b2ded95bc87cde6f62a328260deaf922dcd43/COPYING",
+      "license_allowlist": [
+        "BSD-3-Clause"
+      ],
+      "license_field": "per-file SPDX/header or reviewed repository notice",
+      "text_field": "source file body",
+      "path_field": "repository-relative path",
+      "group_by": "upstream repository and logical work",
+      "include": [
+        "sklearn/**/*.py",
+        "doc/**/*.rst",
+        "examples/**/*.py"
+      ],
+      "exclude": [
+        "sklearn/**/tests/data/**",
+        "**/datasets/**",
+        "vendor/**",
+        "third_party/**",
+        "generated/**",
+        "node_modules/**"
+      ],
+      "rights_note": "Keep original notices; reject overrides, vendored content and AI-authored contributions."
+    },
+    "statsmodels": {
+      "dataset_id": "github/statsmodels/statsmodels",
+      "revision": "32fbed496782bde11235eba0d293ccf43887d1f5",
+      "revision_kind": "git_sha1",
+      "revision_required_before_ingestion": false,
+      "source_url": "https://github.com/statsmodels/statsmodels/tree/32fbed496782bde11235eba0d293ccf43887d1f5",
+      "rights_url": "https://github.com/statsmodels/statsmodels/blob/32fbed496782bde11235eba0d293ccf43887d1f5/LICENSE.txt",
+      "license_allowlist": [
+        "BSD-3-Clause"
+      ],
+      "license_field": "per-file SPDX/header or reviewed repository notice",
+      "text_field": "source file body",
+      "path_field": "repository-relative path",
+      "group_by": "upstream repository and logical work",
+      "include": [
+        "statsmodels/**/*.py",
+        "docs/**/*.rst",
+        "examples/**/*.py"
+      ],
+      "exclude": [
+        "statsmodels/**/tests/results/**",
+        "**/datasets/**",
+        "vendor/**",
+        "third_party/**",
+        "generated/**",
+        "node_modules/**"
+      ],
+      "rights_note": "Keep original notices; reject overrides, vendored content and AI-authored contributions."
+    },
+    "sympy": {
+      "dataset_id": "github/sympy/sympy",
+      "revision": "81f462d5af0068abe0afc91b503134f3e0f4dbf1",
+      "revision_kind": "git_sha1",
+      "revision_required_before_ingestion": false,
+      "source_url": "https://github.com/sympy/sympy/tree/81f462d5af0068abe0afc91b503134f3e0f4dbf1",
+      "rights_url": "https://github.com/sympy/sympy/blob/81f462d5af0068abe0afc91b503134f3e0f4dbf1/LICENSE",
+      "license_allowlist": [
+        "BSD-3-Clause"
+      ],
+      "license_field": "per-file SPDX/header or reviewed repository notice",
+      "text_field": "source file body",
+      "path_field": "repository-relative path",
+      "group_by": "upstream repository and logical work",
+      "include": [
+        "sympy/stats/**/*.py",
+        "sympy/**/tests/**/*.py",
+        "doc/**/*.rst"
+      ],
+      "exclude": [
+        "sympy/crypto/**",
+        "**/test_external/**",
+        "vendor/**",
+        "third_party/**",
+        "generated/**",
+        "node_modules/**"
+      ],
+      "rights_note": "Keep original notices; reject overrides, vendored content and AI-authored contributions."
+    }
+  },
+  "admission": {
+    "input": "reviewed human document JSONL",
+    "default": "reject",
+    "require_immutable_source_revision": true,
+    "license_scope": "each underlying file or work, including paired context and target",
+    "require_single_allowed_license": true,
+    "retain_attribution_and_notices": true,
+    "reject": [
+      "unknown or conflicting terms",
+      "copyleft",
+      "share-alike",
+      "NC",
+      "ND",
+      "no-training terms",
+      "synthetic or model-authored content",
+      "private traces",
+      "generated files",
+      "unlicensed embeds",
+      "personal or patient data"
+    ],
+    "review": "Require independent evidence for every true check; keep original notices in a private ledger.",
+    "routing": "One family per passage across the wave; match terms only propose candidates.",
+    "dedup": "Exact normalized text SHA-256 and near-duplicate clusters before splitting and chunking",
+    "validation_split": "First 64 bits of SHA-256(group_id UTF-8), big-endian, modulo 100 equals 0",
+    "heldout": {
+      "suites": [
+        "apps",
+        "arc_challenge",
+        "arc_easy",
+        "bfcl",
+        "boolq",
+        "codecontests",
+        "cruxeval",
+        "ds1000",
+        "hellaswag",
+        "humaneval",
+        "humaneval_plus",
+        "intercode",
+        "lambada",
+        "livecodebench",
+        "mbpp",
+        "mbpp_plus",
+        "mcp_universe",
+        "multipl_e",
+        "nl2bash",
+        "nl2sh_alfa",
+        "piqa",
+        "shio",
+        "tau2",
+        "winogrande"
+      ],
+      "additional_candidates": [
+        "ds1000",
+        "mmlu_statistics"
+      ],
+      "word_ngram": 13,
+      "exact_short": true,
+      "before_tokenization": true,
+      "blocked_hits": 0,
+      "proof": "DECONTAMINATION-PROOF.json"
+    }
+  },
+  "packing": {
+    "tokenizer": "tok32k_ml_v2",
+    "tokenizer_json_sha256": "4fd99c5408976bba5de83b7ad31ea21c2fecdf97e0e82b9916ebf497899166ba",
+    "dtype": "uint16",
+    "file_sep_token_id": 15,
+    "eos_token_id": 2,
+    "shard_tokens": 64000000,
+    "body": {
+      "code": "path + newline + text",
+      "text": "text",
+      "paired": "context unsupervised, original correction supervised"
+    },
+    "token_count_includes_framing": true,
+    "truncate": false,
+    "adapter": "writer_input",
+    "retain_private": [
+      "source notices",
+      "review and split evidence",
+      "doc_meta parquet",
+      "proof"
+    ],
+    "staging_checks": [
+      "complete",
+      "verify_manifest",
+      "check_doc_start_present",
+      "sidecar_specs_from_manifest",
+      "decoded_shard_leak_scan"
+    ]
+  },
+  "families": [
+    {
+      "name": "e30_statistical_models",
+      "weight_millionths": 300000,
+      "sources": [
+        "statsmodels",
+        "sklearn",
+        "sympy"
+      ],
+      "kind": "code",
+      "selection": "Estimation, uncertainty and diagnostics.",
+      "match_any_casefold": [
+        "regression",
+        "confidence interval",
+        "model.fit",
+        "statistic"
+      ],
+      "extensions": [
+        ".py",
+        ".rst"
+      ],
+      "language": null,
+      "min_tokens": 16,
+      "max_tokens": 8192,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks",
+        "path"
+      ],
+      "required_checks": [
+        "rights_at_revision",
+        "file_or_work_license",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_clean",
+        "dedup_and_split",
+        "headers_and_repository_agree"
+      ],
+      "writer": "v5.FamilyShardWriter with GroupSplitMixin",
+      "writer_family": "code",
+      "manifest": "e30_statistical_models/manifest.json",
+      "loader": {
+        "fim_rate": 0.25,
+        "fim_spm_rate": 0.5,
+        "fim_mode": "random",
+        "loss_mask_sidecar": ""
+      },
+      "writer_sources": [
+        {
+          "name": "statsmodels",
+          "dataset_id": "github/statsmodels/statsmodels",
+          "revision": "32fbed496782bde11235eba0d293ccf43887d1f5",
+          "family": "code",
+          "provenance": "human",
+          "licence_field": "per-file SPDX/header or reviewed repository notice"
+        },
+        {
+          "name": "sklearn",
+          "dataset_id": "github/scikit-learn/scikit-learn",
+          "revision": "af6b2ded95bc87cde6f62a328260deaf922dcd43",
+          "family": "code",
+          "provenance": "human",
+          "licence_field": "per-file SPDX/header or reviewed repository notice"
+        },
+        {
+          "name": "sympy",
+          "dataset_id": "github/sympy/sympy",
+          "revision": "81f462d5af0068abe0afc91b503134f3e0f4dbf1",
+          "family": "code",
+          "provenance": "human",
+          "licence_field": "per-file SPDX/header or reviewed repository notice"
+        }
+      ]
+    },
+    {
+      "name": "e30_causal_inference",
+      "weight_millionths": 200000,
+      "sources": [
+        "statsmodels",
+        "sklearn"
+      ],
+      "kind": "code",
+      "selection": "Causal estimands, assumptions and evaluation.",
+      "match_any_casefold": [
+        "causal",
+        "treatment",
+        "counterfactual",
+        "instrumental"
+      ],
+      "extensions": [
+        ".py",
+        ".rst"
+      ],
+      "language": null,
+      "min_tokens": 16,
+      "max_tokens": 8192,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks",
+        "path"
+      ],
+      "required_checks": [
+        "rights_at_revision",
+        "file_or_work_license",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_clean",
+        "dedup_and_split",
+        "headers_and_repository_agree"
+      ],
+      "writer": "v5.FamilyShardWriter with GroupSplitMixin",
+      "writer_family": "code",
+      "manifest": "e30_causal_inference/manifest.json",
+      "loader": {
+        "fim_rate": 0.25,
+        "fim_spm_rate": 0.5,
+        "fim_mode": "random",
+        "loss_mask_sidecar": ""
+      },
+      "writer_sources": [
+        {
+          "name": "statsmodels",
+          "dataset_id": "github/statsmodels/statsmodels",
+          "revision": "32fbed496782bde11235eba0d293ccf43887d1f5",
+          "family": "code",
+          "provenance": "human",
+          "licence_field": "per-file SPDX/header or reviewed repository notice"
+        },
+        {
+          "name": "sklearn",
+          "dataset_id": "github/scikit-learn/scikit-learn",
+          "revision": "af6b2ded95bc87cde6f62a328260deaf922dcd43",
+          "family": "code",
+          "provenance": "human",
+          "licence_field": "per-file SPDX/header or reviewed repository notice"
+        }
+      ]
+    },
+    {
+      "name": "e30_data_pipelines",
+      "weight_millionths": 250000,
+      "sources": [
+        "statsmodels",
+        "sklearn"
+      ],
+      "kind": "code",
+      "selection": "Data preparation and model evaluation.",
+      "match_any_casefold": [
+        "pipeline",
+        "cross_validation",
+        "dataframe",
+        "preprocess"
+      ],
+      "extensions": [
+        ".py",
+        ".rst"
+      ],
+      "language": null,
+      "min_tokens": 16,
+      "max_tokens": 8192,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks",
+        "path"
+      ],
+      "required_checks": [
+        "rights_at_revision",
+        "file_or_work_license",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_clean",
+        "dedup_and_split",
+        "headers_and_repository_agree"
+      ],
+      "writer": "v5.FamilyShardWriter with GroupSplitMixin",
+      "writer_family": "code",
+      "manifest": "e30_data_pipelines/manifest.json",
+      "loader": {
+        "fim_rate": 0.25,
+        "fim_spm_rate": 0.5,
+        "fim_mode": "random",
+        "loss_mask_sidecar": ""
+      },
+      "writer_sources": [
+        {
+          "name": "statsmodels",
+          "dataset_id": "github/statsmodels/statsmodels",
+          "revision": "32fbed496782bde11235eba0d293ccf43887d1f5",
+          "family": "code",
+          "provenance": "human",
+          "licence_field": "per-file SPDX/header or reviewed repository notice"
+        },
+        {
+          "name": "sklearn",
+          "dataset_id": "github/scikit-learn/scikit-learn",
+          "revision": "af6b2ded95bc87cde6f62a328260deaf922dcd43",
+          "family": "code",
+          "provenance": "human",
+          "licence_field": "per-file SPDX/header or reviewed repository notice"
+        }
+      ]
+    },
+    {
+      "name": "e30_probability",
+      "weight_millionths": 250000,
+      "sources": [
+        "sympy",
+        "statsmodels"
+      ],
+      "kind": "code",
+      "selection": "Probability and symbolic statistics.",
+      "match_any_casefold": [
+        "probability",
+        "distribution",
+        "random variable",
+        "stats"
+      ],
+      "extensions": [
+        ".py",
+        ".rst"
+      ],
+      "language": null,
+      "min_tokens": 16,
+      "max_tokens": 8192,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks",
+        "path"
+      ],
+      "required_checks": [
+        "rights_at_revision",
+        "file_or_work_license",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_clean",
+        "dedup_and_split",
+        "headers_and_repository_agree"
+      ],
+      "writer": "v5.FamilyShardWriter with GroupSplitMixin",
+      "writer_family": "code",
+      "manifest": "e30_probability/manifest.json",
+      "loader": {
+        "fim_rate": 0.25,
+        "fim_spm_rate": 0.5,
+        "fim_mode": "random",
+        "loss_mask_sidecar": ""
+      },
+      "writer_sources": [
+        {
+          "name": "sympy",
+          "dataset_id": "github/sympy/sympy",
+          "revision": "81f462d5af0068abe0afc91b503134f3e0f4dbf1",
+          "family": "code",
+          "provenance": "human",
+          "licence_field": "per-file SPDX/header or reviewed repository notice"
+        },
+        {
+          "name": "statsmodels",
+          "dataset_id": "github/statsmodels/statsmodels",
+          "revision": "32fbed496782bde11235eba0d293ccf43887d1f5",
+          "family": "code",
+          "provenance": "human",
+          "licence_field": "per-file SPDX/header or reviewed repository notice"
+        }
+      ]
+    }
+  ]
+}

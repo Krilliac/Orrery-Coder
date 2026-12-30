@@ -1,0 +1,30 @@
+[
+  {
+    "name": "e29_world_history",
+    "manifest": "/bucket/moe-32x1-v1/data/e29_world_history/manifest.json",
+    "weight": 0.350000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e29_philosophy",
+    "manifest": "/bucket/moe-32x1-v1/data/e29_philosophy/manifest.json",
+    "weight": 0.200000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e29_tutoring",
+    "manifest": "/bucket/moe-32x1-v1/data/e29_tutoring/manifest.json",
+    "weight": 0.250000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e29_cultural_metadata",
+    "manifest": "/bucket/moe-32x1-v1/data/e29_cultural_metadata/manifest.json",
+    "weight": 0.200000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": ""
+  }
+]

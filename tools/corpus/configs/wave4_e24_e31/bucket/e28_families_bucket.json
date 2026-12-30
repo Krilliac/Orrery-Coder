@@ -1,0 +1,37 @@
+[
+  {
+    "name": "e28_clinical_literature",
+    "manifest": "/bucket/moe-32x1-v1/data/e28_clinical_literature/manifest.json",
+    "weight": 0.300000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e28_pharmacology",
+    "manifest": "/bucket/moe-32x1-v1/data/e28_pharmacology/manifest.json",
+    "weight": 0.200000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e28_genomics",
+    "manifest": "/bucket/moe-32x1-v1/data/e28_genomics/manifest.json",
+    "weight": 0.180000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e28_bioinformatics",
+    "manifest": "/bucket/moe-32x1-v1/data/e28_bioinformatics/manifest.json",
+    "weight": 0.170000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e28_medical_education",
+    "manifest": "/bucket/moe-32x1-v1/data/e28_medical_education/manifest.json",
+    "weight": 0.150000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": ""
+  }
+]

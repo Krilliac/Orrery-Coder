@@ -1,0 +1,23 @@
+[
+  {
+    "name": "e17_golang_go_clean",
+    "manifest": "/srv/orrery/moe-32x1-v1/data/e17_golang_go_clean/manifest.json",
+    "weight": 0.400000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e17_grpc_grpc_clean",
+    "manifest": "/srv/orrery/moe-32x1-v1/data/e17_grpc_grpc_clean/manifest.json",
+    "weight": 0.300000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e17_caddyserver_caddy_clean",
+    "manifest": "/srv/orrery/moe-32x1-v1/data/e17_caddyserver_caddy_clean/manifest.json",
+    "weight": 0.300000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  }
+]

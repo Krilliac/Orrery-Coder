@@ -1,0 +1,434 @@
+[
+  {
+    "name": "e0_systems",
+    "expert": "E0",
+    "domain": "Systems",
+    "stage": 3,
+    "model": "Orrery-MoE-16x1B",
+    "objective": "dpo",
+    "context_length": 8192,
+    "reasoning_tags": [
+      "<think>",
+      "</think>"
+    ],
+    "prefer": "Correct ownership and cleanup across success and error paths.",
+    "train": "data/stage3/dpo/e0_systems/train.jsonl",
+    "validation": "data/stage3/dpo/e0_systems/val.jsonl",
+    "pair_fields": [
+      "prompt",
+      "chosen",
+      "rejected"
+    ],
+    "score_mask": {
+      "prompt": 0,
+      "chosen": 1,
+      "rejected": 1
+    },
+    "weight": 0.062500
+  },
+  {
+    "name": "e1_py_ts_web",
+    "expert": "E1",
+    "domain": "Python / TypeScript / Web / Scripting",
+    "stage": 3,
+    "model": "Orrery-MoE-16x1B",
+    "objective": "dpo",
+    "context_length": 8192,
+    "reasoning_tags": [
+      "<think>",
+      "</think>"
+    ],
+    "prefer": "Runnable code with correct async, type and error handling.",
+    "train": "data/stage3/dpo/e1_py_ts_web/train.jsonl",
+    "validation": "data/stage3/dpo/e1_py_ts_web/val.jsonl",
+    "pair_fields": [
+      "prompt",
+      "chosen",
+      "rejected"
+    ],
+    "score_mask": {
+      "prompt": 0,
+      "chosen": 1,
+      "rejected": 1
+    },
+    "weight": 0.062500
+  },
+  {
+    "name": "e2_agents",
+    "expert": "E2",
+    "domain": "Code & Agents",
+    "stage": 3,
+    "model": "Orrery-MoE-16x1B",
+    "objective": "dpo",
+    "context_length": 8192,
+    "reasoning_tags": [
+      "<think>",
+      "</think>"
+    ],
+    "prefer": "Tool choices and final claims supported by observed results.",
+    "train": "data/stage3/dpo/e2_agents/train.jsonl",
+    "validation": "data/stage3/dpo/e2_agents/val.jsonl",
+    "pair_fields": [
+      "prompt",
+      "chosen",
+      "rejected"
+    ],
+    "score_mask": {
+      "prompt": 0,
+      "chosen": 1,
+      "rejected": 1
+    },
+    "weight": 0.062500
+  },
+  {
+    "name": "e3_prose_docs",
+    "expert": "E3",
+    "domain": "Prose / General Knowledge / Docs",
+    "stage": 3,
+    "model": "Orrery-MoE-16x1B",
+    "objective": "dpo",
+    "context_length": 8192,
+    "reasoning_tags": [
+      "<think>",
+      "</think>"
+    ],
+    "prefer": "Accurate claims and a clear explanation at the requested level.",
+    "train": "data/stage3/dpo/e3_prose_docs/train.jsonl",
+    "validation": "data/stage3/dpo/e3_prose_docs/val.jsonl",
+    "pair_fields": [
+      "prompt",
+      "chosen",
+      "rejected"
+    ],
+    "score_mask": {
+      "prompt": 0,
+      "chosen": 1,
+      "rejected": 1
+    },
+    "weight": 0.062500
+  },
+  {
+    "name": "e4_swe_cli",
+    "expert": "E4",
+    "domain": "SWE / CLI / Repo-scale Engineering",
+    "stage": 3,
+    "model": "Orrery-MoE-16x1B",
+    "objective": "dpo",
+    "context_length": 8192,
+    "reasoning_tags": [
+      "<think>",
+      "</think>"
+    ],
+    "prefer": "A minimal compatible change with a matching regression test.",
+    "train": "data/stage3/dpo/e4_swe_cli/train.jsonl",
+    "validation": "data/stage3/dpo/e4_swe_cli/val.jsonl",
+    "pair_fields": [
+      "prompt",
+      "chosen",
+      "rejected"
+    ],
+    "score_mask": {
+      "prompt": 0,
+      "chosen": 1,
+      "rejected": 1
+    },
+    "weight": 0.062500
+  },
+  {
+    "name": "e5_sql_data",
+    "expert": "E5",
+    "domain": "Web / Data / SQL / Analytics",
+    "stage": 3,
+    "model": "Orrery-MoE-16x1B",
+    "objective": "dpo",
+    "context_length": 8192,
+    "reasoning_tags": [
+      "<think>",
+      "</think>"
+    ],
+    "prefer": "Correct join cardinality, grouping and null semantics.",
+    "train": "data/stage3/dpo/e5_sql_data/train.jsonl",
+    "validation": "data/stage3/dpo/e5_sql_data/val.jsonl",
+    "pair_fields": [
+      "prompt",
+      "chosen",
+      "rejected"
+    ],
+    "score_mask": {
+      "prompt": 0,
+      "chosen": 1,
+      "rejected": 1
+    },
+    "weight": 0.062500
+  },
+  {
+    "name": "e6_math_logic",
+    "expert": "E6",
+    "domain": "Math / Logic / Reasoning",
+    "stage": 3,
+    "model": "Orrery-MoE-16x1B",
+    "objective": "dpo",
+    "context_length": 8192,
+    "reasoning_tags": [
+      "<think>",
+      "</think>"
+    ],
+    "prefer": "Valid deductions and a final result satisfying all constraints.",
+    "train": "data/stage3/dpo/e6_math_logic/train.jsonl",
+    "validation": "data/stage3/dpo/e6_math_logic/val.jsonl",
+    "pair_fields": [
+      "prompt",
+      "chosen",
+      "rejected"
+    ],
+    "score_mask": {
+      "prompt": 0,
+      "chosen": 1,
+      "rejected": 1
+    },
+    "weight": 0.062500
+  },
+  {
+    "name": "e7_review",
+    "expert": "E7",
+    "domain": "PRs / Issues / Code Review / Multilingual Repo",
+    "stage": 3,
+    "model": "Orrery-MoE-16x1B",
+    "objective": "dpo",
+    "context_length": 8192,
+    "reasoning_tags": [
+      "<think>",
+      "</think>"
+    ],
+    "prefer": "Specific, actionable findings grounded in changed lines.",
+    "train": "data/stage3/dpo/e7_review/train.jsonl",
+    "validation": "data/stage3/dpo/e7_review/val.jsonl",
+    "pair_fields": [
+      "prompt",
+      "chosen",
+      "rejected"
+    ],
+    "score_mask": {
+      "prompt": 0,
+      "chosen": 1,
+      "rejected": 1
+    },
+    "weight": 0.062500
+  },
+  {
+    "name": "e8_appsec",
+    "expert": "E8",
+    "domain": "Security & AppSec",
+    "stage": 3,
+    "model": "Orrery-MoE-16x1B",
+    "objective": "dpo",
+    "context_length": 8192,
+    "reasoning_tags": [
+      "<think>",
+      "</think>"
+    ],
+    "prefer": "Least privilege and safe failure behavior with clear assumptions.",
+    "train": "data/stage3/dpo/e8_appsec/train.jsonl",
+    "validation": "data/stage3/dpo/e8_appsec/val.jsonl",
+    "pair_fields": [
+      "prompt",
+      "chosen",
+      "rejected"
+    ],
+    "score_mask": {
+      "prompt": 0,
+      "chosen": 1,
+      "rejected": 1
+    },
+    "weight": 0.062500
+  },
+  {
+    "name": "e9_devops",
+    "expert": "E9",
+    "domain": "DevOps, Cloud & Linux",
+    "stage": 3,
+    "model": "Orrery-MoE-16x1B",
+    "objective": "dpo",
+    "context_length": 8192,
+    "reasoning_tags": [
+      "<think>",
+      "</think>"
+    ],
+    "prefer": "Reproducible, reversible remediation with health checks.",
+    "train": "data/stage3/dpo/e9_devops/train.jsonl",
+    "validation": "data/stage3/dpo/e9_devops/val.jsonl",
+    "pair_fields": [
+      "prompt",
+      "chosen",
+      "rejected"
+    ],
+    "score_mask": {
+      "prompt": 0,
+      "chosen": 1,
+      "rejected": 1
+    },
+    "weight": 0.062500
+  },
+  {
+    "name": "e10_graphics",
+    "expert": "E10",
+    "domain": "Game Dev, Graphics & Shaders",
+    "stage": 3,
+    "model": "Orrery-MoE-16x1B",
+    "objective": "dpo",
+    "context_length": 8192,
+    "reasoning_tags": [
+      "<think>",
+      "</think>"
+    ],
+    "prefer": "Consistent coordinate spaces, units and graphics conventions.",
+    "train": "data/stage3/dpo/e10_graphics/train.jsonl",
+    "validation": "data/stage3/dpo/e10_graphics/val.jsonl",
+    "pair_fields": [
+      "prompt",
+      "chosen",
+      "rejected"
+    ],
+    "score_mask": {
+      "prompt": 0,
+      "chosen": 1,
+      "rejected": 1
+    },
+    "weight": 0.062500
+  },
+  {
+    "name": "e11_ml_compute",
+    "expert": "E11",
+    "domain": "ML, AI & GPU Compute",
+    "stage": 3,
+    "model": "Orrery-MoE-16x1B",
+    "objective": "dpo",
+    "context_length": 8192,
+    "reasoning_tags": [
+      "<think>",
+      "</think>"
+    ],
+    "prefer": "Sound comparisons with explicit precision and workload assumptions.",
+    "train": "data/stage3/dpo/e11_ml_compute/train.jsonl",
+    "validation": "data/stage3/dpo/e11_ml_compute/val.jsonl",
+    "pair_fields": [
+      "prompt",
+      "chosen",
+      "rejected"
+    ],
+    "score_mask": {
+      "prompt": 0,
+      "chosen": 1,
+      "rejected": 1
+    },
+    "weight": 0.062500
+  },
+  {
+    "name": "e12_mobile_ui",
+    "expert": "E12",
+    "domain": "Mobile & Cross-Platform UI",
+    "stage": 3,
+    "model": "Orrery-MoE-16x1B",
+    "objective": "dpo",
+    "context_length": 8192,
+    "reasoning_tags": [
+      "<think>",
+      "</think>"
+    ],
+    "prefer": "Accessible interaction and consistent platform state handling.",
+    "train": "data/stage3/dpo/e12_mobile_ui/train.jsonl",
+    "validation": "data/stage3/dpo/e12_mobile_ui/val.jsonl",
+    "pair_fields": [
+      "prompt",
+      "chosen",
+      "rejected"
+    ],
+    "score_mask": {
+      "prompt": 0,
+      "chosen": 1,
+      "rejected": 1
+    },
+    "weight": 0.062500
+  },
+  {
+    "name": "e13_science",
+    "expert": "E13",
+    "domain": "Hard Sciences & Engineering",
+    "stage": 3,
+    "model": "Orrery-MoE-16x1B",
+    "objective": "dpo",
+    "context_length": 8192,
+    "reasoning_tags": [
+      "<think>",
+      "</think>"
+    ],
+    "prefer": "Dimensionally consistent calculations within stated tolerances.",
+    "train": "data/stage3/dpo/e13_science/train.jsonl",
+    "validation": "data/stage3/dpo/e13_science/val.jsonl",
+    "pair_fields": [
+      "prompt",
+      "chosen",
+      "rejected"
+    ],
+    "score_mask": {
+      "prompt": 0,
+      "chosen": 1,
+      "rejected": 1
+    },
+    "weight": 0.062500
+  },
+  {
+    "name": "e14_creative",
+    "expert": "E14",
+    "domain": "Creative Writing & Dialogue",
+    "stage": 3,
+    "model": "Orrery-MoE-16x1B",
+    "objective": "dpo",
+    "context_length": 8192,
+    "reasoning_tags": [
+      "<think>",
+      "</think>"
+    ],
+    "prefer": "Character consistency, coherent pacing and requested tone.",
+    "train": "data/stage3/dpo/e14_creative/train.jsonl",
+    "validation": "data/stage3/dpo/e14_creative/val.jsonl",
+    "pair_fields": [
+      "prompt",
+      "chosen",
+      "rejected"
+    ],
+    "score_mask": {
+      "prompt": 0,
+      "chosen": 1,
+      "rejected": 1
+    },
+    "weight": 0.062500
+  },
+  {
+    "name": "e15_format_rag",
+    "expert": "E15",
+    "domain": "Strict Formatting & RAG Grounding",
+    "stage": 3,
+    "model": "Orrery-MoE-16x1B",
+    "objective": "dpo",
+    "context_length": 8192,
+    "reasoning_tags": [
+      "<think>",
+      "</think>"
+    ],
+    "prefer": "Exact schema compliance and support for each cited claim.",
+    "train": "data/stage3/dpo/e15_format_rag/train.jsonl",
+    "validation": "data/stage3/dpo/e15_format_rag/val.jsonl",
+    "pair_fields": [
+      "prompt",
+      "chosen",
+      "rejected"
+    ],
+    "score_mask": {
+      "prompt": 0,
+      "chosen": 1,
+      "rejected": 1
+    },
+    "weight": 0.062500
+  }
+]

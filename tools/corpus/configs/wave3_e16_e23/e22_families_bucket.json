@@ -1,0 +1,23 @@
+[
+  {
+    "name": "e22_kubernetes_enhancements_clean",
+    "manifest": "/bucket/moe-32x1-v1/data/e22_kubernetes_enhancements_clean/manifest.json",
+    "weight": 0.400000,
+    "fim_rate": 0.000000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e22_open_telemetry_opentelemetry_specification_clean",
+    "manifest": "/bucket/moe-32x1-v1/data/e22_open_telemetry_opentelemetry_specification_clean/manifest.json",
+    "weight": 0.300000,
+    "fim_rate": 0.000000,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e22_googleapis_googleapis_clean",
+    "manifest": "/bucket/moe-32x1-v1/data/e22_googleapis_googleapis_clean/manifest.json",
+    "weight": 0.300000,
+    "fim_rate": 0.150000,
+    "loss_mask_sidecar": ""
+  }
+]

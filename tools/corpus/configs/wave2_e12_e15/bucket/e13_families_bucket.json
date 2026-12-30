@@ -1,0 +1,37 @@
+[
+  {
+    "name": "e13_physics",
+    "manifest": "/bucket/moe-16x1-v1/data/e13_physics/manifest.json",
+    "weight": 0.230000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e13_chemistry",
+    "manifest": "/bucket/moe-16x1-v1/data/e13_chemistry/manifest.json",
+    "weight": 0.170000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e13_biology",
+    "manifest": "/bucket/moe-16x1-v1/data/e13_biology/manifest.json",
+    "weight": 0.150000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e13_ee_dsp",
+    "manifest": "/bucket/moe-16x1-v1/data/e13_ee_dsp/manifest.json",
+    "weight": 0.230000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e13_scientific_computing",
+    "manifest": "/bucket/moe-16x1-v1/data/e13_scientific_computing/manifest.json",
+    "weight": 0.220000,
+    "fim_rate": 0.0,
+    "loss_mask_sidecar": ""
+  }
+]

@@ -1,0 +1,514 @@
+{
+  "schema": "orrery-wave4-corpus-recipe-v1",
+  "expert": "E25",
+  "specialization": "Formal Verification & Proof Assistants",
+  "tier": "32x1B",
+  "wave": 4,
+  "status": "candidate recipe; no corpus acquired or admitted",
+  "sources": {
+    "lean4": {
+      "dataset_id": "github/leanprover/lean4",
+      "revision": "6dbc49f1acc18c461dc4500871ba6b9cd4a9b89f",
+      "revision_kind": "git_sha1",
+      "revision_required_before_ingestion": false,
+      "source_url": "https://github.com/leanprover/lean4/tree/6dbc49f1acc18c461dc4500871ba6b9cd4a9b89f",
+      "rights_url": "https://github.com/leanprover/lean4/blob/6dbc49f1acc18c461dc4500871ba6b9cd4a9b89f/LICENSE",
+      "license_allowlist": [
+        "Apache-2.0"
+      ],
+      "license_field": "per-file SPDX/header or reviewed repository notice",
+      "text_field": "source file body",
+      "path_field": "repository-relative path",
+      "group_by": "upstream repository and logical work",
+      "include": [
+        "src/**/*.lean",
+        "doc/**/*.md"
+      ],
+      "exclude": [
+        "src/lake/tests/**",
+        "vendor/**",
+        "third_party/**",
+        "generated/**",
+        "node_modules/**"
+      ],
+      "rights_note": "Keep original notices; reject overrides, vendored content and AI-authored contributions."
+    },
+    "mathlib4": {
+      "dataset_id": "github/leanprover-community/mathlib4",
+      "revision": "b7808c32e98265187e4a9da8ff7380cebbf94efc",
+      "revision_kind": "git_sha1",
+      "revision_required_before_ingestion": false,
+      "source_url": "https://github.com/leanprover-community/mathlib4/tree/b7808c32e98265187e4a9da8ff7380cebbf94efc",
+      "rights_url": "https://github.com/leanprover-community/mathlib4/blob/b7808c32e98265187e4a9da8ff7380cebbf94efc/LICENSE",
+      "license_allowlist": [
+        "Apache-2.0"
+      ],
+      "license_field": "per-file SPDX/header or reviewed repository notice",
+      "text_field": "source file body",
+      "path_field": "repository-relative path",
+      "group_by": "upstream repository and logical work",
+      "include": [
+        "Mathlib/**/*.lean"
+      ],
+      "exclude": [
+        "Mathlib/**/test/**",
+        "vendor/**",
+        "third_party/**",
+        "generated/**",
+        "node_modules/**"
+      ],
+      "rights_note": "Keep original notices; reject overrides, vendored content and AI-authored contributions."
+    },
+    "tla_modules": {
+      "dataset_id": "github/tlaplus/CommunityModules",
+      "revision": "1208ecff78e617762ca5d85d2bcdd75a06cc7a13",
+      "revision_kind": "git_sha1",
+      "revision_required_before_ingestion": false,
+      "source_url": "https://github.com/tlaplus/CommunityModules/tree/1208ecff78e617762ca5d85d2bcdd75a06cc7a13",
+      "rights_url": "https://github.com/tlaplus/CommunityModules/blob/1208ecff78e617762ca5d85d2bcdd75a06cc7a13/LICENSE",
+      "license_allowlist": [
+        "MIT"
+      ],
+      "license_field": "per-file SPDX/header or reviewed repository notice",
+      "text_field": "source file body",
+      "path_field": "repository-relative path",
+      "group_by": "upstream repository and logical work",
+      "include": [
+        "**/*.tla",
+        "**/*.md"
+      ],
+      "exclude": [
+        "**/examples/third_party/**",
+        "vendor/**",
+        "third_party/**",
+        "generated/**",
+        "node_modules/**"
+      ],
+      "rights_note": "Keep original notices; reject overrides, vendored content and AI-authored contributions."
+    },
+    "z3": {
+      "dataset_id": "github/Z3Prover/z3",
+      "revision": "0cf6503b3b6f5a6121393dad3916d9b93596eda1",
+      "revision_kind": "git_sha1",
+      "revision_required_before_ingestion": false,
+      "source_url": "https://github.com/Z3Prover/z3/tree/0cf6503b3b6f5a6121393dad3916d9b93596eda1",
+      "rights_url": "https://github.com/Z3Prover/z3/blob/0cf6503b3b6f5a6121393dad3916d9b93596eda1/LICENSE.txt",
+      "license_allowlist": [
+        "MIT"
+      ],
+      "license_field": "per-file SPDX/header or reviewed repository notice",
+      "text_field": "source file body",
+      "path_field": "repository-relative path",
+      "group_by": "upstream repository and logical work",
+      "include": [
+        "src/**/*.cpp",
+        "src/**/*.h",
+        "doc/**/*.md"
+      ],
+      "exclude": [
+        "examples/**",
+        "vendor/**",
+        "third_party/**",
+        "generated/**",
+        "node_modules/**"
+      ],
+      "rights_note": "Keep original notices; reject overrides, vendored content and AI-authored contributions."
+    }
+  },
+  "admission": {
+    "input": "reviewed human document JSONL",
+    "default": "reject",
+    "require_immutable_source_revision": true,
+    "license_scope": "each underlying file or work, including paired context and target",
+    "require_single_allowed_license": true,
+    "retain_attribution_and_notices": true,
+    "reject": [
+      "unknown or conflicting terms",
+      "copyleft",
+      "share-alike",
+      "NC",
+      "ND",
+      "no-training terms",
+      "synthetic or model-authored content",
+      "private traces",
+      "generated files",
+      "unlicensed embeds",
+      "personal or patient data"
+    ],
+    "review": "Require independent evidence for every true check; keep original notices in a private ledger.",
+    "routing": "One family per passage across the wave; match terms only propose candidates.",
+    "dedup": "Exact normalized text SHA-256 and near-duplicate clusters before splitting and chunking",
+    "validation_split": "First 64 bits of SHA-256(group_id UTF-8), big-endian, modulo 100 equals 0",
+    "heldout": {
+      "suites": [
+        "apps",
+        "arc_challenge",
+        "arc_easy",
+        "bfcl",
+        "boolq",
+        "codecontests",
+        "cruxeval",
+        "ds1000",
+        "hellaswag",
+        "humaneval",
+        "humaneval_plus",
+        "intercode",
+        "lambada",
+        "livecodebench",
+        "mbpp",
+        "mbpp_plus",
+        "mcp_universe",
+        "multipl_e",
+        "nl2bash",
+        "nl2sh_alfa",
+        "piqa",
+        "shio",
+        "tau2",
+        "winogrande"
+      ],
+      "additional_candidates": [
+        "mini_f2f",
+        "proofnet"
+      ],
+      "word_ngram": 13,
+      "exact_short": true,
+      "before_tokenization": true,
+      "blocked_hits": 0,
+      "proof": "DECONTAMINATION-PROOF.json"
+    }
+  },
+  "packing": {
+    "tokenizer": "tok32k_ml_v2",
+    "tokenizer_json_sha256": "4fd99c5408976bba5de83b7ad31ea21c2fecdf97e0e82b9916ebf497899166ba",
+    "dtype": "uint16",
+    "file_sep_token_id": 15,
+    "eos_token_id": 2,
+    "shard_tokens": 64000000,
+    "body": {
+      "code": "path + newline + text",
+      "text": "text",
+      "paired": "context unsupervised, original correction supervised"
+    },
+    "token_count_includes_framing": true,
+    "truncate": false,
+    "adapter": "writer_input",
+    "retain_private": [
+      "source notices",
+      "review and split evidence",
+      "doc_meta parquet",
+      "proof"
+    ],
+    "staging_checks": [
+      "complete",
+      "verify_manifest",
+      "check_doc_start_present",
+      "sidecar_specs_from_manifest",
+      "decoded_shard_leak_scan"
+    ]
+  },
+  "families": [
+    {
+      "name": "e25_lean4_proofs",
+      "weight_millionths": 350000,
+      "sources": [
+        "mathlib4",
+        "lean4"
+      ],
+      "kind": "code",
+      "selection": "Lean 4 theorem statements and proofs.",
+      "match_any_casefold": [
+        "theorem",
+        "lemma",
+        "by\n",
+        "def "
+      ],
+      "extensions": [
+        ".lean",
+        ".md"
+      ],
+      "language": null,
+      "min_tokens": 16,
+      "max_tokens": 8192,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks",
+        "path"
+      ],
+      "required_checks": [
+        "rights_at_revision",
+        "file_or_work_license",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_clean",
+        "dedup_and_split",
+        "headers_and_repository_agree"
+      ],
+      "writer": "v5.FamilyShardWriter with GroupSplitMixin",
+      "writer_family": "code",
+      "manifest": "e25_lean4_proofs/manifest.json",
+      "loader": {
+        "fim_rate": 0.25,
+        "fim_spm_rate": 0.5,
+        "fim_mode": "random",
+        "loss_mask_sidecar": ""
+      },
+      "writer_sources": [
+        {
+          "name": "mathlib4",
+          "dataset_id": "github/leanprover-community/mathlib4",
+          "revision": "b7808c32e98265187e4a9da8ff7380cebbf94efc",
+          "family": "code",
+          "provenance": "human",
+          "licence_field": "per-file SPDX/header or reviewed repository notice"
+        },
+        {
+          "name": "lean4",
+          "dataset_id": "github/leanprover/lean4",
+          "revision": "6dbc49f1acc18c461dc4500871ba6b9cd4a9b89f",
+          "family": "code",
+          "provenance": "human",
+          "licence_field": "per-file SPDX/header or reviewed repository notice"
+        }
+      ]
+    },
+    {
+      "name": "e25_type_theory",
+      "weight_millionths": 250000,
+      "sources": [
+        "mathlib4",
+        "lean4"
+      ],
+      "kind": "code",
+      "selection": "Types, inductive definitions and elaboration.",
+      "match_any_casefold": [
+        "inductive",
+        "instance",
+        "universe",
+        "type theory"
+      ],
+      "extensions": [
+        ".lean",
+        ".md"
+      ],
+      "language": null,
+      "min_tokens": 16,
+      "max_tokens": 8192,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks",
+        "path"
+      ],
+      "required_checks": [
+        "rights_at_revision",
+        "file_or_work_license",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_clean",
+        "dedup_and_split",
+        "headers_and_repository_agree"
+      ],
+      "writer": "v5.FamilyShardWriter with GroupSplitMixin",
+      "writer_family": "code",
+      "manifest": "e25_type_theory/manifest.json",
+      "loader": {
+        "fim_rate": 0.25,
+        "fim_spm_rate": 0.5,
+        "fim_mode": "random",
+        "loss_mask_sidecar": ""
+      },
+      "writer_sources": [
+        {
+          "name": "mathlib4",
+          "dataset_id": "github/leanprover-community/mathlib4",
+          "revision": "b7808c32e98265187e4a9da8ff7380cebbf94efc",
+          "family": "code",
+          "provenance": "human",
+          "licence_field": "per-file SPDX/header or reviewed repository notice"
+        },
+        {
+          "name": "lean4",
+          "dataset_id": "github/leanprover/lean4",
+          "revision": "6dbc49f1acc18c461dc4500871ba6b9cd4a9b89f",
+          "family": "code",
+          "provenance": "human",
+          "licence_field": "per-file SPDX/header or reviewed repository notice"
+        }
+      ]
+    },
+    {
+      "name": "e25_tla_specs",
+      "weight_millionths": 200000,
+      "sources": [
+        "tla_modules"
+      ],
+      "kind": "code",
+      "selection": "TLA+ invariants and state transitions.",
+      "match_any_casefold": [
+        "invariant",
+        "variable",
+        "next ==",
+        "module"
+      ],
+      "extensions": [
+        ".tla",
+        ".md"
+      ],
+      "language": null,
+      "min_tokens": 16,
+      "max_tokens": 8192,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks",
+        "path"
+      ],
+      "required_checks": [
+        "rights_at_revision",
+        "file_or_work_license",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_clean",
+        "dedup_and_split",
+        "headers_and_repository_agree"
+      ],
+      "writer": "v5.FamilyShardWriter with GroupSplitMixin",
+      "writer_family": "code",
+      "manifest": "e25_tla_specs/manifest.json",
+      "loader": {
+        "fim_rate": 0.25,
+        "fim_spm_rate": 0.5,
+        "fim_mode": "random",
+        "loss_mask_sidecar": ""
+      },
+      "writer_sources": [
+        {
+          "name": "tla_modules",
+          "dataset_id": "github/tlaplus/CommunityModules",
+          "revision": "1208ecff78e617762ca5d85d2bcdd75a06cc7a13",
+          "family": "code",
+          "provenance": "human",
+          "licence_field": "per-file SPDX/header or reviewed repository notice"
+        }
+      ]
+    },
+    {
+      "name": "e25_smt_proofs",
+      "weight_millionths": 200000,
+      "sources": [
+        "z3"
+      ],
+      "kind": "code",
+      "selection": "SMT constraints and proof-oriented examples.",
+      "match_any_casefold": [
+        "smt",
+        "solver",
+        "unsat",
+        "theorem"
+      ],
+      "extensions": [
+        ".cpp",
+        ".h",
+        ".md"
+      ],
+      "language": null,
+      "min_tokens": 16,
+      "max_tokens": 8192,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks",
+        "path"
+      ],
+      "required_checks": [
+        "rights_at_revision",
+        "file_or_work_license",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_clean",
+        "dedup_and_split",
+        "headers_and_repository_agree"
+      ],
+      "writer": "v5.FamilyShardWriter with GroupSplitMixin",
+      "writer_family": "code",
+      "manifest": "e25_smt_proofs/manifest.json",
+      "loader": {
+        "fim_rate": 0.25,
+        "fim_spm_rate": 0.5,
+        "fim_mode": "random",
+        "loss_mask_sidecar": ""
+      },
+      "writer_sources": [
+        {
+          "name": "z3",
+          "dataset_id": "github/Z3Prover/z3",
+          "revision": "0cf6503b3b6f5a6121393dad3916d9b93596eda1",
+          "family": "code",
+          "provenance": "human",
+          "licence_field": "per-file SPDX/header or reviewed repository notice"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,582 @@
+{
+  "schema": "orrery-wave4-corpus-recipe-v1",
+  "expert": "E27",
+  "specialization": "Multilingual CJK & Global",
+  "tier": "32x1B",
+  "wave": 4,
+  "status": "candidate recipe; no corpus acquired or admitted",
+  "sources": {
+    "common_voice": {
+      "dataset_id": "mozilla/common-voice-language-sentences",
+      "revision": null,
+      "revision_kind": "snapshot_sha256",
+      "rights_evidence_sha256": null,
+      "revision_required_before_ingestion": true,
+      "source_url": "https://common-voice.github.io/common-voice-docs/en/datasets/data-rights/",
+      "rights_url": "https://common-voice.github.io/common-voice-docs/en/datasets/data-rights/",
+      "license_allowlist": [
+        "CC0-1.0"
+      ],
+      "license_field": "specific language dataset rights",
+      "text_field": "validated sentence text",
+      "path_field": null,
+      "group_by": "sentence and language",
+      "include": [
+        "CC0 language dataset sentence text only"
+      ],
+      "exclude": [
+        "audio",
+        "speaker demographics",
+        "domain-specific datasets with other licenses"
+      ],
+      "rights_note": "Pin release and language; verify that the selected dataset is CC0, not merely Common Voice branded."
+    },
+    "tatoeba": {
+      "dataset_id": "tatoeba/text-sentence-export",
+      "revision": null,
+      "revision_kind": "snapshot_sha256",
+      "rights_evidence_sha256": null,
+      "revision_required_before_ingestion": true,
+      "source_url": "https://tatoeba.org/en/downloads",
+      "rights_url": "https://tatoeba.org/en/downloads",
+      "license_allowlist": [
+        "CC-BY-2.0-FR",
+        "CC0-1.0"
+      ],
+      "license_field": "per-sentence license and author",
+      "text_field": "sentence text",
+      "path_field": null,
+      "group_by": "sentence and translation graph",
+      "include": [
+        "text sentences with IDs and author/license metadata"
+      ],
+      "exclude": [
+        "audio",
+        "unknown license",
+        "third-party import without rights"
+      ],
+      "rights_note": "Pin one export and its hash; preserve sentence author attribution and group translations."
+    },
+    "wikidata": {
+      "dataset_id": "wikidata/structured-entity-export",
+      "revision": null,
+      "revision_kind": "snapshot_sha256",
+      "rights_evidence_sha256": null,
+      "revision_required_before_ingestion": true,
+      "source_url": "https://www.wikidata.org/wiki/Wikidata:Copyright",
+      "rights_url": "https://www.wikidata.org/wiki/Wikidata:Copyright",
+      "license_allowlist": [
+        "CC0-1.0"
+      ],
+      "license_field": "namespace rights",
+      "text_field": "original label or description",
+      "path_field": null,
+      "group_by": "entity or lexeme ID",
+      "include": [
+        "main",
+        "Property",
+        "Lexeme",
+        "EntitySchema"
+      ],
+      "exclude": [
+        "other namespaces",
+        "generated prose",
+        "external linked page text"
+      ],
+      "rights_note": "Use only original structured records in the CC0 namespaces; pin a dated dump and digest."
+    }
+  },
+  "admission": {
+    "input": "reviewed human document JSONL",
+    "default": "reject",
+    "require_immutable_source_revision": true,
+    "license_scope": "each underlying file or work, including paired context and target",
+    "require_single_allowed_license": true,
+    "retain_attribution_and_notices": true,
+    "reject": [
+      "unknown or conflicting terms",
+      "copyleft",
+      "share-alike",
+      "NC",
+      "ND",
+      "no-training terms",
+      "synthetic or model-authored content",
+      "private traces",
+      "generated files",
+      "unlicensed embeds",
+      "personal or patient data"
+    ],
+    "review": "Require independent evidence for every true check; keep original notices in a private ledger.",
+    "routing": "One family per passage across the wave; match terms only propose candidates.",
+    "dedup": "Exact normalized text SHA-256 and near-duplicate clusters before splitting and chunking",
+    "validation_split": "First 64 bits of SHA-256(group_id UTF-8), big-endian, modulo 100 equals 0",
+    "heldout": {
+      "suites": [
+        "apps",
+        "arc_challenge",
+        "arc_easy",
+        "bfcl",
+        "boolq",
+        "codecontests",
+        "cruxeval",
+        "ds1000",
+        "hellaswag",
+        "humaneval",
+        "humaneval_plus",
+        "intercode",
+        "lambada",
+        "livecodebench",
+        "mbpp",
+        "mbpp_plus",
+        "mcp_universe",
+        "multipl_e",
+        "nl2bash",
+        "nl2sh_alfa",
+        "piqa",
+        "shio",
+        "tau2",
+        "winogrande"
+      ],
+      "additional_candidates": [
+        "flores",
+        "wmt"
+      ],
+      "word_ngram": 13,
+      "exact_short": true,
+      "before_tokenization": true,
+      "blocked_hits": 0,
+      "proof": "DECONTAMINATION-PROOF.json"
+    }
+  },
+  "packing": {
+    "tokenizer": "tok32k_ml_v2",
+    "tokenizer_json_sha256": "4fd99c5408976bba5de83b7ad31ea21c2fecdf97e0e82b9916ebf497899166ba",
+    "dtype": "uint16",
+    "file_sep_token_id": 15,
+    "eos_token_id": 2,
+    "shard_tokens": 64000000,
+    "body": {
+      "code": "path + newline + text",
+      "text": "text",
+      "paired": "context unsupervised, original correction supervised"
+    },
+    "token_count_includes_framing": true,
+    "truncate": false,
+    "adapter": "writer_input",
+    "retain_private": [
+      "source notices",
+      "review and split evidence",
+      "doc_meta parquet",
+      "proof"
+    ],
+    "staging_checks": [
+      "complete",
+      "verify_manifest",
+      "check_doc_start_present",
+      "sidecar_specs_from_manifest",
+      "decoded_shard_leak_scan"
+    ]
+  },
+  "families": [
+    {
+      "name": "e27_japanese",
+      "weight_millionths": 230000,
+      "sources": [
+        "tatoeba",
+        "common_voice",
+        "wikidata"
+      ],
+      "kind": "text",
+      "selection": "Native Japanese sentences and original labels.",
+      "match_any_casefold": [],
+      "extensions": [],
+      "language": "ja",
+      "min_tokens": 4,
+      "max_tokens": 2048,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks",
+        "language"
+      ],
+      "required_checks": [
+        "rights_at_revision",
+        "file_or_work_license",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_clean",
+        "dedup_and_split",
+        "language_verified",
+        "translation_grouped"
+      ],
+      "writer": "v5.FamilyShardWriter with GroupSplitMixin",
+      "writer_family": "open_licensed",
+      "manifest": "e27_japanese/manifest.json",
+      "loader": {
+        "fim_rate": 0.0,
+        "loss_mask_sidecar": ""
+      },
+      "writer_sources": [
+        {
+          "name": "tatoeba",
+          "dataset_id": "tatoeba/text-sentence-export",
+          "revision": null,
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "per-sentence license and author"
+        },
+        {
+          "name": "common_voice",
+          "dataset_id": "mozilla/common-voice-language-sentences",
+          "revision": null,
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "specific language dataset rights"
+        },
+        {
+          "name": "wikidata",
+          "dataset_id": "wikidata/structured-entity-export",
+          "revision": null,
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "namespace rights"
+        }
+      ]
+    },
+    {
+      "name": "e27_chinese",
+      "weight_millionths": 230000,
+      "sources": [
+        "tatoeba",
+        "common_voice",
+        "wikidata"
+      ],
+      "kind": "text",
+      "selection": "Native Chinese sentences and original labels.",
+      "match_any_casefold": [],
+      "extensions": [],
+      "language": "zh",
+      "min_tokens": 4,
+      "max_tokens": 2048,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks",
+        "language"
+      ],
+      "required_checks": [
+        "rights_at_revision",
+        "file_or_work_license",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_clean",
+        "dedup_and_split",
+        "language_verified",
+        "translation_grouped"
+      ],
+      "writer": "v5.FamilyShardWriter with GroupSplitMixin",
+      "writer_family": "open_licensed",
+      "manifest": "e27_chinese/manifest.json",
+      "loader": {
+        "fim_rate": 0.0,
+        "loss_mask_sidecar": ""
+      },
+      "writer_sources": [
+        {
+          "name": "tatoeba",
+          "dataset_id": "tatoeba/text-sentence-export",
+          "revision": null,
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "per-sentence license and author"
+        },
+        {
+          "name": "common_voice",
+          "dataset_id": "mozilla/common-voice-language-sentences",
+          "revision": null,
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "specific language dataset rights"
+        },
+        {
+          "name": "wikidata",
+          "dataset_id": "wikidata/structured-entity-export",
+          "revision": null,
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "namespace rights"
+        }
+      ]
+    },
+    {
+      "name": "e27_korean",
+      "weight_millionths": 190000,
+      "sources": [
+        "tatoeba",
+        "common_voice",
+        "wikidata"
+      ],
+      "kind": "text",
+      "selection": "Native Korean sentences and original labels.",
+      "match_any_casefold": [],
+      "extensions": [],
+      "language": "ko",
+      "min_tokens": 4,
+      "max_tokens": 2048,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks",
+        "language"
+      ],
+      "required_checks": [
+        "rights_at_revision",
+        "file_or_work_license",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_clean",
+        "dedup_and_split",
+        "language_verified",
+        "translation_grouped"
+      ],
+      "writer": "v5.FamilyShardWriter with GroupSplitMixin",
+      "writer_family": "open_licensed",
+      "manifest": "e27_korean/manifest.json",
+      "loader": {
+        "fim_rate": 0.0,
+        "loss_mask_sidecar": ""
+      },
+      "writer_sources": [
+        {
+          "name": "tatoeba",
+          "dataset_id": "tatoeba/text-sentence-export",
+          "revision": null,
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "per-sentence license and author"
+        },
+        {
+          "name": "common_voice",
+          "dataset_id": "mozilla/common-voice-language-sentences",
+          "revision": null,
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "specific language dataset rights"
+        },
+        {
+          "name": "wikidata",
+          "dataset_id": "wikidata/structured-entity-export",
+          "revision": null,
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "namespace rights"
+        }
+      ]
+    },
+    {
+      "name": "e27_arabic",
+      "weight_millionths": 180000,
+      "sources": [
+        "tatoeba",
+        "common_voice",
+        "wikidata"
+      ],
+      "kind": "text",
+      "selection": "Native Arabic sentences and original labels.",
+      "match_any_casefold": [],
+      "extensions": [],
+      "language": "ar",
+      "min_tokens": 4,
+      "max_tokens": 2048,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks",
+        "language"
+      ],
+      "required_checks": [
+        "rights_at_revision",
+        "file_or_work_license",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_clean",
+        "dedup_and_split",
+        "language_verified",
+        "translation_grouped"
+      ],
+      "writer": "v5.FamilyShardWriter with GroupSplitMixin",
+      "writer_family": "open_licensed",
+      "manifest": "e27_arabic/manifest.json",
+      "loader": {
+        "fim_rate": 0.0,
+        "loss_mask_sidecar": ""
+      },
+      "writer_sources": [
+        {
+          "name": "tatoeba",
+          "dataset_id": "tatoeba/text-sentence-export",
+          "revision": null,
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "per-sentence license and author"
+        },
+        {
+          "name": "common_voice",
+          "dataset_id": "mozilla/common-voice-language-sentences",
+          "revision": null,
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "specific language dataset rights"
+        },
+        {
+          "name": "wikidata",
+          "dataset_id": "wikidata/structured-entity-export",
+          "revision": null,
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "namespace rights"
+        }
+      ]
+    },
+    {
+      "name": "e27_hindi",
+      "weight_millionths": 170000,
+      "sources": [
+        "tatoeba",
+        "common_voice",
+        "wikidata"
+      ],
+      "kind": "text",
+      "selection": "Native Hindi sentences and original labels.",
+      "match_any_casefold": [],
+      "extensions": [],
+      "language": "hi",
+      "min_tokens": 4,
+      "max_tokens": 2048,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks",
+        "language"
+      ],
+      "required_checks": [
+        "rights_at_revision",
+        "file_or_work_license",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_clean",
+        "dedup_and_split",
+        "language_verified",
+        "translation_grouped"
+      ],
+      "writer": "v5.FamilyShardWriter with GroupSplitMixin",
+      "writer_family": "open_licensed",
+      "manifest": "e27_hindi/manifest.json",
+      "loader": {
+        "fim_rate": 0.0,
+        "loss_mask_sidecar": ""
+      },
+      "writer_sources": [
+        {
+          "name": "tatoeba",
+          "dataset_id": "tatoeba/text-sentence-export",
+          "revision": null,
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "per-sentence license and author"
+        },
+        {
+          "name": "common_voice",
+          "dataset_id": "mozilla/common-voice-language-sentences",
+          "revision": null,
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "specific language dataset rights"
+        },
+        {
+          "name": "wikidata",
+          "dataset_id": "wikidata/structured-entity-export",
+          "revision": null,
+          "family": "open_licensed",
+          "provenance": "human",
+          "licence_field": "namespace rights"
+        }
+      ]
+    }
+  ]
+}

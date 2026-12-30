@@ -1,0 +1,521 @@
+{
+  "schema": "orrery-wave2-corpus-recipe-v1",
+  "expert": "E12",
+  "specialization": "Mobile & Cross-Platform UI",
+  "tier": "16x1B",
+  "wave": 2,
+  "sources": {
+    "commit": {
+      "dataset_id": "bigcode/commitpackft",
+      "revision": "fc56fe33c030c6daa414c2b112c932b8eed085e6",
+      "file_glob": "**/*.jsonl",
+      "text_field": "new_contents",
+      "path_field": "new_file",
+      "license_field": "license",
+      "license_allowlist": [
+        "Apache-2.0",
+        "BSD-2-Clause",
+        "BSD-3-Clause",
+        "ISC",
+        "MIT",
+        "CC0-1.0"
+      ],
+      "group_by": "upstream repository"
+    },
+    "stack": {
+      "dataset_id": "common-pile/stackv2_edu_filtered",
+      "revision": "c354dbe88469a1153e97c6a63ac50591849654de",
+      "file_glob": "stack-edu-*.json.gz",
+      "text_field": "text",
+      "path_field": "metadata.path",
+      "license_field": "metadata.license",
+      "license_allowlist": [
+        "Apache-2.0",
+        "BSD-2-Clause",
+        "BSD-3-Clause",
+        "ISC",
+        "MIT",
+        "CC0-1.0"
+      ],
+      "group_by": "upstream repository"
+    }
+  },
+  "admission": {
+    "input": "reviewed human document JSONL",
+    "default": "reject",
+    "license_scope": "underlying file or work including context, targets and excerpts",
+    "raw_license_aliases": {
+      "Creative Commons - Attribution - https://creativecommons.org/licenses/by/4.0/": "CC-BY-4.0"
+    },
+    "require_single_allowed_license": true,
+    "retain_attribution_and_notices": true,
+    "reject": [
+      "unknown or conflicting terms",
+      "copyleft",
+      "share-alike",
+      "NC",
+      "ND",
+      "no-training terms",
+      "synthetic",
+      "private traces",
+      "generated or vendor files"
+    ],
+    "review": "Require true for every named check. Keep evidence and original notices in a private ledger.",
+    "routing": "One family per source passage across the wave. Use match terms for recall then review.",
+    "dedup": "Exact normalized body SHA-256 and near-duplicate cluster before splitting and chunking",
+    "validation_split": "First 64 bits of SHA-256(group_id UTF-8) as big-endian integer modulo 100 equals 0",
+    "heldout": {
+      "suites": [
+        "apps",
+        "arc_challenge",
+        "arc_easy",
+        "bfcl",
+        "boolq",
+        "codecontests",
+        "cruxeval",
+        "ds1000",
+        "hellaswag",
+        "humaneval",
+        "humaneval_plus",
+        "intercode",
+        "lambada",
+        "livecodebench",
+        "mbpp",
+        "mbpp_plus",
+        "mcp_universe",
+        "multipl_e",
+        "nl2bash",
+        "nl2sh_alfa",
+        "piqa",
+        "shio",
+        "tau2",
+        "winogrande"
+      ],
+      "word_ngram": 13,
+      "exact_short": true,
+      "before_tokenization": true,
+      "blocked_hits": 0,
+      "proof": "DECONTAMINATION-PROOF.json"
+    }
+  },
+  "packing": {
+    "tokenizer": "tok32k_ml_v2",
+    "tokenizer_json_sha256": "4fd99c5408976bba5de83b7ad31ea21c2fecdf97e0e82b9916ebf497899166ba",
+    "dtype": "uint16",
+    "file_sep_token_id": 15,
+    "eos_token_id": 2,
+    "shard_tokens": 64000000,
+    "body": {
+      "code": "path + newline + text",
+      "text": "text",
+      "paired": "context (unsupervised) then original text (supervised)"
+    },
+    "token_count_includes_framing": true,
+    "truncate": false,
+    "adapter": "writer_input",
+    "retain_private": [
+      "source notices",
+      "review and split evidence",
+      "doc_meta parquet",
+      "proof"
+    ],
+    "staging_checks": [
+      "complete",
+      "verify_manifest",
+      "check_doc_start_present",
+      "sidecar_specs_from_manifest",
+      "decoded_shard_leak_scan"
+    ]
+  },
+  "families": [
+    {
+      "name": "e12_flutter_dart",
+      "weight_millionths": 240000,
+      "sources": [
+        "stack",
+        "commit"
+      ],
+      "kind": "code",
+      "selection": "Flutter widget trees, state, layout and navigation in Dart.",
+      "match_any_casefold": [
+        "package:flutter/",
+        "buildcontext",
+        "statefulwidget"
+      ],
+      "extensions": [
+        ".dart"
+      ],
+      "min_tokens": 64,
+      "max_tokens": 8192,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks",
+        "path"
+      ],
+      "required_checks": [
+        "rights_and_training_terms",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_24_clean",
+        "dedup_and_split",
+        "headers_and_repository_agree"
+      ],
+      "writer": "v5.FamilyShardWriter with GroupSplitMixin",
+      "writer_family": "code",
+      "manifest": "e12_flutter_dart/manifest.json",
+      "loader": {
+        "fim_rate": 0.25,
+        "fim_spm_rate": 0.5,
+        "fim_mode": "random",
+        "loss_mask_sidecar": ""
+      },
+      "writer_sources": [
+        {
+          "name": "stack",
+          "dataset_id": "common-pile/stackv2_edu_filtered",
+          "revision": "c354dbe88469a1153e97c6a63ac50591849654de",
+          "family": "code",
+          "provenance": "human",
+          "licence_field": "metadata.license"
+        },
+        {
+          "name": "commit",
+          "dataset_id": "bigcode/commitpackft",
+          "revision": "fc56fe33c030c6daa414c2b112c932b8eed085e6",
+          "family": "code",
+          "provenance": "human",
+          "licence_field": "license"
+        }
+      ]
+    },
+    {
+      "name": "e12_swift_ui",
+      "weight_millionths": 190000,
+      "sources": [
+        "stack",
+        "commit"
+      ],
+      "kind": "code",
+      "selection": "SwiftUI views and UIKit lifecycle or accessibility.",
+      "match_any_casefold": [
+        "swiftui",
+        "uikit",
+        "uiviewcontroller"
+      ],
+      "extensions": [
+        ".swift"
+      ],
+      "min_tokens": 64,
+      "max_tokens": 8192,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks",
+        "path"
+      ],
+      "required_checks": [
+        "rights_and_training_terms",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_24_clean",
+        "dedup_and_split",
+        "headers_and_repository_agree"
+      ],
+      "writer": "v5.FamilyShardWriter with GroupSplitMixin",
+      "writer_family": "code",
+      "manifest": "e12_swift_ui/manifest.json",
+      "loader": {
+        "fim_rate": 0.25,
+        "fim_spm_rate": 0.5,
+        "fim_mode": "random",
+        "loss_mask_sidecar": ""
+      },
+      "writer_sources": [
+        {
+          "name": "stack",
+          "dataset_id": "common-pile/stackv2_edu_filtered",
+          "revision": "c354dbe88469a1153e97c6a63ac50591849654de",
+          "family": "code",
+          "provenance": "human",
+          "licence_field": "metadata.license"
+        },
+        {
+          "name": "commit",
+          "dataset_id": "bigcode/commitpackft",
+          "revision": "fc56fe33c030c6daa414c2b112c932b8eed085e6",
+          "family": "code",
+          "provenance": "human",
+          "licence_field": "license"
+        }
+      ]
+    },
+    {
+      "name": "e12_kotlin_android",
+      "weight_millionths": 210000,
+      "sources": [
+        "stack",
+        "commit"
+      ],
+      "kind": "code",
+      "selection": "Kotlin Android layouts, Jetpack Compose state and semantics.",
+      "match_any_casefold": [
+        "androidx.compose",
+        "@composable",
+        "android.view"
+      ],
+      "extensions": [
+        ".kt",
+        ".kts"
+      ],
+      "min_tokens": 64,
+      "max_tokens": 8192,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks",
+        "path"
+      ],
+      "required_checks": [
+        "rights_and_training_terms",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_24_clean",
+        "dedup_and_split",
+        "headers_and_repository_agree"
+      ],
+      "writer": "v5.FamilyShardWriter with GroupSplitMixin",
+      "writer_family": "code",
+      "manifest": "e12_kotlin_android/manifest.json",
+      "loader": {
+        "fim_rate": 0.25,
+        "fim_spm_rate": 0.5,
+        "fim_mode": "random",
+        "loss_mask_sidecar": ""
+      },
+      "writer_sources": [
+        {
+          "name": "stack",
+          "dataset_id": "common-pile/stackv2_edu_filtered",
+          "revision": "c354dbe88469a1153e97c6a63ac50591849654de",
+          "family": "code",
+          "provenance": "human",
+          "licence_field": "metadata.license"
+        },
+        {
+          "name": "commit",
+          "dataset_id": "bigcode/commitpackft",
+          "revision": "fc56fe33c030c6daa414c2b112c932b8eed085e6",
+          "family": "code",
+          "provenance": "human",
+          "licence_field": "license"
+        }
+      ]
+    },
+    {
+      "name": "e12_react_native",
+      "weight_millionths": 200000,
+      "sources": [
+        "stack",
+        "commit"
+      ],
+      "kind": "code",
+      "selection": "React Native screens, platform-specific components and gestures.",
+      "match_any_casefold": [
+        "react-native",
+        "accessibilityrole"
+      ],
+      "extensions": [
+        ".js",
+        ".jsx",
+        ".ts",
+        ".tsx"
+      ],
+      "min_tokens": 64,
+      "max_tokens": 8192,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks",
+        "path"
+      ],
+      "required_checks": [
+        "rights_and_training_terms",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_24_clean",
+        "dedup_and_split",
+        "headers_and_repository_agree"
+      ],
+      "writer": "v5.FamilyShardWriter with GroupSplitMixin",
+      "writer_family": "code",
+      "manifest": "e12_react_native/manifest.json",
+      "loader": {
+        "fim_rate": 0.25,
+        "fim_spm_rate": 0.5,
+        "fim_mode": "random",
+        "loss_mask_sidecar": ""
+      },
+      "writer_sources": [
+        {
+          "name": "stack",
+          "dataset_id": "common-pile/stackv2_edu_filtered",
+          "revision": "c354dbe88469a1153e97c6a63ac50591849654de",
+          "family": "code",
+          "provenance": "human",
+          "licence_field": "metadata.license"
+        },
+        {
+          "name": "commit",
+          "dataset_id": "bigcode/commitpackft",
+          "revision": "fc56fe33c030c6daa414c2b112c932b8eed085e6",
+          "family": "code",
+          "provenance": "human",
+          "licence_field": "license"
+        }
+      ]
+    },
+    {
+      "name": "e12_css_a11y",
+      "weight_millionths": 160000,
+      "sources": [
+        "stack",
+        "commit"
+      ],
+      "kind": "code",
+      "selection": "Responsive CSS, keyboard focus, ARIA and reduced motion.",
+      "match_any_casefold": [
+        "aria-",
+        ":focus",
+        "prefers-reduced-motion",
+        "forced-colors",
+        "@media"
+      ],
+      "extensions": [
+        ".css",
+        ".scss",
+        ".html",
+        ".jsx",
+        ".tsx"
+      ],
+      "min_tokens": 64,
+      "max_tokens": 8192,
+      "required_fields": [
+        "family",
+        "source_id",
+        "revision",
+        "doc_id",
+        "group_id",
+        "url",
+        "raw_license",
+        "license",
+        "license_url",
+        "notice_sha256",
+        "attribution",
+        "provenance",
+        "text",
+        "num_tokens",
+        "pii_redactions",
+        "checks",
+        "path"
+      ],
+      "required_checks": [
+        "rights_and_training_terms",
+        "human_origin",
+        "no_unlicensed_embeds",
+        "pii_and_secrets",
+        "topic_and_quality",
+        "heldout_24_clean",
+        "dedup_and_split",
+        "headers_and_repository_agree"
+      ],
+      "writer": "v5.FamilyShardWriter with GroupSplitMixin",
+      "writer_family": "code",
+      "manifest": "e12_css_a11y/manifest.json",
+      "loader": {
+        "fim_rate": 0.25,
+        "fim_spm_rate": 0.5,
+        "fim_mode": "random",
+        "loss_mask_sidecar": ""
+      },
+      "writer_sources": [
+        {
+          "name": "stack",
+          "dataset_id": "common-pile/stackv2_edu_filtered",
+          "revision": "c354dbe88469a1153e97c6a63ac50591849654de",
+          "family": "code",
+          "provenance": "human",
+          "licence_field": "metadata.license"
+        },
+        {
+          "name": "commit",
+          "dataset_id": "bigcode/commitpackft",
+          "revision": "fc56fe33c030c6daa414c2b112c932b8eed085e6",
+          "family": "code",
+          "provenance": "human",
+          "licence_field": "license"
+        }
+      ]
+    }
+  ]
+}

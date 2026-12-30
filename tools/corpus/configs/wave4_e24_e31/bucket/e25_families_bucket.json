@@ -1,0 +1,38 @@
+[
+  {
+    "name": "e25_lean4_proofs",
+    "manifest": "/bucket/moe-32x1-v1/data/e25_lean4_proofs/manifest.json",
+    "weight": 0.350000,
+    "fim_rate": 0.25,
+    "fim_spm_rate": 0.5,
+    "fim_mode": "random",
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e25_type_theory",
+    "manifest": "/bucket/moe-32x1-v1/data/e25_type_theory/manifest.json",
+    "weight": 0.250000,
+    "fim_rate": 0.25,
+    "fim_spm_rate": 0.5,
+    "fim_mode": "random",
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e25_tla_specs",
+    "manifest": "/bucket/moe-32x1-v1/data/e25_tla_specs/manifest.json",
+    "weight": 0.200000,
+    "fim_rate": 0.25,
+    "fim_spm_rate": 0.5,
+    "fim_mode": "random",
+    "loss_mask_sidecar": ""
+  },
+  {
+    "name": "e25_smt_proofs",
+    "manifest": "/bucket/moe-32x1-v1/data/e25_smt_proofs/manifest.json",
+    "weight": 0.200000,
+    "fim_rate": 0.25,
+    "fim_spm_rate": 0.5,
+    "fim_mode": "random",
+    "loss_mask_sidecar": ""
+  }
+]
