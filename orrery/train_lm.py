@@ -59,6 +59,7 @@ import struct
 import sys
 import threading
 import time
+import traceback
 import types
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PureWindowsPath
@@ -9341,6 +9342,12 @@ def _main_body(
                     raise KeyboardInterrupt
                 raise _GracefulTermSignal(def_sig)
 
+        # Define abort-cleanup references before any step can fail; querying locals() in the OOM
+        # handler would itself keep a snapshot of their tensor values alive during the save.
+        pending_grads: list[torch.Tensor] = []
+        step_grads: list[torch.Tensor] = []
+        _active_clip_grads: list[torch.Tensor] = []
+        x = y = out = loss = sub_batch = forced = ce = ce_t = mtp_t = None
         try:
             for step in range(start_step, args.steps):
                 if diloco_worker is not None and diloco_worker.training_complete:
@@ -9515,7 +9522,7 @@ def _main_body(
                 local_step_tokens = 0
                 # --data-families: each micro-batch weighs by its supervised-token count (see below); default path unchanged.
                 token_weighted = bool(family_specs)
-                pending_grads: list[torch.Tensor] = []  # gradients off the training device (CPU Engram table), scaled after the host transfer
+                pending_grads = []  # gradients off the training device (CPU Engram table), scaled after the host transfer
                 step_weight_t = torch.zeros((), device=device, dtype=torch.float32)
                 if micro_tracker is not None:
                     micro_tracker.start_step()
@@ -10277,6 +10284,25 @@ def _main_body(
         except BaseException as exc:
             # Ctrl-C or any error: keep the work done so far, unless the state itself is the problem.
             reason = "interrupt" if isinstance(exc, KeyboardInterrupt) else ("nonfinite" if nonfinite_abort else "exception")
+            if isinstance(exc, torch.OutOfMemoryError) and device.type == "cuda" and not (
+                in_optimizer_step or in_sync_critical
+            ):
+                # A failed forward/backward can leave gradients, microbatch tensors and completed traceback
+                # frames resident until this handler exits. Release them before streaming a boundary state.
+                # This is an abort with a safe checkpoint, never a blind retry of the same batch shape.
+                pending_grads.clear()
+                step_grads.clear()
+                _active_clip_grads.clear()
+                x = y = out = loss = sub_batch = forced = ce = ce_t = mtp_t = None
+                try:
+                    optimizer.zero_grad(set_to_none=True)
+                    if micro_tracker is not None:
+                        micro_tracker.release()
+                    traceback.clear_frames(exc.__traceback__)
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                except Exception as cleanup_exc:  # noqa: BLE001 - retain the original OOM
+                    safe_print(f"WARNING: OOM cleanup before state save failed: {type(cleanup_exc).__name__}: {cleanup_exc}")
             if nonfinite_abort:
                 safe_print(f"ABORT: {exc}")
             if isinstance(exc, NonFiniteStateError) and not nonfinite_abort:

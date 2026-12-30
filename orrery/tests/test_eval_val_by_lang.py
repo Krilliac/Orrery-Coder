@@ -651,7 +651,7 @@ def test_averaged_dir_is_deleted_and_a_failed_cleanup_is_loud(tok, tmp_path, cap
     a = _export(tmp_path, "ckpt_a", 51)
     with evl._averaged_dir([str(a), str(a)]) as tmp:
         assert (Path(tmp) / "model.safetensors").is_file()
-    assert not Path(tmp).exists()
+    assert not Path(tmp).parent.exists()
 
     def boom(path, *args, **kwargs):
         raise PermissionError("locked by another process")
@@ -659,11 +659,12 @@ def test_averaged_dir_is_deleted_and_a_failed_cleanup_is_loud(tok, tmp_path, cap
     monkeypatch.setattr(evl.shutil, "rmtree", boom)
     with evl._averaged_dir([str(a), str(a)]) as tmp2:
         pass
+    holder = str(Path(tmp2).parent)
     err = capsys.readouterr().err
-    assert "WARNING" in err and tmp2 in err and "locked by another process" in err
+    assert "WARNING" in err and holder in err and "locked by another process" in err
     monkeypatch.undo()
-    evl._remove_tree(tmp2)
-    assert not Path(tmp2).exists()
+    evl._remove_tree(holder)
+    assert not Path(holder).exists()
 
 
 def test_checkpoint_label_uses_the_export_name_for_a_generic_hf_leaf():

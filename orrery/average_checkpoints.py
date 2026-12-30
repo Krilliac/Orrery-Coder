@@ -31,6 +31,7 @@ import hashlib
 import json
 import math
 import os
+import secrets
 import shutil
 import sys
 from pathlib import Path
@@ -110,9 +111,13 @@ def _read_milestone_tokens(dirs: Sequence[Path]) -> list[float] | None:
             if val is not None:
                 tok = val
                 break
-        if tok is None or not math.isfinite(float(tok)):
+        try:
+            numeric = float(tok)
+        except (TypeError, ValueError, OverflowError):
             return None
-        vals.append(float(tok))
+        if tok is None or not math.isfinite(numeric):
+            return None
+        vals.append(numeric)
     if len(vals) == len(dirs) and all(vals[i] < vals[i + 1] for i in range(len(vals) - 1)):
         return vals
     return None
@@ -263,6 +268,32 @@ def validate_inputs(dirs: Sequence[Path], files: Sequence[Path]) -> dict[str, tu
     return base_table
 
 
+def _flush_stage(stage: Path) -> None:
+    """Flush every staged artifact before a directory is published."""
+    for artifact in stage.iterdir():
+        if artifact.is_file():
+            with artifact.open("r+b") as fh:
+                os.fsync(fh.fileno())
+    if os.name == "posix":
+        fd = os.open(stage, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+@contextlib.contextmanager
+def _new_stage(parent: Path):
+    """Create an exclusive sibling directory with a caller-readable Windows ACL."""
+    staged = parent / f".orrery-average-{os.getpid()}-{secrets.token_hex(8)}"
+    staged.mkdir(mode=0o700 if os.name == "posix" else 0o777)
+    try:
+        yield staged
+    finally:
+        if staged.exists():
+            shutil.rmtree(staged)
+
+
 def average_checkpoints(
     inputs: Sequence[str | Path],
     out_dir: str | Path,
@@ -273,12 +304,15 @@ def average_checkpoints(
     tokens: Sequence[float] | None = None,
     extrapolate_alpha: float = 0.25,
     allow_negative_weights: bool = False,
+    allow_uniform_spacing: bool = False,
 ) -> dict[str, Any]:
     """Average ``inputs`` (oldest first) into ``out_dir``. Returns the receipt (also written to the directory)."""
     resolved = [resolve_weights_file(s) for s in inputs]
     dirs = [d for d, _ in resolved]
     files = [f for _, f in resolved]
     eff_tokens = list(tokens) if tokens is not None else (_read_milestone_tokens(dirs) if mode.startswith("wsm-") else None)
+    if mode.startswith("wsm-") and weights is None and eff_tokens is None and not allow_uniform_spacing:
+        raise AverageError("WSM requires valid increasing milestone tokens or --tokens; use --assume-uniform-spacing explicitly")
     w = make_weights(
         len(files),
         mode,
@@ -290,7 +324,9 @@ def average_checkpoints(
     )
     table = validate_inputs(dirs, files)
     out = Path(out_dir)
-    out.mkdir(parents=True, exist_ok=True)
+    if out.exists() or out.is_symlink():
+        raise FileExistsError(f"Output directory already exists: {out}")
+    out.parent.mkdir(parents=True, exist_ok=True)
 
     averaged: dict[str, torch.Tensor] = {}
     with contextlib.ExitStack() as stack:
@@ -316,38 +352,49 @@ def average_checkpoints(
             averaged[key] = casted
             del acc
 
-    weights_out = out / WEIGHTS_NAME
-    weights_tmp = out / f"{WEIGHTS_NAME}.tmp"
-    save_file(averaged, str(weights_tmp), metadata={"format": "pt"})
-    os.replace(weights_tmp, weights_out)
     n_tensors = len(averaged)
-    del averaged
-    src_meta_dir = dirs[-1]
-    shutil.copyfile(src_meta_dir / "config.json", out / "config.json")
-    for name in SIDE_FILES:
-        if (src_meta_dir / name).is_file():
-            shutil.copyfile(src_meta_dir / name, out / name)
-    copy_remote_code(out)
-    scrub_release_files(out)
-    hygiene_problems = audit_release_json(out)
-    if hygiene_problems:
-        raise AverageError(f"release hygiene audit failed on averaged checkpoint: {hygiene_problems}")
+    # Publish a complete generation in one directory rename. Refusing an existing destination avoids
+    # pairing new weights with an old receipt or metadata after a partial update.
+    with _new_stage(out.parent) as staged:
+        weights_out = staged / WEIGHTS_NAME
+        save_file(averaged, str(weights_out), metadata={"format": "pt"})
+        del averaged
+        src_meta_dir = dirs[-1]
+        shutil.copyfile(src_meta_dir / "config.json", staged / "config.json")
+        for name in SIDE_FILES:
+            if (src_meta_dir / name).is_file():
+                shutil.copyfile(src_meta_dir / name, staged / name)
+        copy_remote_code(staged)
+        scrub_release_files(staged)
+        hygiene_problems = audit_release_json(staged)
+        if hygiene_problems:
+            raise AverageError(f"release hygiene audit failed on averaged checkpoint: {hygiene_problems}")
 
-    receipt = {
-        "schema": "orrery-checkpoint-average-v1",
-        "mode": "explicit" if weights is not None else mode,
-        "ema_decay": ema_decay if (weights is None and mode == "ema") else None,
-        **({"extrapolate_alpha": float(extrapolate_alpha)} if (weights is None and mode == "extra-merge") else {}),
-        "inputs": [
-            {"path": str(f), "sha256": sha256_file(f), "weight": wi, "order": i}
-            for i, (f, wi) in enumerate(zip(files, w, strict=True))
-        ],
-        "config_sha256": sha256_file(out / "config.json"),
-        "tensor_count": n_tensors,
-        "output": {"path": str(weights_out), "sha256": sha256_file(weights_out), "bytes": weights_out.stat().st_size},
-        "accumulate_dtype": "float64",
-    }
-    (out / RECEIPT_NAME).write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+        receipt = {
+            "schema": "orrery-checkpoint-average-v1",
+            "mode": "explicit" if weights is not None else mode,
+            "ema_decay": ema_decay if (weights is None and mode == "ema") else None,
+            **({"extrapolate_alpha": float(extrapolate_alpha)} if (weights is None and mode == "extra-merge") else {}),
+            "tokens": eff_tokens,
+            "token_source": (
+                "explicit" if tokens is not None else
+                "milestone" if eff_tokens is not None else
+                "uniform_assumption" if mode.startswith("wsm-") and weights is None else None
+            ),
+            "inputs": [
+                {"path": str(f), "sha256": sha256_file(f), "weight": wi, "order": i}
+                for i, (f, wi) in enumerate(zip(files, w, strict=True))
+            ],
+            "config_sha256": sha256_file(staged / "config.json"),
+            "tensor_count": n_tensors,
+            "output": {"path": str(out / WEIGHTS_NAME), "sha256": sha256_file(weights_out), "bytes": weights_out.stat().st_size},
+            "accumulate_dtype": "float64",
+        }
+        (staged / RECEIPT_NAME).write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+        _flush_stage(staged)
+        if out.exists() or out.is_symlink():
+            raise FileExistsError(f"Output directory appeared during averaging: {out}")
+        os.rename(staged, out)
     return receipt
 
 
@@ -374,6 +421,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="allow negative entries in explicit --weights (for custom trajectory extrapolation)",
     )
     ap.add_argument("--tokens", type=float, nargs="+", default=None, help="optional committed_tokens per input for WSM modes")
+    ap.add_argument("--assume-uniform-spacing", action="store_true", help="allow WSM without valid milestone tokens")
     ns = ap.parse_args(argv)
     if ns.weights is not None and ns.mode == "ema" and ns.ema_decay is not None:
         print("REFUSED: --weights cannot be combined with --mode ema --ema-decay; give one or the other", file=sys.stderr)
@@ -398,6 +446,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             mode=ns.mode,
             ema_decay=ns.ema_decay,
             weights=ns.weights,
+            allow_uniform_spacing=ns.assume_uniform_spacing,
             tokens=ns.tokens,
             extrapolate_alpha=ns.extrapolate_alpha,
             allow_negative_weights=ns.allow_negative_weights,
