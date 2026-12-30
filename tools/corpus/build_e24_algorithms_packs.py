@@ -328,7 +328,11 @@ def check_content(value, license_id):
     require(not LEAK.search(cleaned), "privacy")
     require(not RESTRICTED.search(cleaned), "restricted_terms")
     for header in SPDX.findall(cleaned):
-        header = re.sub(r"(?:\*/|-/|\*\)|-->)$", "", header.strip()).strip()
+        header = header.strip()
+        for suffix in ("*/", "-/", "*)", "--!>", "-->"):
+            if header.endswith(suffix):
+                header = header[: -len(suffix)].strip()
+                break
         require(header == license_id, "conflicting_spdx")
     for label in LICENSE_STATEMENT.findall(cleaned):
         if label.casefold() == "creative commons zero":

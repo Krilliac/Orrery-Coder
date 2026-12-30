@@ -189,9 +189,14 @@ def test_conflicting_work_terms_are_rejected(suffix, scratch, capsys):
     assert code == 0 and report["accepted"] == 0 and report["rejected"] == 1
 
 
-def test_matching_spdx_header_is_accepted(scratch, capsys):
+@pytest.mark.parametrize("line", [
+    "# SPDX-License-Identifier: MIT",
+    "<!-- SPDX-License-Identifier: MIT -->",
+    "<!-- SPDX-License-Identifier: MIT --!>",
+])
+def test_matching_spdx_header_is_accepted(line, scratch, capsys):
     record = row()
-    record["text"] += "\n# SPDX-License-Identifier: MIT"
+    record["text"] += "\n" + line
     source = write_rows(scratch / "input.jsonl", [record])
     code, report, _ = run(e24, capsys, "--input", source, "--dry-run")
     assert code == 0 and report["accepted"] == 1 and report["rejected"] == 0
