@@ -989,29 +989,36 @@ def test_wave8_l2_vocab_chunked_forward_nll_and_phi_exact_parity_and_gradients(
             assert g_err < 1e-5, f"Grad mismatch on {pname}: {g_err}"
 
     # 5. CPU BF16 autocast + OrreryCache incremental decode parity under softcap + PMI + uncertainty_gate
+    # Multithreaded CPU bf16 reductions are not bit-stable across the chunked and materialized paths.
+    # Pin one thread for this parity check so a real path mismatch still fails the original tolerances.
     model.eval()
-    with torch.no_grad():
-        with torch.amp.autocast("cpu", dtype=torch.bfloat16):
-            ac_nll_only = model(input_ids=xb, labels=xb, return_logits=False, packed_doc_mask=True)
-            ac_with_lg = model(input_ids=xb, labels=xb, return_logits=True, packed_doc_mask=True)
-        assert ac_nll_only.ce_loss is not None and ac_with_lg.ce_loss is not None
-        assert float((ac_nll_only.ce_loss - ac_with_lg.ce_loss).abs().item()) < 1e-5
+    previous_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        with torch.no_grad():
+            with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+                ac_nll_only = model(input_ids=xb, labels=xb, return_logits=False, packed_doc_mask=True)
+                ac_with_lg = model(input_ids=xb, labels=xb, return_logits=True, packed_doc_mask=True)
+            assert ac_nll_only.ce_loss is not None and ac_with_lg.ce_loss is not None
+            assert float((ac_nll_only.ce_loss - ac_with_lg.ce_loss).abs().item()) < 1e-5
 
-        # Pure-BF16 non-autocast parity (< 1e-6) between non-materializing forward_nll and base_lm_logits
-        bf16_m = copy.deepcopy(model).bfloat16().eval()
-        bf16_nll_only = bf16_m(input_ids=xb, labels=xb, return_logits=False, packed_doc_mask=True)
-        bf16_with_lg = bf16_m(input_ids=xb, labels=xb, return_logits=True, packed_doc_mask=True)
-        assert bf16_nll_only.ce_loss is not None and bf16_with_lg.ce_loss is not None
-        assert float((bf16_nll_only.ce_loss - bf16_with_lg.ce_loss).abs().item()) < 1e-6
+            # Pure-BF16 non-autocast parity (< 1e-6) between non-materializing forward_nll and base_lm_logits
+            bf16_m = copy.deepcopy(model).bfloat16().eval()
+            bf16_nll_only = bf16_m(input_ids=xb, labels=xb, return_logits=False, packed_doc_mask=True)
+            bf16_with_lg = bf16_m(input_ids=xb, labels=xb, return_logits=True, packed_doc_mask=True)
+            assert bf16_nll_only.ce_loss is not None and bf16_with_lg.ce_loss is not None
+            assert float((bf16_nll_only.ce_loss - bf16_with_lg.ce_loss).abs().item()) < 1e-6
 
-        seq_dec = torch.tensor([[15, 25, 26, 27, 25, 26, 15, 60, 61, 60, 61]], dtype=torch.long)
-        full_dec = model(input_ids=seq_dec, use_cache=False).logits
-        cache_dec = OrreryCache()
-        pieces = [model(input_ids=seq_dec[:, :4], past_key_values=cache_dec, use_cache=True).logits]
-        for ti in range(4, seq_dec.shape[1]):
-            pieces.append(model(input_ids=seq_dec[:, ti : ti + 1], past_key_values=cache_dec, use_cache=True).logits)
-        cat_dec = torch.cat(pieces, dim=1)
-        assert float((full_dec - cat_dec).abs().max().item()) < 1e-4
+            seq_dec = torch.tensor([[15, 25, 26, 27, 25, 26, 15, 60, 61, 60, 61]], dtype=torch.long)
+            full_dec = model(input_ids=seq_dec, use_cache=False).logits
+            cache_dec = OrreryCache()
+            pieces = [model(input_ids=seq_dec[:, :4], past_key_values=cache_dec, use_cache=True).logits]
+            for ti in range(4, seq_dec.shape[1]):
+                pieces.append(model(input_ids=seq_dec[:, ti : ti + 1], past_key_values=cache_dec, use_cache=True).logits)
+            cat_dec = torch.cat(pieces, dim=1)
+            assert float((full_dec - cat_dec).abs().max().item()) < 1e-4
+    finally:
+        torch.set_num_threads(previous_threads)
 
 
 def test_wave8_non_materializing_forward_nll_zero_btv_allocation_bound() -> None:
