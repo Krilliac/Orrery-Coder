@@ -26,6 +26,7 @@ from safetensors import safe_open
 from orrery.checkpointing import clean_state_dict, load_state_file
 from orrery.modeling_orrery import FlexOlmoMoEFFN, unwrap_compiled_model
 from orrery.release_hygiene import audit_release_json, copy_remote_code, scrub_release_files
+from orrery.serving_contract import persist_chat_serving_contract
 from orrery.sparse_adapters import base_model_identity, sparse_parameter_state
 from orrery.stream_grow_coder import _slabs
 
@@ -397,6 +398,7 @@ def export_sparse_lowrank(
         tokenizer.save_pretrained(pending)
         copy_remote_code(pending)
         scrub_release_files(pending)
+        persist_chat_serving_contract(pending, chat_template=getattr(tokenizer, "chat_template", None))
         problems = audit_release_json(pending)
         if problems:
             raise ValueError("; ".join(problems))

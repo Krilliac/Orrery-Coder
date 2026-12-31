@@ -24,6 +24,7 @@ from orrery.path_confinement import (
     resolve_root_dir,
 )
 from orrery.release_hygiene import scrub_release_files, audit_release_json, copy_remote_code
+from orrery.serving_contract import persist_chat_serving_contract
 
 
 def _confine_paths(
@@ -188,6 +189,7 @@ def main():
         tokenizer.save_pretrained(target)
         copy_remote_code(target)
         scrub_release_files(target)
+        persist_chat_serving_contract(target, chat_template=getattr(tokenizer, "chat_template", None))
         problems = audit_release_json(target)
         if problems:
             raise ValueError(problems)

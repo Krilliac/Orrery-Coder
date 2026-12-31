@@ -308,6 +308,9 @@ def _write_tokenizer(ckpt_dir: Path, out_dir: Path, role: str) -> None:
     out_cfg["model_max_length"] = int(src_cfg.get("model_max_length") or out_cfg.get("model_max_length") or 1_000_000)
     out_cfg["chat_template"] = template
     out_cfg_path.write_text(json.dumps(out_cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    # transformers save_pretrained writes CRLF chat_template.jinja on Windows. Persist the same LF bytes
+    # the native serving contract writes, so every export path carries identical template bytes.
+    (out_dir / "chat_template.jinja").write_bytes(template.encode("utf-8"))
 
 
 def export_orrery_to_hf_qwen3(

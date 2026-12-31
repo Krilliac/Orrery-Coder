@@ -3782,6 +3782,8 @@ def package_hf_release(
         raw_model.save_pretrained(out_dir, safe_serialization=True)
     tokenizer.save_pretrained(out_dir)
     scrub_release_files(out_dir)  # config.json: canonical local auto_map; tokenizer_config.json: no auto_map
+    from orrery.serving_contract import persist_chat_serving_contract
+    persist_chat_serving_contract(out_dir, chat_template=getattr(tokenizer, "chat_template", None))
 
     pkg_dir = Path(__file__).resolve().parent
     copy_remote_code(out_dir)  # every in-package module trust_remote_code loading needs (decc5bf)
