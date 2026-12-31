@@ -32,6 +32,8 @@ Supports:
     other differences need `--allow-resume-mismatch`)
   - Live `metrics.jsonl`, pure CE logged apart from the total loss, token-keyed WSD (`--total-tokens`)
     with an automatic pre-decay checkpoint
+  - Optional per-family overfitting control (`--family-overfit-patience`, default off) and a
+    weights-only best export (`--save-best-weights`); see docs/FAMILY_OVERFIT.md
   - Shape-batched Hybrid Muon+AdamW (`--optimizer muon`) OR Fused AdamW + Sparse CPU Engram
   - Zero GPU round-trip CPU Engram placement (`--engram-mode {cpu,gpu,off}`)
   - Zero per-microbatch `.item()` syncs, pure next-token `out.ce_loss` validation, `--max-seconds`
@@ -121,6 +123,7 @@ from orrery.data_pipeline import (  # noqa: E402
     sidecar_specs_from_ast_report,
     sidecar_specs_from_manifest,
     verify_manifest,
+    EpochWrapError,
 )
 from orrery.doc_views import check_doc_views  # noqa: E402
 from orrery.family_mix import (  # noqa: E402
@@ -129,6 +132,13 @@ from orrery.family_mix import (  # noqa: E402
     MixedFamilyLoader,
     check_same_tokenizer,
     parse_family_specs,
+)
+from orrery.family_overfit import (  # noqa: E402
+    BEST_METRICS,
+    OVERFIT_ACTIONS,
+    BestCheckpointTracker,
+    FamilyOverfitController,
+    parse_family_weight_map,
 )
 from orrery.modeling_orrery import (  # noqa: E402
     ATTENTION_BACKENDS,
@@ -792,7 +802,7 @@ def collect_source_hashes(pkg_dir: Path | None = None, *, data_families: bool = 
         "formats.py",
         "checkpointing.py",
         "bpb.py",
-    ) + (("family_mix.py",) if data_families else ())
+    ) + (("family_mix.py", "family_overfit.py") if data_families else ())
     out: dict[str, str] = {}
     for fname in tracked:
         fpath = base / fname
@@ -4625,7 +4635,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="JSON_FILE_OR_INLINE",
         help="Weighted mix of data families instead of --data-dir: a JSON file, or an inline JSON list, of "
-        "{name, manifest, weight} (manifest = manifest.json or its directory). One family per micro-batch, chosen by a "
+        "{name, manifest, weight} (manifest = manifest.json or its directory). Optional per-family max_wraps caps "
+        "how many times that family may start a new epoch (needs wrap exhaustion). One family per micro-batch, chosen by a "
         "seeded draw; the state of every family loader and the mix position is saved in the training state",
     )
     parser.add_argument(
@@ -4634,6 +4645,54 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="With --data-families: what a family that runs out of data does: error (default, EpochWrapError) or wrap "
         "(start its next epoch; counted per family). --allow-epochs is the same as wrap",
+    )
+    parser.add_argument(
+        "--family-overfit-patience",
+        type=int,
+        default=0,
+        help="With --data-families: after this many consecutive evals with a family's masked val above its best, "
+        "apply --family-overfit-action. 0 (default) leaves the run unchanged.",
+    )
+    parser.add_argument(
+        "--family-overfit-action",
+        choices=list(OVERFIT_ACTIONS),
+        default="drop",
+        help="With --family-overfit-patience > 0: cap (no further wraps for that family), downweight (multiply its "
+        "live mix weight by --family-overfit-downweight), drop (live weight 0), or stop the run. Default: drop.",
+    )
+    parser.add_argument(
+        "--family-overfit-downweight",
+        type=float,
+        default=0.5,
+        help="With --family-overfit-action downweight: multiply the family's live mix weight by this factor in (0, 1). "
+        "Default: 0.5. Validation still uses the original mix weights.",
+    )
+    parser.add_argument(
+        "--family-overfit-min-delta",
+        type=float,
+        default=0.0,
+        help="With --family-overfit-patience > 0: a family val must beat its best by more than this to reset patience, "
+        "and must exceed best by more than this to count as a rise. Default: 0.",
+    )
+    parser.add_argument(
+        "--save-best-weights",
+        action="store_true",
+        help="After each evaluation, keep a weights-only export of the best checkpoint under <out>/best_weights "
+        "(overwritten in place; intermediate training states are not kept). Default: off.",
+    )
+    parser.add_argument(
+        "--best-checkpoint-metric",
+        choices=list(BEST_METRICS),
+        default="combined",
+        help="With --save-best-weights: combined uses the headline masked val_loss; family_weighted uses a weighted "
+        "mean of per-family val_loss (equal weights unless --best-checkpoint-family-weights is set). Default: combined.",
+    )
+    parser.add_argument(
+        "--best-checkpoint-family-weights",
+        default=None,
+        metavar="JSON",
+        help="With --best-checkpoint-metric family_weighted: JSON object of family -> positive weight. "
+        "Default: equal weight per family.",
     )
     # Core-v2 model flags (new models only; a --resume checkpoint keeps its own config)
     parser.add_argument("--intra-doc-mask", action="store_true", help="Block-diagonal attention over documents in a packed row (all-GQA models)")
@@ -5437,6 +5496,38 @@ def _loader_feature_problems(args: argparse.Namespace) -> list[str]:
         problems.append("--family-exhaustion acts on --data-families; pass --data-families")
     if getattr(args, "family_exhaustion", None) == "error" and getattr(args, "allow_epochs", False):
         problems.append("--allow-epochs contradicts --family-exhaustion error")
+    patience = int(getattr(args, "family_overfit_patience", 0) or 0)
+    if patience < 0:
+        problems.append(f"--family-overfit-patience must be >= 0, got {patience}")
+    if patience > 0 and families is None:
+        problems.append("--family-overfit-patience needs --data-families")
+    downweight = float(getattr(args, "family_overfit_downweight", 0.5))
+    if not math.isfinite(downweight) or not (0.0 < downweight < 1.0):
+        problems.append(f"--family-overfit-downweight must be in (0, 1), got {downweight}")
+    min_delta = float(getattr(args, "family_overfit_min_delta", 0.0) or 0.0)
+    if not math.isfinite(min_delta) or min_delta < 0.0:
+        problems.append(f"--family-overfit-min-delta must be >= 0, got {min_delta}")
+    if getattr(args, "best_checkpoint_metric", "combined") == "family_weighted" and families is None:
+        problems.append("--best-checkpoint-metric family_weighted needs --data-families")
+    if getattr(args, "best_checkpoint_family_weights", None) is not None:
+        if not getattr(args, "save_best_weights", False):
+            problems.append("--best-checkpoint-family-weights needs --save-best-weights")
+        if getattr(args, "best_checkpoint_metric", "combined") != "family_weighted":
+            problems.append("--best-checkpoint-family-weights needs --best-checkpoint-metric family_weighted")
+        if families is None:
+            problems.append("--best-checkpoint-family-weights needs --data-families")
+        else:
+            try:
+                parse_family_weight_map(args.best_checkpoint_family_weights, [f.name for f in parse_family_specs(families)])
+            except (ValueError, OSError) as exc:
+                problems.append(f"--best-checkpoint-family-weights: {exc}")
+    if families is not None:
+        try:
+            specs = parse_family_specs(families)
+        except (ValueError, OSError):
+            specs = []
+        if any(f.max_wraps is not None for f in specs) and _family_exhaustion(args) != "wrap":
+            problems.append("family max_wraps needs --family-exhaustion wrap (or --allow-epochs)")
     if not _uses_shards(args):
         for flag, given in (
             ("--pack-mode", getattr(args, "pack_mode", "concat") != "concat"),
@@ -6571,6 +6662,7 @@ def _data_order_config(args: argparse.Namespace) -> dict[str, Any]:
                 "weight": w,
                 "manifest_sha256": compute_file_sha256(f.manifest),
                 **f.loader_overrides_dict(),
+                **({"max_wraps": int(f.max_wraps)} if f.max_wraps is not None else {}),
             }
             for f, w in zip(specs, probs)
         ]
@@ -6851,6 +6943,38 @@ def cli_main(argv: list[str] | None = None) -> int:
             raise
         print(f"LINEAGE REFUSED (exit {LINEAGE_REFUSED_EXIT_CODE}): {exc}", file=sys.stderr, flush=True)
         return LINEAGE_REFUSED_EXIT_CODE
+
+
+def _best_family_weights(args: argparse.Namespace, family_specs: Sequence[Any]) -> dict[str, float] | None:
+    if not getattr(args, "save_best_weights", False):
+        return None
+    if str(getattr(args, "best_checkpoint_metric", "combined")) != "family_weighted":
+        return None
+    names = [f.name for f in family_specs]
+    parsed = parse_family_weight_map(getattr(args, "best_checkpoint_family_weights", None), names)
+    return parsed if parsed is not None else {name: 1.0 for name in names}
+
+
+def save_best_weights_export(
+    model: OrreryForCausalLM,
+    tokenizer: Any,
+    out_dir: Path,
+    record: Mapping[str, Any],
+) -> Path:
+    """Write a weights-only HF export of the current model to ``<out>/best_weights``, replacing the previous best."""
+    dest = Path(out_dir) / "best_weights"
+    staging = Path(out_dir) / ".best_weights_staging"
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir(parents=True, exist_ok=True)
+    raw_model = unwrap_compiled_blocks(model)
+    raw_model.save_pretrained(staging, safe_serialization=True)
+    tokenizer.save_pretrained(staging)
+    (staging / "best.json").write_text(json.dumps(dict(record), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    if dest.exists():
+        shutil.rmtree(dest)
+    staging.replace(dest)
+    return dest
 
 
 def main(argv: list[str] | None = None) -> dict[str, Any]:
@@ -8143,6 +8267,7 @@ def _main_body(
                             weight=fam.weight,
                             tokenizer_sha256=fam_manifest.get("tokenizer_json_sha256"),
                             manifest_sha256=compute_file_sha256(fam.manifest),
+                            max_wraps=fam.max_wraps,
                         )
                     )
                 shard_loader = MixedFamilyLoader(
@@ -8407,6 +8532,25 @@ def _main_body(
         "data_order": _data_order_config(args),
         "fused_projections": bool(getattr(args, "fused_projections", False)),
     }
+    if int(getattr(args, "family_overfit_patience", 0) or 0) > 0:
+        run_config["family_overfit"] = {
+            "patience": int(args.family_overfit_patience),
+            "action": str(args.family_overfit_action),
+            "downweight": float(args.family_overfit_downweight),
+            "min_delta": float(args.family_overfit_min_delta),
+        }
+    if getattr(args, "save_best_weights", False):
+        run_config["best_checkpoint"] = {
+            "metric": str(args.best_checkpoint_metric),
+            "family_weights": (
+                parse_family_weight_map(
+                    args.best_checkpoint_family_weights,
+                    [f.name for f in family_specs],
+                )
+                if family_specs and args.best_checkpoint_metric == "family_weighted"
+                else None
+            ),
+        }
 
     log_failures = {"count": 0, "last_warned": float("-inf")}
     # run_id of this trajectory, set once the start-up checks have passed; stamped on every log record.
@@ -9233,6 +9377,93 @@ def _main_body(
             skip_init_eval=bool(args.skip_init_eval),
             **(init_val or {}),
         )
+        stopped_by_overfit = False
+        stopped_by_mix_exhausted = False
+        overfit = FamilyOverfitController(
+            patience=int(getattr(args, "family_overfit_patience", 0) or 0),
+            action=str(getattr(args, "family_overfit_action", "drop")),
+            downweight=float(getattr(args, "family_overfit_downweight", 0.5)),
+            min_delta=float(getattr(args, "family_overfit_min_delta", 0.0) or 0.0),
+        )
+        best_ckpt = BestCheckpointTracker(
+            enabled=bool(getattr(args, "save_best_weights", False)),
+            metric=str(getattr(args, "best_checkpoint_metric", "combined")),
+            family_weights=_best_family_weights(args, family_specs),
+        )
+        if resume_file is not None:
+            saved_overfit = resumed_extra.get("family_overfit")
+            if overfit.enabled:
+                if not isinstance(saved_overfit, dict):
+                    raise ValueError("resume state has no family_overfit record; cannot continue patience safely")
+                overfit.load_state_dict(saved_overfit)
+            saved_best = resumed_extra.get("best_checkpoint")
+            if best_ckpt.enabled:
+                if isinstance(saved_best, dict):
+                    best_ckpt.load_state_dict(saved_best)
+                best_dir = args.out / "best_weights"
+                if best_ckpt.path is None and best_dir.is_dir():
+                    best_ckpt.path = str(best_dir)
+
+        def _apply_overfit_events(step: int, events: list[dict[str, Any]]) -> None:
+            if not events or not isinstance(shard_loader, MixedFamilyLoader):
+                return
+            nonlocal stopped_by_overfit
+            for event in events:
+                name = str(event["family"])
+                action = str(event["action"])
+                if action == "cap":
+                    shard_loader.cap_family_wraps(name)
+                elif action == "drop":
+                    try:
+                        shard_loader.drop_family(name)
+                    except ValueError:
+                        overfit.stop_requested = True
+                        stopped_by_overfit = True
+                elif action == "downweight":
+                    shard_loader.downweight_family(name, overfit.downweight)
+                print(
+                    f"  FAMILY_OVERFIT step {step}: {name} val rose for {event['bad_evals']} eval(s) "
+                    f"past best {event['best_val']} at step {event['best_step']}; action={action}",
+                    flush=True,
+                )
+                _log_event("family_overfit", **event, live_weights=shard_loader.live_weights())
+
+        def _observe_eval(step: int, val_res: Mapping[str, Any] | None) -> None:
+            nonlocal stopped_by_overfit
+            if not val_res:
+                return
+            events = overfit.observe(step, val_res.get("family_val_loss") if isinstance(val_res, Mapping) else None)
+            _apply_overfit_events(step, events)
+            if overfit.stop_requested:
+                stopped_by_overfit = True
+            if best_ckpt.enabled:
+                improved, value = best_ckpt.consider(step, val_res)
+                if improved and is_main_process and not args.no_final_save:
+                    path = save_best_weights_export(
+                        model,
+                        tokenizer,
+                        args.out,
+                        {
+                            "step": int(step),
+                            "metric": best_ckpt.metric,
+                            "value": value,
+                            "val_loss": val_res.get("val_loss"),
+                            "val_loss_kind": val_res.get("val_loss_kind"),
+                        },
+                    )
+                    best_ckpt.path = str(path)
+                    print(f"  BEST_WEIGHTS step {step}: {best_ckpt.metric}={value:.6f} -> {path}", flush=True)
+                    _log_event(
+                        "best_checkpoint",
+                        step=int(step),
+                        metric=best_ckpt.metric,
+                        value=value,
+                        path=str(path),
+                    )
+
+        if init_val is not None:
+            _observe_eval(start_step, init_val)
+
         if resume_lr_changes:
             _log_event("resume_lr_change", step=start_step, changes=resume_lr_changes, base_lrs=base_lrs)
         if resume_schedule_info is not None:
@@ -9423,6 +9654,8 @@ def _main_body(
                                     else {}
                                 ),
                                 **({"resume_global_tokens": resume_gt_record} if resume_gt_record is not None else {}),
+                                **({"family_overfit": overfit.state_dict()} if overfit.enabled else {}),
+                                **({"best_checkpoint": best_ckpt.state_dict()} if best_ckpt.enabled else {}),
                                 **({"resume_rewarmup": rewarm_record} if rewarm_record is not None else {}),
                                 **({"snoo_state": snoo.state_dict()} if snoo is not None else {}),
                                 **(
@@ -9737,9 +9970,21 @@ def _main_body(
                 step_weight_t = torch.zeros((), device=device, dtype=torch.float32)
                 if micro_tracker is not None:
                     micro_tracker.start_step()
+                mix_exhausted_mid_step = False
                 for micro_idx in range(args.grad_accum):
                     if shard_loader is not None:
-                        x, y = shard_loader.next_batch(device)[:2]  # a loader with sidecars returns (x, y, side); the loss mask is already in y
+                        try:
+                            x, y = shard_loader.next_batch(device)[:2]  # a loader with sidecars returns (x, y, side); the loss mask is already in y
+                        except EpochWrapError:
+                            if isinstance(shard_loader, MixedFamilyLoader) and shard_loader.mix_exhausted():
+                                stopped_by_mix_exhausted = True
+                                mix_exhausted_mid_step = True
+                                print(
+                                    f"Every remaining family reached its wrap cap or was dropped at step {steps_completed + 1}; stopping.",
+                                    flush=True,
+                                )
+                                break
+                            raise
                     else:
                         assert packer is not None
                         x, y = packer.next_batch(cur_bsz, cur_seq, device)
@@ -9806,6 +10051,10 @@ def _main_body(
                     mtp_t = getattr(out, "mtp_loss", None)
                     if mtp_t is not None:
                         step_mtp_t = step_mtp_t + (mtp_t.detach().float() * micro_weight if token_weighted else mtp_t.detach().float() / args.grad_accum)
+
+                if mix_exhausted_mid_step:
+                    optimizer.zero_grad(set_to_none=True)
+                    break
 
                 if token_weighted:
                     # Normalize by the step's total supervised weight: the losses and the accumulated gradients become the
@@ -10440,6 +10689,18 @@ def _main_body(
                             "eval", step=steps_completed, tokens=tokens_seen, train_seconds=round(train_now, 2),
                             **val_res, **trace_fields, **cuda_memory_fields(device),
                         )
+                    _observe_eval(steps_completed, val_res)
+
+                if isinstance(shard_loader, MixedFamilyLoader):
+                    for mix_event in shard_loader.consume_mix_events():
+                        print(f"  FAMILY_MIX {mix_event}", flush=True)
+                        _log_event(
+                            "family_mix_adjust",
+                            step=steps_completed,
+                            family=mix_event.get("family"),
+                            mix_event=mix_event.get("event"),
+                            **{k: v for k, v in mix_event.items() if k not in ("family", "event")},
+                        )
 
                 if not hit_clock_cap:
                     _step_boundary_save(is_last, reached_target=hit_diloco_target)
@@ -10450,6 +10711,12 @@ def _main_body(
                     if saving_enabled and steps_completed > last_saved_step:
                         _save_state("toks-collapse")
                     stopped_by_collapse = True
+                    break
+
+                if stopped_by_overfit and not is_last:
+                    if saving_enabled and steps_completed > last_saved_step:
+                        _save_state("family-overfit")
+                    print(f"Stopping at step {steps_completed}: family overfitting patience exhausted.", flush=True)
                     break
 
                 if hit_diloco_target and not hit_clock_cap:
@@ -10608,6 +10875,7 @@ def _main_body(
                     **val_res,
                 }
             )
+            _observe_eval(steps_completed, val_res)
 
         # Release metrics describe the artifact: the saved weights run as ordinary linears, at the step reached.
         # With FP8 the history entries come from live FP8 matmuls, and after a resume with zero updates the last
@@ -10650,6 +10918,7 @@ def _main_body(
             }
             if not history or history[-1].get("step") != steps_completed:
                 history.append(final_record)
+            _observe_eval(steps_completed, final_record)
         else:
             final_record = history[-1]
 
@@ -10902,6 +11171,21 @@ def _main_body(
             "post_loop_work_skipped": "signal" if stopped_by_signal is not None else ("toks_collapse" if stopped_by_collapse else None),
             "stopped_by_toks_collapse": stopped_by_collapse,
             "exit_code": TOKS_COLLAPSE_EXIT_CODE if stopped_by_collapse else 0,
+            **(
+                {
+                    "family_overfit": overfit.receipt(
+                        live_weights=shard_loader.live_weights() if isinstance(shard_loader, MixedFamilyLoader) else None,
+                        wraps={n: s["wraps"] for n, s in shard_loader.family_stats().items()}
+                        if isinstance(shard_loader, MixedFamilyLoader)
+                        else None,
+                    ),
+                    "stopped_by_family_overfit": stopped_by_overfit,
+                    "stopped_by_mix_exhausted": stopped_by_mix_exhausted,
+                }
+                if overfit.enabled or (isinstance(shard_loader, MixedFamilyLoader) and any(c is not None for c in shard_loader.max_wraps))
+                else {}
+            ),
+            **({"best_checkpoint": best_ckpt.receipt()} if best_ckpt.enabled else {}),
             "nonfinite_policy": args.nonfinite_policy,
             "nonfinite_skipped_steps": nonfinite_skipped_total,
             "nonfinite_diagnose": bool(args.nonfinite_diagnose),

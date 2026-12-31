@@ -847,6 +847,7 @@ The Stage 2/3 runbook is kept in the run directory, not in the repository. The r
 - A single-GPU fallback recipe exists at
   [orrery-zero/train/RECIPE-1B-SINGLE-GPU.md](../orrery-zero/train/RECIPE-1B-SINGLE-GPU.md). It predates
   the live recipe (no FP8, SR-bf16, Turbo-4 or DiLoCo) and is kept as a historical reference.
+- Per-family SFT overfitting control (`--family-overfit-patience`, wrap caps, best weights-only export) is documented in [FAMILY_OVERFIT.md](FAMILY_OVERFIT.md). Default is off.
 - CPU test suite: `python -m pytest -q orrery/tests tests` after `pip install -r requirements-test.txt`;
   set `CUDA_VISIBLE_DEVICES=-1` and `HIP_VISIBLE_DEVICES=-1` to keep GPUs untouched.
 - Earlier research notes ([docs/research/](research/README.md)) are a historical snapshot that predates
