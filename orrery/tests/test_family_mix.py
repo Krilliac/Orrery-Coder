@@ -725,12 +725,14 @@ def test_source_hashes_include_family_mix_only_for_data_families(run_env):
     default_keys = set(train_lm.collect_source_hashes())
     assert "family_mix.py" not in default_keys
     with_fam = train_lm.collect_source_hashes(data_families=True)
-    assert set(with_fam) == default_keys | {"family_mix.py"}
+    assert set(with_fam) == default_keys | {"family_mix.py", "family_overfit.py"}
     assert with_fam["family_mix.py"] == _sha(Path(train_lm.__file__).resolve().parent / "family_mix.py")
+    assert with_fam["family_overfit.py"] == _sha(Path(train_lm.__file__).resolve().parent / "family_overfit.py")
     plain = train_lm.main(run_env["argv"]("--steps", "1", "--save-state-every", "0"))
     assert "family_mix.py" not in plain["source_sha256"]
     mixed = train_lm.main(_families_arg(run_env, _second_family(run_env)) + ["--steps", "1", "--save-state-every", "0", "--new-run"])
     assert mixed["source_sha256"]["family_mix.py"] == with_fam["family_mix.py"]
+    assert mixed["source_sha256"]["family_overfit.py"] == with_fam["family_overfit.py"]
 
 
 def test_validation_is_split_by_weight_and_reported_per_family(run_env, monkeypatch):

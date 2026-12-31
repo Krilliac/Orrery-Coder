@@ -54,6 +54,7 @@ _OPTIONAL_SPEC_KEYS = frozenset(
         "fim_ast_report",
         "fim_ast_max_span",
         "loss_mask_sidecar",
+        "max_wraps",
     }
 )
 _SPEC_KEYS = _REQUIRED_SPEC_KEYS | _OPTIONAL_SPEC_KEYS
@@ -75,6 +76,7 @@ class FamilySpec:
     fim_ast_max_span: int | None = None
     loss_mask_sidecar: str | None = None
     fim_ast_report: str | None = None
+    max_wraps: int | None = None
 
     @property
     def data_dir(self) -> Path:
@@ -119,6 +121,18 @@ def _check_weight(name: str, weight: Any) -> float:
     return w
 
 
+def _check_live_weight(name: str, weight: Any) -> float:
+    """Live mix weight: finite and >= 0. Zero means the family is currently out of the training mix."""
+    if isinstance(weight, bool) or not isinstance(weight, (int, float)):
+        raise ValueError(f"family {name!r}: live weight must be a number, got {weight!r}")
+    w = float(weight)
+    if math.isnan(w) or math.isinf(w):
+        raise ValueError(f"family {name!r}: live weight must be finite, got {weight!r}")
+    if w < 0.0:
+        raise ValueError(f"family {name!r}: live weight must not be negative, got {weight!r}")
+    return w
+
+
 def _normalize(weights: Sequence[float]) -> list[float]:
     total = math.fsum(weights)
     return [w / total for w in weights]
@@ -129,7 +143,8 @@ def parse_family_specs(spec: str | os.PathLike[str] | Sequence[Mapping[str, Any]
 
     Each entry is ``{"name": str, "manifest": path, "weight": number}`` plus optional per-family loader overrides
     (``fim_rate``, ``fim_spm_rate``, ``fim_mode``, ``fim_ast_fraction``, ``fim_ast_sidecar``, ``fim_ast_report``, ``fim_ast_max_span``,
-    ``loss_mask_sidecar``) with no other keys. ``manifest`` may name a ``manifest.json`` file or the directory holding
+    ``loss_mask_sidecar``, ``max_wraps``) with no other keys. ``max_wraps`` is the most times that family may start a
+    new epoch (0 = one pass). ``manifest`` may name a ``manifest.json`` file or the directory holding
     it; relative paths resolve against the spec file's directory (or the current directory for an inline spec). Names
     must be unique and non-empty; weights finite and > 0.
     """
@@ -238,6 +253,13 @@ def parse_family_specs(spec: str | os.PathLike[str] | Sequence[Mapping[str, Any]
             loss_mask_sidecar: str | None = lms_raw.strip()
         else:
             loss_mask_sidecar = None
+        max_wraps_raw = entry.get("max_wraps")
+        if max_wraps_raw is not None:
+            if isinstance(max_wraps_raw, bool) or not isinstance(max_wraps_raw, int) or max_wraps_raw < 0:
+                raise ValueError(f"family {name!r}: max_wraps must be an int >= 0, got {max_wraps_raw!r}")
+            max_wraps: int | None = int(max_wraps_raw)
+        else:
+            max_wraps = None
 
         out.append(
             FamilySpec(
@@ -252,6 +274,7 @@ def parse_family_specs(spec: str | os.PathLike[str] | Sequence[Mapping[str, Any]
                 fim_ast_report=fim_ast_report,
                 fim_ast_max_span=fim_ast_max_span,
                 loss_mask_sidecar=loss_mask_sidecar,
+                max_wraps=max_wraps,
             )
         )
     return out
@@ -278,6 +301,7 @@ class FamilyMember:
     weight: float
     tokenizer_sha256: str | None = None
     manifest_sha256: str | None = None  # SHA-256 of the family's manifest.json; recorded in the state and checked on restore
+    max_wraps: int | None = None
 
 
 class MixedFamilyLoader:
@@ -335,6 +359,14 @@ class MixedFamilyLoader:
                             f"{sorted(openers)}"
                         )
                 want_wrap = exhaustion == "wrap"
+                if m.max_wraps is not None:
+                    if m.max_wraps < 0:
+                        raise ValueError(f"family {m.name!r}: max_wraps must be >= 0, got {m.max_wraps}")
+                    if not want_wrap:
+                        raise ValueError(
+                            f"family {m.name!r} sets max_wraps={m.max_wraps} but exhaustion={exhaustion!r}: "
+                            f"a wrap cap needs --family-exhaustion wrap (or --allow-epochs)"
+                        )
                 if bool(ld.allow_epochs) != want_wrap:
                     raise ValueError(
                         f"family {m.name!r} loader has allow_epochs={ld.allow_epochs} but exhaustion={exhaustion!r} "
@@ -345,13 +377,12 @@ class MixedFamilyLoader:
                 _close_quietly(m.loader)
             raise
         self.names: tuple[str, ...] = tuple(names)
+        self.spec_weights: tuple[float, ...] = tuple(weights)
         self.weights: tuple[float, ...] = tuple(weights)
-        total = math.fsum(weights)
-        self.probs: tuple[float, ...] = tuple(w / total for w in weights)
-        cum = np.cumsum(np.asarray(self.probs, dtype=np.float64))
-        cum[-1] = 1.0  # a draw in [0, 1) always lands on a family despite rounding
-        self._cum = cum
         self._loaders = [m.loader for m in members]
+        self.max_wraps: list[int | None] = [m.max_wraps for m in members]
+        self._apply_wrap_caps()
+        self._rebuild_probs()
         self.tokenizer_sha256 = check_same_tokenizer({m.name: m.tokenizer_sha256 for m in members})
         self.seed = int(seed)
         self.worker_rank = int(worker_rank)
@@ -363,6 +394,7 @@ class MixedFamilyLoader:
         self._call_index = 0
         self._batches: list[int] = [0] * len(self._loaders)
         self._tokens: list[int] = [0] * len(self._loaders)
+        self._mix_events: list[dict[str, Any]] = []
 
     @property
     def _rocm_varlen_bos_id(self) -> int | None:
@@ -377,8 +409,81 @@ class MixedFamilyLoader:
 
     def family_for_call(self, call_index: int) -> int:
         """Index of the family that serves call number ``call_index`` (a pure function of seed, rank, index)."""
+        if math.fsum(self.weights) <= 0.0:
+            raise ValueError("every family has live mix weight 0; the training mix is empty")
         rng = np.random.default_rng([self.seed, self.worker_rank, int(call_index), _MIX_SALT])
-        return int(np.searchsorted(self._cum, rng.random(), side="right"))
+        idx = int(np.searchsorted(self._cum, rng.random(), side="right"))
+        return min(idx, len(self._loaders) - 1)
+
+    def _rebuild_probs(self) -> None:
+        total = math.fsum(self.weights)
+        if total <= 0.0:
+            self.probs = tuple(0.0 for _ in self.weights)
+            self._cum = np.ones(len(self.weights), dtype=np.float64)
+            return
+        self.probs = tuple(w / total for w in self.weights)
+        cum = np.cumsum(np.asarray(self.probs, dtype=np.float64))
+        cum[-1] = 1.0  # a draw in [0, 1) always lands on a family despite rounding
+        self._cum = cum
+
+    def _apply_wrap_caps(self) -> None:
+        """A family that has already used its wrap budget cannot start another epoch."""
+        for ld, cap in zip(self._loaders, self.max_wraps):
+            if cap is not None and int(ld.epoch) >= int(cap):
+                ld.allow_epochs = False
+
+    def live_weights(self) -> dict[str, float]:
+        return {name: float(w) for name, w in zip(self.names, self.weights)}
+
+    def set_mix_weights(self, weights: Mapping[str, float] | Sequence[float]) -> None:
+        """Replace the live training mix. Spec weights stay recorded for resume of the original mix."""
+        if isinstance(weights, Mapping):
+            missing = [name for name in self.names if name not in weights]
+            extra = [name for name in weights if name not in self.names]
+            if missing or extra:
+                raise ValueError(f"live mix weights must name every family (missing {missing}, unexpected {extra})")
+            values = [_check_live_weight(name, weights[name]) for name in self.names]
+        else:
+            if len(weights) != len(self.names):
+                raise ValueError(f"live mix weights length {len(weights)} != family count {len(self.names)}")
+            values = [_check_live_weight(name, w) for name, w in zip(self.names, weights)]
+        if math.fsum(values) <= 0.0:
+            raise ValueError("every family has live mix weight 0; the training mix is empty")
+        self.weights = tuple(values)
+        self._rebuild_probs()
+
+    def cap_family_wraps(self, name: str) -> None:
+        """Stop ``name`` from starting another epoch once the current one ends."""
+        idx = self.names.index(name)
+        current = int(self._loaders[idx].epoch)
+        self.max_wraps[idx] = current if self.max_wraps[idx] is None else min(int(self.max_wraps[idx]), current)
+        self._apply_wrap_caps()
+        self._mix_events.append({"family": name, "event": "cap_wraps", "max_wraps": self.max_wraps[idx]})
+
+    def drop_family(self, name: str) -> None:
+        weights = self.live_weights()
+        weights[name] = 0.0
+        if math.fsum(weights.values()) <= 0.0:
+            raise ValueError(f"dropping family {name!r} would leave the training mix empty")
+        self.set_mix_weights(weights)
+        self._mix_events.append({"family": name, "event": "drop", "live_weight": 0.0})
+
+    def downweight_family(self, name: str, factor: float) -> None:
+        weights = self.live_weights()
+        weights[name] = float(weights[name]) * float(factor)
+        if weights[name] < 1e-12:
+            self.drop_family(name)
+            return
+        self.set_mix_weights(weights)
+        self._mix_events.append({"family": name, "event": "downweight", "live_weight": weights[name], "factor": float(factor)})
+
+    def consume_mix_events(self) -> list[dict[str, Any]]:
+        events = list(self._mix_events)
+        self._mix_events.clear()
+        return events
+
+    def mix_exhausted(self) -> bool:
+        return math.fsum(self.weights) <= 0.0
 
     # -- loader surface ----------------------------------------------------------------------------------------
 
@@ -430,9 +535,11 @@ class MixedFamilyLoader:
         """
         best = math.inf
         for ld, p in zip(self._loaders, self.probs):
+            if p <= 0.0:
+                continue
             unread = max(0, int(ld.shard_len) - int(ld.cursor))
             best = min(best, unread / p)
-        return int(best)
+        return int(best) if math.isfinite(best) else 0
 
     def set_shape(self, batch_size: int, seq_len: int) -> None:
         for ld in self._loaders:
@@ -443,19 +550,50 @@ class MixedFamilyLoader:
 
         On ``EpochWrapError`` (``error`` policy) the call counter is not advanced and the error names the family.
         """
-        idx = self.family_for_call(self._call_index)
-        ld = self._loaders[idx]
-        before = int(ld.tokens_yielded)
-        try:
-            out = ld.next_batch(device)
-        except EpochWrapError as exc:
-            raise EpochWrapError(
-                f"family {self.names[idx]!r} ran out of data at mixed call {self._call_index}: {exc}"
-            ) from exc
-        self._call_index += 1
-        self._batches[idx] += 1
-        self._tokens[idx] += int(ld.tokens_yielded) - before
-        return out
+        last_error: EpochWrapError | None = None
+        for _attempt in range(len(self._loaders) + 1):
+            if self.mix_exhausted():
+                raise EpochWrapError("every family reached its wrap cap or was dropped from the mix")
+            idx = self.family_for_call(self._call_index)
+            ld = self._loaders[idx]
+            before = int(ld.tokens_yielded)
+            try:
+                out = ld.next_batch(device)
+            except EpochWrapError as exc:
+                last_error = exc
+                cap = self.max_wraps[idx]
+                if cap is not None and int(ld.epoch) >= int(cap):
+                    # This family finished its last allowed pass: drop it and redraw this same call.
+                    weights = list(self.weights)
+                    weights[idx] = 0.0
+                    self._mix_events.append(
+                        {
+                            "family": self.names[idx],
+                            "event": "max_wraps",
+                            "max_wraps": int(cap),
+                            "wraps": int(ld.epoch),
+                        }
+                    )
+                    if math.fsum(weights) <= 0.0:
+                        self.weights = tuple(weights)
+                        self._rebuild_probs()
+                        raise EpochWrapError(
+                            f"family {self.names[idx]!r} reached max_wraps={cap} and no family remains in the mix"
+                        ) from exc
+                    self.weights = tuple(weights)
+                    self._rebuild_probs()
+                    continue
+                raise EpochWrapError(
+                    f"family {self.names[idx]!r} ran out of data at mixed call {self._call_index}: {exc}"
+                ) from exc
+            self._call_index += 1
+            self._batches[idx] += 1
+            self._tokens[idx] += int(ld.tokens_yielded) - before
+            self._apply_wrap_caps()
+            return out
+        raise EpochWrapError(
+            f"could not serve mixed call {self._call_index} after dropping wrap-capped families: {last_error}"
+        )
 
     def family_stats(self) -> dict[str, dict[str, Any]]:
         """Per family: weight, normalized share, batches and tokens served, realized token share, epoch wraps."""
@@ -464,11 +602,13 @@ class MixedFamilyLoader:
         for i, name in enumerate(self.names):
             stats[name] = {
                 "weight": self.weights[i],
+                "spec_weight": self.spec_weights[i],
                 "target_share": self.probs[i],
                 "batches": self._batches[i],
                 "tokens": self._tokens[i],
                 "realized_share": (self._tokens[i] / total_tokens) if total_tokens else 0.0,
                 "wraps": int(self._loaders[i].epoch),
+                "max_wraps": self.max_wraps[i],
             }
         return stats
 
@@ -493,6 +633,8 @@ class MixedFamilyLoader:
             "call_index": self._call_index,
             "names": list(self.names),
             "weights": [float(w) for w in self.weights],
+            "spec_weights": [float(w) for w in self.spec_weights],
+            "max_wraps": list(self.max_wraps),
             "manifest_sha256": list(self.manifest_sha256),
             "batches": list(self._batches),
             "tokens": list(self._tokens),
@@ -529,19 +671,42 @@ class MixedFamilyLoader:
             if state[key] != have:
                 raise ValueError(f"mixed-family {key} mismatch on loader restore: checkpoint={state[key]!r}, current={have!r}")
         saved_weights = state["weights"]
+        saved_spec = state.get("spec_weights", saved_weights)
         try:
-            saved_probs = (
-                _normalize([_check_weight(n, w) for n, w in zip(self.names, saved_weights)])
+            saved_spec_probs = (
+                _normalize([_check_weight(n, w) for n, w in zip(self.names, saved_spec)])
+                if len(saved_spec) == len(self.names)
+                else None
+            )
+            live_weights = (
+                [_check_live_weight(n, w) for n, w in zip(self.names, saved_weights)]
                 if len(saved_weights) == len(self.names)
                 else None
             )
         except (TypeError, ValueError):
-            saved_probs = None
-        if saved_probs is None or not all(math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-12) for a, b in zip(saved_probs, self.probs)):
+            saved_spec_probs = None
+            live_weights = None
+        spec_probs = _normalize(list(self.spec_weights))
+        if saved_spec_probs is None or live_weights is None or not all(
+            math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-12) for a, b in zip(saved_spec_probs, spec_probs)
+        ):
             raise ValueError(
-                f"mixed-family weights mismatch on loader restore: checkpoint={saved_weights!r}, current={list(self.weights)!r} "
+                f"mixed-family weights mismatch on loader restore: checkpoint={saved_spec!r}, current={list(self.spec_weights)!r} "
                 f"(compared after normalizing)"
             )
+        if "spec_weights" not in state:
+            # Default runs keep the historical check: live weights must still match the launch mix.
+            try:
+                saved_probs = _normalize([_check_weight(n, w) for n, w in zip(self.names, saved_weights)])
+            except (TypeError, ValueError):
+                saved_probs = None
+            if saved_probs is None or not all(
+                math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-12) for a, b in zip(saved_probs, self.probs)
+            ):
+                raise ValueError(
+                    f"mixed-family weights mismatch on loader restore: checkpoint={saved_weights!r}, current={list(self.weights)!r} "
+                    f"(compared after normalizing)"
+                )
         if not self.allow_manifest_mismatch and not isinstance(state["manifest_sha256"], list):
             raise ValueError(f"mixed-family manifest_sha256 must be a list, got {type(state['manifest_sha256']).__name__}")
         if not self.allow_manifest_mismatch and state["manifest_sha256"] != list(self.manifest_sha256):
@@ -590,6 +755,25 @@ class MixedFamilyLoader:
         self._call_index = call_index
         self._batches = batches
         self._tokens = tokens
+        if "spec_weights" in state:
+            if math.fsum(live_weights) <= 0.0:
+                raise ValueError("mixed-family state restored an empty live mix")
+            self.weights = tuple(live_weights)
+            self._rebuild_probs()
+        saved_caps = state.get("max_wraps")
+        if saved_caps is not None:
+            if not isinstance(saved_caps, list) or len(saved_caps) != n:
+                raise ValueError("mixed-family state max_wraps must be a list matching the family count")
+            restored_caps: list[int | None] = []
+            for name, cap in zip(self.names, saved_caps):
+                if cap is None:
+                    restored_caps.append(None)
+                elif isinstance(cap, bool) or not isinstance(cap, int) or cap < 0:
+                    raise ValueError(f"family {name!r}: saved max_wraps must be an int >= 0 or null, got {cap!r}")
+                else:
+                    restored_caps.append(int(cap))
+            self.max_wraps = restored_caps
+        self._apply_wrap_caps()
 
     # -- lifetime ----------------------------------------------------------------------------------------------
 
