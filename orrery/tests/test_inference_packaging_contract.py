@@ -161,6 +161,7 @@ def test_native_export_persists_template_ids_and_stops(tmp_path, chat_source):
 
 def _assert_chat_export_contract(directory: Path, expected_template: str) -> None:
     jinja = (directory / "chat_template.jinja").read_bytes()
+    assert b"\r\n" not in jinja
     assert jinja == expected_template.encode("utf-8")
     tok_cfg = json.loads((directory / "tokenizer_config.json").read_text(encoding="utf-8"))
     assert tok_cfg["chat_template"].encode("utf-8") == jinja

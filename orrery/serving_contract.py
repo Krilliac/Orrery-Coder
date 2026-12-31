@@ -81,7 +81,8 @@ def persist_chat_serving_contract(
     # Keep the saved template byte-for-byte; do not rewrite a legacy BOS-bearing template into v1 ChatML.
     # Resume and export tests compare the loaded template to the in-memory string, so do not append a newline.
     jinja_path = root / "chat_template.jinja"
-    jinja_path.write_text(template, encoding="utf-8")
+    # Write UTF-8 bytes so Windows text mode cannot turn template newlines into CRLF.
+    jinja_path.write_bytes(template.encode("utf-8"))
     tok_cfg["chat_template"] = template
 
     v1_chatml = formats.is_v1_chat_template(template) or (
