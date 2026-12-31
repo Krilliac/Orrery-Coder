@@ -514,7 +514,8 @@ def test_prepare_stage2_bundle_fail_closed_decontam_and_cpu_train_resume_4k(tmp_
             "--steps", "2",
             "--warmup", "1",
             "--eval-every", "1",
-            "--val-batches", "2",
+            # Default --val-tokens keeps whole seq-len rows. --val-batches would load only
+            # complete batch-size*seq-len blocks and can stop before the first supervised target.
             "--skip-init-eval",
             "--skip-samples",
             "--rope-theta", "50000",
@@ -744,6 +745,8 @@ def test_cloud_trainer_stage2_recipe_allowlist_and_multifamily_stage_worker(tmp_
     assert "data/pretrain_v4_fim/train_000.astb" in staged_store
     assert "data/opencode_instruct/train_000.lossmask.bin" in staged_store
     assert "data/tool_chat_test/train_000.lossmask.bin" in staged_store
+    assert "data/opencode_instruct/val.lossmask.bin" in staged_store
+    assert "data/tool_chat_test/val.lossmask.bin" in staged_store
     # Both pre-existing stale manifests must be deleted atomically during staging
     assert "data/manifest.json" not in staged_store
     assert "data/old_family/manifest.json" not in staged_store

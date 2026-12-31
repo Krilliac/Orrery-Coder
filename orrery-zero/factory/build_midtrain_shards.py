@@ -219,6 +219,7 @@ def build(
         "shards": {"val": val_rec, "train_shards": train_records},
         "sidecars": {
             LOSS_MASK_NAME: {
+                "dtype": "uint8",
                 "semantics": "1 = supervised token, 0 = context token (label -100); one byte per token",
                 "fill_inserted": 1,
                 "fill_pad": 0,
