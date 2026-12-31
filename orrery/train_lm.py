@@ -2729,7 +2729,24 @@ def load_val_loss_masks(data_dir: Path, manifest: dict, sidecar_name: str | None
     side = manifest["sidecars"][sidecar_name]
     mask_spec = side["val"]
     if side.get("dtype") != "uint8":
-        raise ValueError("Validation loss mask must be uint8.")
+        # Historical build_midtrain_shards format v2 documented one byte per
+        # token but omitted dtype. Only that exact registered encoding may
+        # infer uint8; explicit null/wrong dtype and unknown formats refuse.
+        # The full byte length, binary content, hashes and token alignment
+        # are still verified below, exactly as for an explicit uint8 mask.
+        legacy_v2 = (
+            "dtype" not in side
+            and sidecar_name == "lossmask"
+            and type(manifest.get("format_version")) is int
+            and manifest["format_version"] == 2
+            and manifest.get("format") == "orrery-midtrain-structured-v1"
+            and manifest.get("kind") == "midtrain-structured"
+            and side.get("semantics") == "1 = supervised token, 0 = context token (label -100); one byte per token"
+            and type(side.get("fill_inserted")) is int and side["fill_inserted"] == 1
+            and type(side.get("fill_pad")) is int and side["fill_pad"] == 0
+        )
+        if not legacy_v2:
+            raise ValueError("Validation loss mask must be uint8 (explicit dtype or recognized legacy v2 encoding).")
     def child(s):
         name = s["filename"]
         if not isinstance(name, str) or Path(name).name != name or "/" in name or "\\" in name:
