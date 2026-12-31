@@ -233,3 +233,54 @@ def test_legacy_missing_dtype_still_checks_full_mask_and_token_alignment(tmp_pat
     path.write_bytes(raw)
     with pytest.raises(ValueError, match="not aligned"):
         load_val_loss_masks(out, manifest, "lossmask", [batches[0].flip(1)])
+
+
+def test_missing_val_mask_is_not_reported_as_a_redirect(tmp_path):
+    from orrery.train_lm import load_val_loss_masks
+
+    out, manifest, batches = _val_fixture(tmp_path)
+    mask_path = out / manifest["sidecars"]["lossmask"]["val"]["filename"]
+    mask_path.unlink()
+    with pytest.raises(ValueError, match="Missing validation shard"):
+        load_val_loss_masks(out, manifest, "lossmask", batches)
+
+
+def test_redirected_val_mask_is_refused(tmp_path):
+    from orrery.train_lm import load_val_loss_masks
+
+    out, manifest, batches = _val_fixture(tmp_path)
+    mask_path = out / manifest["sidecars"]["lossmask"]["val"]["filename"]
+    outside = tmp_path / "outside.lossmask.bin"
+    outside.write_bytes(mask_path.read_bytes())
+    mask_path.unlink()
+    mask_path.symlink_to(outside)
+    with pytest.raises(ValueError, match="redirected"):
+        load_val_loss_masks(out, manifest, "lossmask", batches)
+
+
+def test_zero_target_prefix_fails_closed_without_extending_the_slice(tmp_path):
+    import torch
+    from orrery.train_lm import load_val_loss_masks
+
+    out, manifest, batches = _val_fixture(tmp_path)
+    # First 8 tokens are unsupervised context; the answer starts later in the same shard.
+    prefix = [batches[0][:, :8]]
+    with pytest.raises(ValueError, match="loaded validation prefix"):
+        load_val_loss_masks(out, manifest, "lossmask", prefix)
+    # The full shard still has eligible targets; the loader must not silently widen the slice.
+    assert load_val_loss_masks(out, manifest, "lossmask", batches)
+
+
+def test_fully_unsupervised_val_shard_fails_closed(tmp_path):
+    import hashlib
+    import torch
+    from orrery.train_lm import load_val_loss_masks
+
+    out, manifest, batches = _val_fixture(tmp_path)
+    mask_spec = manifest["sidecars"]["lossmask"]["val"]
+    path = out / mask_spec["filename"]
+    zeros = bytes(mask_spec["num_bytes"])
+    path.write_bytes(zeros)
+    mask_spec["sha256"] = hashlib.sha256(zeros).hexdigest()
+    with pytest.raises(ValueError, match="held-out shard"):
+        load_val_loss_masks(out, manifest, "lossmask", batches)

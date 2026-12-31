@@ -2752,7 +2752,10 @@ def load_val_loss_masks(data_dir: Path, manifest: dict, sidecar_name: str | None
         if not isinstance(name, str) or Path(name).name != name or "/" in name or "\\" in name:
             raise ValueError("Invalid validation shard filename.")
         p = data_dir / name
-        if p.is_symlink() or p.resolve().parent != data_dir.resolve() or not p.is_file():
+        if not p.exists() and not p.is_symlink():
+            raise ValueError(f"Missing validation shard {name}.")
+        resolved = p.resolve()
+        if p.is_symlink() or resolved.parent != data_dir.resolve() or not resolved.is_file():
             raise ValueError("Refusing redirected validation shard.")
         return p
     def checked_prefix(p, record, size, prefix_size, binary=False):
@@ -2795,9 +2798,18 @@ def load_val_loss_masks(data_dir: Path, manifest: dict, sidecar_name: str | None
         result.append(torch.frombuffer(flags[pos:pos+n], dtype=torch.uint8).reshape(x.shape).bool())
         pos += n
     if not any(bool(x[:, 1:].any()) for x in result):
+        # A short prefix can be prompt-only even when later held-out tokens are supervised.
+        # Do not silently score those later tokens or fall back to full-token CE.
+        full_flags = (data_dir / str(mask_spec["filename"])).read_bytes()
+        if any(full_flags[1:]):
+            raise ValueError(
+                "Validation loss mask leaves zero scored targets in the loaded validation prefix. "
+                "The held-out shard has supervised targets later; increase --val-tokens / --val-batches "
+                "so the slice includes them. Do not fall back to full-token CE."
+            )
         raise ValueError(
-            "Validation loss mask leaves zero scored targets in the loaded validation prefix. "
-            "Increase --val-tokens / --val-batches so the slice includes supervised targets."
+            "Validation loss mask leaves zero scored targets in the held-out shard. "
+            "Refusing an empty masked evaluation."
         )
     return result
 

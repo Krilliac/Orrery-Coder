@@ -514,6 +514,8 @@ def test_prepare_stage2_bundle_fail_closed_decontam_and_cpu_train_resume_4k(tmp_
             "--steps", "2",
             "--warmup", "1",
             "--eval-every", "1",
+            # Default --val-tokens keeps whole seq-len rows. --val-batches would load only
+            # complete batch-size*seq-len blocks and can stop before the first supervised target.
             "--skip-init-eval",
             "--skip-samples",
             "--rope-theta", "50000",
