@@ -45,6 +45,7 @@ from orrery.release_hygiene import (
     copy_remote_code,
     scrub_release_files,
 )
+from orrery.serving_contract import persist_chat_serving_contract
 from orrery.sparse_adapters import (
     base_model_identity,
     configure_cplm_head,
@@ -1102,6 +1103,7 @@ def export_model(model, tokenizer, directory: Path, metadata: dict, *, lexical_r
             _copy_cplm_lexical_receipt_if_present(pending, preferred_sources=lexical_receipt_sources, model=raw)
         copy_remote_code(pending)
         scrub_release_files(pending)
+        persist_chat_serving_contract(pending, chat_template=getattr(tokenizer, "chat_template", None))
         problems = audit_release_json(pending)
         if problems:
             raise ValueError("; ".join(problems))
