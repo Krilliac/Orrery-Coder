@@ -2795,7 +2795,10 @@ def load_val_loss_masks(data_dir: Path, manifest: dict, sidecar_name: str | None
         result.append(torch.frombuffer(flags[pos:pos+n], dtype=torch.uint8).reshape(x.shape).bool())
         pos += n
     if not any(bool(x[:, 1:].any()) for x in result):
-        raise ValueError("Validation loss mask leaves zero scored targets.")
+        raise ValueError(
+            "Validation loss mask leaves zero scored targets in the loaded validation prefix. "
+            "Increase --val-tokens / --val-batches so the slice includes supervised targets."
+        )
     return result
 
 

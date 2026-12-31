@@ -881,7 +881,12 @@ def _manifest_shard_records(manifest: Mapping[str, Any]) -> list[dict[str, Any]]
 
 
 def _manifest_sidecar_filenames(manifest: Mapping[str, Any]) -> list[str]:
-    """Per-shard sidecar filenames (``.astb``, ``.lossmask.bin``, ...) referenced by ``manifest['sidecars']``."""
+    """Sidecar filenames (``.astb``, ``.lossmask.bin``, ...) referenced by ``manifest['sidecars']``.
+
+    Includes both train-shard sidecars and the held-out ``val`` sidecar. Masked validation reads
+    ``val.lossmask.bin``; omitting it from staging made cloud workers fail closed once validation
+    started honoring loss masks.
+    """
     out: list[str] = []
     sidecars = manifest.get("sidecars")
     if not isinstance(sidecars, Mapping):
@@ -889,10 +894,14 @@ def _manifest_sidecar_filenames(manifest: Mapping[str, Any]) -> list[str]:
     for entry in sidecars.values():
         if not isinstance(entry, Mapping):
             continue
+        records: list[Any] = []
         files = entry.get("train_shards")
-        if not isinstance(files, list):
-            continue
-        for rec in files:
+        if isinstance(files, list):
+            records.extend(files)
+        val = entry.get("val")
+        if isinstance(val, Mapping):
+            records.append(val)
+        for rec in records:
             if isinstance(rec, Mapping) and isinstance(rec.get("filename"), str) and rec["filename"]:
                 fname = str(rec["filename"])
                 _local_validate_upload_name(fname)
