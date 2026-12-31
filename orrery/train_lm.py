@@ -2712,21 +2712,126 @@ def regroup_val_batches(batches: list[torch.Tensor], rows_per_batch: int) -> lis
     return [c.contiguous() for c in rows.split(rows_per_batch, dim=0)]
 
 
+def load_val_loss_masks(data_dir: Path, manifest: dict, sidecar_name: str | None,
+                        batches: list[torch.Tensor]) -> list[torch.Tensor] | None:
+    """Read binary loss flags aligned to the exact deterministic val prefix.
+
+    Verify both full immutable objects even under fast data-verification modes.
+    A structured pack must not silently fall back to scoring all targets.
+    """
+    if sidecar_name is None:
+        if manifest.get("kind") == "midtrain-structured":
+            raise ValueError("Structured validation requires a loss-mask sidecar.")
+        return None
+    if manifest.get("dtype") != "uint16":
+        raise ValueError("Masked validation requires uint16 token shards.")
+    spec = manifest["shards"]["val"]
+    side = manifest["sidecars"][sidecar_name]
+    mask_spec = side["val"]
+    if side.get("dtype") != "uint8":
+        raise ValueError("Validation loss mask must be uint8.")
+    def child(s):
+        name = s["filename"]
+        if not isinstance(name, str) or Path(name).name != name or "/" in name or "\\" in name:
+            raise ValueError("Invalid validation shard filename.")
+        p = data_dir / name
+        if p.is_symlink() or p.resolve().parent != data_dir.resolve() or not p.is_file():
+            raise ValueError("Refusing redirected validation shard.")
+        return p
+    def checked_prefix(p, record, size, prefix_size, binary=False):
+        if p.stat().st_size != size:
+            raise ValueError("Validation shard byte count mismatch.")
+        expected = record.get("sha256")
+        if not isinstance(expected, str) or re.fullmatch(r"[0-9a-f]{64}", expected) is None:
+            raise ValueError("Missing validation SHA-256.")
+        hasher = hashlib.sha256()
+        prefix = bytearray()
+        total = 0
+        with p.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                total += len(chunk)
+                hasher.update(chunk)
+                if binary and not set(chunk) <= {0, 1}:
+                    raise ValueError("Validation loss mask is not binary.")
+                if len(prefix) < prefix_size:
+                    prefix.extend(chunk[:prefix_size-len(prefix)])
+        if total != size or hasher.hexdigest() != expected or len(prefix) != prefix_size:
+            raise ValueError("Validation shard hash or prefix mismatch.")
+        return prefix
+    tokens = int(spec["num_tokens"])
+    used = sum(int(x.numel()) for x in batches)
+    if tokens < 1 or used < 1 or used > tokens or int(mask_spec["num_bytes"]) != tokens:
+        raise ValueError("Validation mask length does not equal token count.")
+    token_prefix = checked_prefix(child(spec), spec, 2 * tokens, 2 * used)
+    flags = checked_prefix(child(mask_spec), mask_spec, tokens, used, binary=True)
+    result = []
+    pos = 0
+    for x in batches:
+        if x.ndim != 2 or x.shape[-1] < 2:
+            raise ValueError("Invalid masked validation batch shape.")
+        n = int(x.numel())
+        ids = x.detach().cpu().long().contiguous()
+        if bool((ids < 0).any()) or bool((ids > 65535).any()):
+            raise ValueError("Validation token outside uint16 range.")
+        if ids.numpy().astype("<u2", copy=False).tobytes() != token_prefix[2*pos:2*(pos+n)]:
+            raise ValueError("Validation mask is not aligned with the loaded token prefix.")
+        result.append(torch.frombuffer(flags[pos:pos+n], dtype=torch.uint8).reshape(x.shape).bool())
+        pos += n
+    if not any(bool(x[:, 1:].any()) for x in result):
+        raise ValueError("Validation loss mask leaves zero scored targets.")
+    return result
+
+
+def masked_val_contract(batches, masks, groups=None, group_masks=None):
+    """Bind the validation objective and exact regrouped inputs for masked resumes."""
+    if masks is None and not any(v is not None for v in (group_masks or {}).values()):
+        return None  # legacy pretraining contract is unchanged
+    h = hashlib.sha256(b"masked-val-contract-v1\0")
+    selected = [("single", 1.0, batches, masks)] if not groups else [
+        (name, weight, rows, group_masks[name]) for name, weight, rows in groups
+    ]
+    for name, weight, rows, flags in selected:
+        h.update(json.dumps([name, weight, flags is not None, len(rows)], separators=(",", ":")).encode())
+        for i, x in enumerate(rows):
+            h.update(struct.pack("<QQ", *x.shape))
+            h.update(x.detach().cpu().long().contiguous().numpy().astype("<i8", copy=False).tobytes())
+            if flags is not None:
+                h.update(flags[i].detach().cpu().bool().contiguous().numpy().tobytes())
+    return {"schema": "masked-val-contract-v1", "sha256": h.hexdigest()}
+
+
+def check_val_contract(saved, current):
+    if saved.get("val_loss_contract") != current.get("val_loss_contract"):
+        raise ValueError("Validation objective/inputs changed; use weights-only start in a fresh run. "
+                         "Do not combine historical full-token and masked validation metrics.")
+
+
 def _batch_trace(
     batches: list[torch.Tensor], nll_sums: list[torch.Tensor], byte_counts: list[int | None],
+    loss_masks: list[torch.Tensor] | None = None,
 ) -> dict[str, Any]:
     """Identify the exact ordered batches, including the unscored first column, without logging token IDs."""
     digest = hashlib.sha256()
     # Copy all detached device scalars together after evaluation. Only CPU input rows are hashed.
     totals = torch.stack(nll_sums).cpu().tolist()
     records = []
-    for x, nll, size in zip(batches, totals, byte_counts, strict=True):
+    if loss_masks is not None:
+        digest.update(b"masked-val-v1\0")
+    target_counts = []
+    for i, (x, nll, size) in enumerate(zip(batches, totals, byte_counts, strict=True)):
         rows, width = x.shape
         digest.update(struct.pack("<QQ", rows, width))
         ids = x.detach().cpu().long().contiguous().numpy()
         digest.update(ids.astype("<i8", copy=False).tobytes())
         records.append([rows, width, size, nll])
-    return {"sha256": digest.hexdigest(), "batches": records}
+        if loss_masks is not None:
+            mask = loss_masks[i].detach().cpu().bool().contiguous()
+            digest.update(mask.numpy().tobytes())
+            target_counts.append(int(mask[:, 1:].sum().item()))
+    result = {"sha256": digest.hexdigest(), "batches": records}
+    if loss_masks is not None:
+        result["target_counts"] = target_counts
+    return result
 
 
 _BLOB_TRAIL = 8  # a token is in a blob only if an opener sits within this many tokens up to and including it...
@@ -2863,6 +2968,7 @@ def evaluate_val(
     byte_table: torch.Tensor | None = None,
     batch_trace: dict[str, Any] | None = None,
     blob_opener: torch.Tensor | ValBlobSplit | None = None,
+    loss_masks: list[torch.Tensor] | None = None,
 ) -> dict[str, Any]:
     """Evaluate pure next-token cross-entropy (`out.ce_loss`, fallback `out.loss`) with zero aux/MTP pollution.
 
@@ -2888,6 +2994,12 @@ def evaluate_val(
     out-of-memory in the split it is switched off for the rest of the run (``ValBlobSplit.unavailable``) and the
     result carries ``val_split_blob_unavailable``. Without ``blob_opener`` nothing changes and nothing extra runs.
     """
+    if loss_masks is not None:
+        if len(loss_masks) != len(val_batches) or any(m.dtype != torch.bool or m.shape != x.shape
+                                                      for x, m in zip(val_batches, loss_masks)):
+            raise ValueError("Validation loss mask shape or dtype mismatch.")
+        if not any(bool(m[:, 1:].any()) for m in loss_masks):
+            raise ValueError("Validation loss mask leaves zero scored targets.")
     was_training = model.training
     model.eval()
     raw_model = unwrap_model(model)
@@ -2895,6 +3007,7 @@ def evaluate_val(
     doc_kw: dict[str, Any] = {"packed_doc_mask": True} if doc_mask else {}
     loss_sum_t = torch.zeros((), device=device, dtype=torch.float32)
     val_tokens = 0
+    full_tokens = 0
     bytes_t = torch.zeros((), dtype=torch.int64) if byte_table is not None else None
     trace_nll: list[torch.Tensor] = []
     trace_bytes: list[int | None] = []
@@ -2919,28 +3032,38 @@ def evaluate_val(
             torch.zeros((), dtype=torch.int64, device=device), torch.zeros((), dtype=torch.int64, device=device),
         ]
     try:
-        for x in val_batches:
-            # Next-token targets: every position but the first of each row. The model's CE is the mean over
-            # exactly these, so they are both the count reported and the weight of this batch's mean.
-            scored = int(x.shape[0]) * max(0, int(x.shape[-1]) - 1)
+        for i, x in enumerate(val_batches):
+            full = int(x.shape[0]) * max(0, int(x.shape[-1]) - 1)
+            full_tokens += full
+            mask = loss_masks[i].detach().cpu() if loss_masks is not None else None
+            scored = int(mask[:, 1:].sum().item()) if mask is not None else full
             val_tokens += scored
             batch_bytes = None
-            if bytes_t is not None and scored > 0:
-                batch_bytes = byte_table[x[:, 1:].cpu().long()].sum()
+            if bytes_t is not None:
+                selected = x[:, 1:].cpu().long()
+                if mask is not None:
+                    selected = selected[mask[:, 1:]]
+                batch_bytes = byte_table[selected].sum()
                 bytes_t += batch_bytes
+            if scored == 0:
+                if batch_trace is not None:
+                    trace_nll.append(loss_sum_t.new_zeros(()))
+                    trace_bytes.append(0 if bytes_t is not None else None)
+                continue
             xb = x.to(device, non_blocking=(device.type == "cuda"))
+            labels = xb if mask is None else xb.masked_fill(~mask.to(device), -100)
             with training_autocast(device, cpu_bf16=use_cpu_bf16):
                 if supports_pure_ce:
                     try:
-                        out = model(input_ids=xb, labels=xb, return_pure_ce=True, **doc_kw)
+                        out = model(input_ids=xb, labels=labels, return_pure_ce=True, **doc_kw)
                     except TypeError:
                         supports_pure_ce = False
                         saved_mtp = getattr(raw_model, "mtp_heads", None)
                         raw_model.mtp_heads = None
                         mtp_disabled = True
-                        out = model(input_ids=xb, labels=xb, **doc_kw)
+                        out = model(input_ids=xb, labels=labels, **doc_kw)
                 else:
-                    out = model(input_ids=xb, labels=xb, **doc_kw)
+                    out = model(input_ids=xb, labels=labels, **doc_kw)
                 if split_sums is not None and scored > 0:
                     split_h = getattr(out, "final_hidden", None)
                     if split_h is None or tuple(split_h.shape[:2]) != tuple(xb.shape):
@@ -2949,7 +3072,7 @@ def evaluate_val(
                     else:
                         try:
                             parts = blob_nll_sums(
-                                split_h, raw_model.lm_head.weight, xb, blob_token_mask(xb, split_opener),
+                                split_h, raw_model.lm_head.weight, labels, blob_token_mask(xb, split_opener),
                                 softcap=split_softcap, fp32_softcap=split_fp32_softcap,
                             )
                             for acc, part in zip(split_sums, parts, strict=True):
@@ -2994,6 +3117,10 @@ def evaluate_val(
         "val_tokens": val_tokens,
         "val_packed_doc_mask": doc_mask,
     }
+    if loss_masks is not None:
+        result["val_loss_kind"] = "loss_masked_next_token"
+        result["val_tokens_full"] = full_tokens
+        result["val_tokens_excluded"] = full_tokens - val_tokens
     if bytes_t is not None:
         n_bytes = int(bytes_t.item())
         result["val_bpb"] = _bits_per_byte(mean_loss * val_tokens, n_bytes)
@@ -3003,7 +3130,7 @@ def evaluate_val(
     elif split_state is not None and split_state.unavailable is not None:
         result["val_split_blob_unavailable"] = split_state.unavailable
     if batch_trace is not None:
-        batch_trace.update(_batch_trace(val_batches, trace_nll, trace_bytes))
+        batch_trace.update(_batch_trace(val_batches, trace_nll, trace_bytes, loss_masks))
     if with_raw:
         result["_raw_val_loss"] = mean_loss
         if bytes_t is not None:
@@ -3071,6 +3198,7 @@ def evaluate_val_families(
     *,
     batch_trace: dict[str, Any] | None = None,
     blob_opener: torch.Tensor | ValBlobSplit | None = None,
+    loss_masks: dict[str, list[torch.Tensor] | None] | None = None,
 ) -> dict[str, Any]:
     """Validation over several families: the headline ``val_loss`` is the weight-averaged family loss.
 
@@ -3081,10 +3209,13 @@ def evaluate_val_families(
     With ``byte_table`` each family also reports ``val_bpb`` / ``val_bytes`` and the total adds a combined ``val_bpb`` =
     summed nll over summed bytes of all families (not the weighted mean: bytes, not the mix weights, are the unit).
     """
+    if loss_masks is not None and set(loss_masks) != {name for name, _weight, _b in groups}:
+        raise ValueError("Validation mask family coverage mismatch.")
     per_family = {
         name: evaluate_val(
             model, batches, device, with_raw=True, byte_table=byte_table, blob_opener=blob_opener,
             batch_trace=batch_trace.setdefault(name, {}) if batch_trace is not None else None,
+            **({"loss_masks": loss_masks[name]} if loss_masks is not None and loss_masks[name] is not None else {}),
         )
         for name, _w, batches in groups
     }
@@ -3098,6 +3229,15 @@ def evaluate_val_families(
         "val_packed_doc_mask": all(r["val_packed_doc_mask"] for r in per_family.values()),
         "family_val_loss": {n: {"val_loss": r["val_loss"], "val_ppl": r["val_ppl"], "val_tokens": r["val_tokens"]} for n, r in per_family.items()},
     }
+    if loss_masks is not None and any(m is not None for m in loss_masks.values()):
+        result["val_loss_kind"] = ("loss_masked_next_token" if all(m is not None for m in loss_masks.values())
+                                   else "mixed_masked_and_full_next_token")
+        result["val_tokens_full"] = sum(r.get("val_tokens_full", r["val_tokens"]) for r in per_family.values())
+        result["val_tokens_excluded"] = result["val_tokens_full"] - result["val_tokens"]
+        for name, r in per_family.items():
+            result["family_val_loss"][name]["val_loss_kind"] = r.get("val_loss_kind", "full_next_token")
+            result["family_val_loss"][name]["val_tokens_full"] = r.get("val_tokens_full", r["val_tokens"])
+            result["family_val_loss"][name]["val_tokens_excluded"] = r.get("val_tokens_excluded", 0)
     if blob_opener is not None and all("_raw_val_split" in r for r in per_family.values()):
         # Token-pooled over families (the code/blob subsets are token sets, not mix-weighted losses).
         result.update(_blob_split_fields(*(math.fsum(r["_raw_val_split"][k] for r in per_family.values()) for k in range(4))))
@@ -3298,6 +3438,29 @@ def _render_families_markdown(families: Sequence[Mapping[str, Any]]) -> str:
     )
 
 
+def validation_card_rows(final_val: dict) -> tuple[str, str, str]:
+    """Keep legacy full-token card wording unchanged; label masked receipts."""
+    val_tokens = final_val.get("val_tokens")
+    val_scope = f" ({val_tokens:,} tokens)" if isinstance(val_tokens, int) else ""
+    kind = final_val.get("val_loss_kind", "full_next_token")
+    bpb_label = "Held-out validation bits per byte"
+    objective_row = ""
+    if kind != "full_next_token":
+        if kind not in ("loss_masked_next_token", "mixed_masked_and_full_next_token"):
+            raise ValueError("Unknown validation objective in final receipt.")
+        full = final_val.get("val_tokens_full")
+        excluded = final_val.get("val_tokens_excluded")
+        if (type(val_tokens) is not int or type(full) is not int or type(excluded) is not int
+                or val_tokens <= 0 or excluded < 0 or full != val_tokens + excluded):
+            raise ValueError("Masked validation receipt target counts are inconsistent.")
+        val_scope = f" ({val_tokens:,} eligible of {full:,} targets; {excluded:,} excluded)"
+        bpb_label = "Held-out validation bits per byte (eligible targets only)"
+        objective_row = f"| Validation objective | {kind} (not comparable to full-token CE) |\n"
+    val_bpb_row = (f"| {bpb_label} | {float(final_val['val_bpb']):.4f} |\n"
+                   if final_val.get("val_bpb") is not None else "")
+    return val_scope, val_bpb_row, objective_row
+
+
 def build_model_card(
     metrics: dict[str, Any],
     config: dict[str, Any],
@@ -3433,13 +3596,7 @@ def build_model_card(
         )
 
     final_val = metrics.get("final_val") or {}
-    val_tokens = final_val.get("val_tokens")
-    val_scope = f" ({val_tokens:,} tokens)" if isinstance(val_tokens, int) else ""
-    val_bpb_row = (
-        f"| Held-out validation bits per byte | {float(final_val['val_bpb']):.4f} |\n"
-        if final_val.get("val_bpb") is not None
-        else ""
-    )
+    val_scope, val_bpb_row, val_objective_row = validation_card_rows(final_val)
 
     example = "The solar system consists of"
     quickstart_inputs = f'inputs = tokenizer({example!r}, return_tensors="pt").to(model.device)'
@@ -3503,7 +3660,7 @@ tags:
 | Tokens trained | {metrics['tokens_seen']:,} |
 | Throughput this session / warm | {metrics['tokens_per_sec']:,.0f} tok/s (warm: {metrics['warm_tokens_per_sec']:,.0f} tok/s) |
 | Held-out validation loss / perplexity{val_scope} | {final_val.get('val_loss')} / {final_val.get('val_ppl')} |
-{val_bpb_row}| Training dataset | {dataset_desc} |
+{val_objective_row}{val_bpb_row}| Training dataset | {dataset_desc} |
 {ablation_md}{families_md}
 ## Requirements
 
@@ -7901,6 +8058,8 @@ def _main_body(
     shard_loader: PinnedShardLoader | MixedFamilyLoader | None = None
     packer: PackedTokenStream | None = None
     val_groups: list[tuple[str, float, list[torch.Tensor]]] | None = None  # (family, weight, batches) under --data-families
+    val_masks: list[torch.Tensor] | None = None
+    val_group_masks: dict[str, list[torch.Tensor] | None] = {}
 
     val_byte_table, val_bpb_unavailable = build_val_byte_table_with_reason(
         tokenizer, int(cfg.vocab_size) if getattr(cfg, "vocab_size", None) else None
@@ -7920,9 +8079,11 @@ def _main_body(
     ) -> dict[str, Any]:
         if val_groups:
             return evaluate_val_families(
-                m, val_groups, dev, byte_table=val_byte_table, batch_trace=batch_trace, blob_opener=val_blob_split
+                m, val_groups, dev, byte_table=val_byte_table, batch_trace=batch_trace, blob_opener=val_blob_split,
+                **({"loss_masks": val_group_masks} if any(v is not None for v in val_group_masks.values()) else {}),
             )
-        return evaluate_val(m, vb, dev, byte_table=val_byte_table, batch_trace=batch_trace, blob_opener=val_blob_split)
+        return evaluate_val(m, vb, dev, byte_table=val_byte_table, batch_trace=batch_trace, blob_opener=val_blob_split,
+                            **({"loss_masks": val_masks} if val_masks is not None else {}))
     if _uses_shards(args):
         assert manifest_info is not None and manifest_path is not None
         if args.randomize_data_order and args.doc_shuffle:
@@ -7986,6 +8147,10 @@ def _main_body(
                         fam_val_bin, seq_len=args.seq_len, batch_size=args.batch_size,
                         val_tokens=max(args.seq_len, budget * args.seq_len),
                     )
+                fam_args = _effective_family_args(args, fam)
+                val_group_masks[fam.name] = load_val_loss_masks(
+                    fam.data_dir, family_manifests[fam.name], getattr(fam_args, "loss_mask_sidecar", None), fam_batches
+                )
                 val_batches.extend(fam_batches)
                 val_groups.append((fam.name, fam.weight, fam_batches))
             val_bin = family_specs[0].data_dir / manifest_info["shards"]["val"]["filename"]
@@ -8016,6 +8181,9 @@ def _main_body(
                     batch_size=args.batch_size,
                     val_tokens=args.val_tokens,
                 )
+        if not val_groups:
+            val_masks = load_val_loss_masks(args.data_dir, manifest_info,
+                                            getattr(args, "loss_mask_sidecar", None), val_batches)
         val_slice_tokens = sum(int(b.numel()) for b in val_batches)
         if not any(int(b.shape[0]) * max(0, int(b.shape[-1]) - 1) > 0 for b in val_batches):
             raise ValueError(
@@ -8076,8 +8244,12 @@ def _main_body(
         # Same validation tokens, regrouped: the slice is fixed at --batch-size above, so --val-batches / --val-tokens
         # keep meaning what they meant and only the per-forward batch changes (evaluate_val weights by scored tokens).
         val_batches = regroup_val_batches(val_batches, args.eval_batch_size)
+        if val_masks is not None:
+            val_masks = regroup_val_batches(val_masks, args.eval_batch_size)
         if val_groups:
             val_groups = [(name, weight, regroup_val_batches(fb, args.eval_batch_size)) for name, weight, fb in val_groups]
+            val_group_masks = {name: (regroup_val_batches(m, args.eval_batch_size) if m is not None else None)
+                               for name, m in val_group_masks.items()}
 
     start_step = 0
     tokens_seen = 0
@@ -8241,6 +8413,10 @@ def _main_body(
     resume_position_source = "state"
     resume_schedule_info: dict[str, Any] | None = None
 
+    val_contract = masked_val_contract(val_batches, val_masks, val_groups, val_group_masks)
+    if val_contract is not None:
+        run_config["val_loss_contract"] = val_contract
+
     def _apply_single_rank_override() -> None:
         """Move a non-DiLoCo-v2 run's schedule position (its own ``tokens_seen``) to ``override_gt``."""
         nonlocal tokens_seen, resume_gt_record, resume_position_source
@@ -8280,6 +8456,7 @@ def _main_body(
                     ns_cap["bytes"] = resumed_cap
                     optimizer.ns_bucket_bytes = resumed_cap
                 saved_cfg = dict(extra.get("run_config") or {})
+                check_val_contract(saved_cfg, run_config)
                 legacy_steps = token_keyed and "end_step" not in saved_cfg
                 saved_cfg.pop("end_step", None)  # derived, see run_config
                 for legacy_key in ("preset", "optimizer", "engram_mode"):
