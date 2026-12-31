@@ -561,6 +561,19 @@ class Sandbox:
         candidate = Path(relative)
         if candidate.is_absolute() or candidate.drive:
             raise SandboxError(f"absolute path not allowed: {relative!r}")
+        # Windows abspath maps device names such as con.txt onto a device outside the work tree.
+        # Refuse those names first so the error is the sandbox name rule, not a path-escape.
+        name_parts: list[str] = []
+        for part in relative.replace("\\", "/").split("/"):
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if name_parts:
+                    name_parts.pop()
+                continue
+            name_parts.append(part)
+        if name_parts:
+            _refuse_unportable_names("/".join(name_parts))
         target = Path(os.path.abspath(self.workdir / candidate))
         if target != self.workdir and self.workdir not in target.parents:
             raise SandboxError(f"path escapes the working directory: {relative!r}")
