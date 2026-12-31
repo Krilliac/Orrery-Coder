@@ -51,12 +51,17 @@ def persist_chat_serving_contract(
     root = Path(directory)
     tok_json_path = root / "tokenizer.json"
     tok_cfg_path = root / "tokenizer_config.json"
+    template_hint = chat_template if isinstance(chat_template, str) and chat_template.strip() else None
     if not tok_json_path.is_file() or not tok_cfg_path.is_file():
-        # Integrity fixtures may export a stub tokenizer that never writes a full tokenizer folder.
+        if template_hint:
+            raise FileNotFoundError(
+                "Chat serving contract needs tokenizer.json and tokenizer_config.json "
+                "when a chat template is being exported."
+            )
         return {"role": "base", "persisted": False}
 
     tok_cfg = _read_json(tok_cfg_path)
-    template = chat_template if isinstance(chat_template, str) and chat_template.strip() else None
+    template = template_hint
     if template is None:
         template = read_chat_template(root, tok_cfg)
     if not template:

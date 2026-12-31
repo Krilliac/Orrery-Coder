@@ -87,10 +87,63 @@ def _tiny_safetensors_bytes(tensors: dict[str, bytes]) -> tuple[bytes, int]:
 
 
 def _make_fake_tok(vocab_size: int = 64):
+    from orrery import formats
+
+    def save_pretrained(out):
+        root = Path(out)
+        added = [
+            {
+                "id": i,
+                "content": name,
+                "single_word": False,
+                "lstrip": False,
+                "rstrip": False,
+                "normalized": False,
+                "special": True,
+            }
+            for i, name in enumerate(formats.SPECIAL_TOKENS)
+        ]
+        tokenizer_json = {
+            "version": "1.0",
+            "truncation": None,
+            "padding": None,
+            "added_tokens": added,
+            "normalizer": None,
+            "pre_tokenizer": None,
+            "post_processor": None,
+            "decoder": None,
+            "model": {
+                "type": "BPE",
+                "dropout": None,
+                "unk_token": formats.UNK,
+                "continuing_subword_prefix": None,
+                "end_of_word_suffix": None,
+                "fuse_unk": False,
+                "byte_fallback": False,
+                "vocab": {name: i for i, name in enumerate(formats.SPECIAL_TOKENS)},
+                "merges": [],
+            },
+        }
+        (root / "tokenizer.json").write_text(json.dumps(tokenizer_json), encoding="utf-8")
+        (root / "tokenizer_config.json").write_text(
+            json.dumps(
+                {
+                    "tokenizer_class": "PreTrainedTokenizerFast",
+                    "bos_token": formats.BOS,
+                    "eos_token": formats.EOS,
+                    "pad_token": formats.PAD,
+                    "unk_token": formats.UNK,
+                    "chat_template": formats.CHAT_TEMPLATE_JINJA,
+                    "add_bos_token": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+
     return SimpleNamespace(
         backend_tokenizer=SimpleNamespace(to_str=lambda: json.dumps({"vocab_size": vocab_size})),
-        chat_template="v1",
-        save_pretrained=lambda out: (Path(out) / "tokenizer.json").write_text("{}", encoding="utf-8"),
+        chat_template=formats.CHAT_TEMPLATE_JINJA,
+        save_pretrained=save_pretrained,
     )
 
 

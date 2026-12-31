@@ -159,6 +159,92 @@ def test_native_export_persists_template_ids_and_stops(tmp_path, chat_source):
     assert native_chat.end_token_ids(served, loaded)[:2] == [formats.IM_END_ID, formats.EOS_ID]
 
 
+def _assert_chat_export_contract(directory: Path, expected_template: str) -> None:
+    jinja = (directory / "chat_template.jinja").read_bytes()
+    assert jinja == expected_template.encode("utf-8")
+    tok_cfg = json.loads((directory / "tokenizer_config.json").read_text(encoding="utf-8"))
+    assert tok_cfg["chat_template"].encode("utf-8") == jinja
+    assert (directory / "tokenizer.json").is_file()
+    gen = json.loads((directory / "generation_config.json").read_text(encoding="utf-8"))
+    assert gen["eos_token_id"] == [formats.IM_END_ID, formats.EOS_ID]
+    for marker_id in range(16, 22):
+        assert _special_flag(directory, marker_id) is False
+
+
+def test_export_paths_write_identical_template_and_serving_metadata(tmp_path, chat_source):
+    from orrery.train_lm import package_hf_release
+
+    source, tok = chat_source
+    model = OrreryForCausalLM.from_pretrained(source, local_files_only=True).float().eval()
+    expected = tok.chat_template
+
+    native = tmp_path / "native"
+    export_model(model, tok, native, {"step": 0})
+    _assert_chat_export_contract(native, expected)
+
+    release = tmp_path / "release"
+    package_hf_release(
+        model,
+        tok,
+        release,
+        {
+            "preset": "tiny",
+            "device": "cpu",
+            "tokens_seen": 1,
+            "steps_completed": 1,
+            "wall_seconds": 1.0,
+            "param_summary": {
+                "total_params": 1,
+                "core_vram_params": 1,
+                "effective_depth_layers": 2,
+                "engram_table_params": 0,
+            },
+            "optimizer": "adamw",
+            "peak_vram_allocated_mb": None,
+            "peak_vram_reserved_mb": None,
+            "gpu_optimizer_state_mb": 0.0,
+            "tokens_per_sec": 1.0,
+            "warm_tokens_per_sec": 1.0,
+            "unique_layers": 2,
+            "final_val": {"val_loss": 1.0, "val_ppl": 2.0},
+            "dataset": "fixture",
+            "dataset_config": "v4",
+            "dataset_revision": None,
+            "engram_mode": "off",
+        },
+        [],
+    )
+    _assert_chat_export_contract(release, expected)
+
+    # export_training_core and sparse_lowrank use the same save + persist sequence.
+    for name in ("training_core", "sparse"):
+        out = tmp_path / name
+        model.save_pretrained(out, safe_serialization=True)
+        tok.save_pretrained(out)
+        persist_chat_serving_contract(out, chat_template=tok.chat_template)
+        _assert_chat_export_contract(out, expected)
+        assert (out / "chat_template.jinja").read_bytes() == (native / "chat_template.jinja").read_bytes()
+
+    assert (release / "chat_template.jinja").read_bytes() == (native / "chat_template.jinja").read_bytes()
+
+    hf = tmp_path / "hf"
+    export_orrery_to_hf_qwen3(native, hf, role="chat", dtype="float32")
+    assert (hf / "chat_template.jinja").read_bytes() == (native / "chat_template.jinja").read_bytes()
+    hf_cfg = json.loads((hf / "tokenizer_config.json").read_text(encoding="utf-8"))
+    assert hf_cfg["chat_template"].encode("utf-8") == (hf / "chat_template.jinja").read_bytes()
+    hf_gen = json.loads((hf / "generation_config.json").read_text(encoding="utf-8"))
+    assert hf_gen["eos_token_id"] == [formats.IM_END_ID, formats.EOS_ID]
+
+
+def test_chat_export_fails_closed_without_tokenizer_metadata(tmp_path, chat_source):
+    source, tok = chat_source
+    stub = tmp_path / "stub"
+    stub.mkdir()
+    (stub / "tokenizer.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(FileNotFoundError, match="tokenizer_config.json"):
+        persist_chat_serving_contract(stub, chat_template=tok.chat_template)
+
+
 def test_native_and_hf_export_prompt_and_stop_parity(tmp_path, chat_source):
     source, tok = chat_source
     model = OrreryForCausalLM.from_pretrained(source, local_files_only=True).float().eval()
