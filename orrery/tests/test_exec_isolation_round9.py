@@ -108,11 +108,10 @@ def test_write_file_refuses_names_the_bundle_refuses(tmp_path, path):
         if os.name == "nt" and path == "a:b.txt":
             # Windows reads "a:" as a drive, so the sandbox's own drive check in resolve() refuses it before the name rule
             assert "absolute path not allowed" in out["error"], out
-        elif os.name == "nt" and path == "q?.txt":
-            # resolve() looks at the path before the name rule, and Windows itself refuses "?" in a name (ERROR_INVALID_NAME)
-            assert "WinError 123" in out["error"], out
         else:
-            assert "not allowed in the sandbox" in out["error"], out  # the name rule
+            # The name rule runs before Windows path resolution, so "?" and device names are refused here
+            # rather than by WinError 123 or a path-escape from abspath("con.txt").
+            assert "not allowed in the sandbox" in out["error"], out
         assert not any(p.name == Path(path).name for p in box.workdir.rglob("*"))
 
 
