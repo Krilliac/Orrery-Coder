@@ -320,6 +320,56 @@ def _rewrite_toolace_system(sys_text: str) -> str | None:
     return s
 
 
+def _openai_tool_from_toolace(item: Any) -> dict[str, Any] | None:
+    """Convert one ToolACE function object into the OpenAI format the v1 chat template serializes."""
+    if not isinstance(item, dict):
+        return None
+    if item.get("type") == "function" and isinstance(item.get("function"), dict):
+        fn = dict(item["function"])
+        if not isinstance(fn.get("name"), str) or not fn["name"].strip():
+            return None
+        return {"type": "function", "function": fn}
+    name = item.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return None
+    params = item.get("parameters") or item.get("arguments") or {"type": "object", "properties": {}}
+    if isinstance(params, dict) and params.get("type") == "dict":
+        params = {**params, "type": "object"}
+    fn: dict[str, Any] = {"name": name.strip(), "parameters": params}
+    if isinstance(item.get("description"), str):
+        fn["description"] = item["description"]
+    return {"type": "function", "function": fn}
+
+
+def extract_toolace_tools(sys_text: str) -> tuple[str, list[dict[str, Any]] | None]:
+    """Pull ToolACE's function list out of the system prompt and return ``(system_without_list, tools)``."""
+    marker = "Here is a list of functions in JSON format that you can invoke"
+    idx = sys_text.lower().find(marker.lower())
+    if idx < 0:
+        return sys_text, None
+    rest = sys_text[idx + len(marker) :]
+    start = rest.find("[")
+    if start < 0:
+        return sys_text, None
+    decoder = json.JSONDecoder()
+    try:
+        parsed, end = decoder.raw_decode(rest[start:])
+    except json.JSONDecodeError:
+        return sys_text, None
+    if not isinstance(parsed, list) or not parsed:
+        return sys_text, None
+    tools: list[dict[str, Any]] = []
+    for item in parsed:
+        converted = _openai_tool_from_toolace(item)
+        if converted is None:
+            return sys_text, None
+        tools.append(converted)
+    prefix = sys_text[:idx].rstrip()
+    suffix = rest[start + end :].strip()
+    cleaned = prefix if not suffix else (prefix + "\n" + suffix).strip()
+    return cleaned, tools
+
+
 def fetch_finemath(out_path: Path, cache_dir: Path, max_rows: int = 45000, max_shards: int = 2) -> dict[str, Any]:
     api = HfApi()
     repo_id = "HuggingFaceTB/finemath"
@@ -611,6 +661,7 @@ def fetch_toolace(out_path: Path, cache_dir: Path) -> dict[str, Any]:
                 sys_txt = _rewrite_toolace_system(str(item.get("system") or ""))
                 if sys_txt is None:
                     continue
+                sys_txt, ace_tools = extract_toolace_tools(sys_txt)
                 convs = item.get("conversations") or []
                 if not isinstance(convs, list) or len(convs) < 2:
                     continue
@@ -650,6 +701,8 @@ def fetch_toolace(out_path: Path, cache_dir: Path) -> dict[str, Any]:
                     continue
                 row = _chat_v1_row(turns, source="toolace_parallel_mcp", assistant_calls=calls_map)
                 if row is not None:
+                    if ace_tools:
+                        row["tools"] = ace_tools
                     fh.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
                     kept += 1
     finally:

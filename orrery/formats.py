@@ -90,6 +90,42 @@ TOOLS_FOOTER = (
     "</tool_call>"
 )
 
+
+def chat_template_tojson(value: Any) -> str:
+    """JSON text matching transformers ``apply_chat_template`` ``tojson`` (``ensure_ascii=False``, default separators)."""
+    return json.dumps(value, ensure_ascii=False)
+
+
+def render_tools_block(tools: Sequence[Any]) -> str:
+    """Canonical ``<tools>`` block exactly as ``CHAT_TEMPLATE_JINJA`` emits it for a non-empty tools list."""
+    if not tools:
+        return ""
+    return TOOLS_HEADER + "".join("\n" + chat_template_tojson(tool) for tool in tools) + TOOLS_FOOTER
+
+
+def render_v1_chat_template(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    tools: Sequence[Any] | None = None,
+    add_generation_prompt: bool = False,
+) -> str:
+    """Render ``messages`` with ``CHAT_TEMPLATE_JINJA`` the same way the eval / serving template does."""
+    import jinja2
+    from jinja2.sandbox import ImmutableSandboxedEnvironment
+
+    env = ImmutableSandboxedEnvironment(undefined=jinja2.Undefined)
+
+    def raise_exception(message: str) -> None:
+        raise jinja2.exceptions.TemplateError(message)
+
+    env.globals["raise_exception"] = raise_exception
+    env.filters["tojson"] = lambda x, **_kw: chat_template_tojson(x)
+    return env.from_string(CHAT_TEMPLATE_JINJA).render(
+        messages=list(messages),
+        tools=list(tools) if tools else None,
+        add_generation_prompt=add_generation_prompt,
+    )
+
 # Every line starts with a ``{%-`` / ``{{-`` tag so all layout whitespace is stripped identically by Jinja
 # (transformers, trim_blocks on or off) and llama.cpp's minja. Do not add comments or a BOS reference.
 # Supports optional ``message['reasoning_content']`` in assistant history turns (which llama.cpp's differential

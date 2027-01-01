@@ -24,6 +24,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import sys
 import time
 from pathlib import Path
@@ -36,7 +37,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from orrery import ast_mutator_v2, cpp_mutator  # noqa: E402
+from orrery import ast_mutator_v2, cpp_mutator, formats  # noqa: E402
 
 ID_IM_START = 4
 ID_IM_END = 5
@@ -55,7 +56,24 @@ def _seg(text: str = "", special_id: int | None = None, supervised: bool = False
     return out
 
 
-def _chat_v1(turns: list[tuple[Any, ...]], *, source: str) -> dict[str, Any]:
+def _split_system_tool_tags(text: str) -> list[dict[str, Any]]:
+    """Emit canonical footer ``<tool_call>`` / ``</tool_call>`` tags as special ids 16/17."""
+    if not text:
+        return []
+    out: list[dict[str, Any]] = []
+    for part in re.split(r"(</?tool_call>)", text):
+        if not part:
+            continue
+        if part == "<tool_call>":
+            out.append(_seg("", ID_TOOL_CALL, False))
+        elif part == "</tool_call>":
+            out.append(_seg("", ID_TOOL_CALL_END, False))
+        else:
+            out.append(_seg(part, None, False))
+    return out
+
+
+def _chat_v1(turns: list[tuple[Any, ...]], *, source: str, tools: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Emit canonical Orrery runtime format v1 segments (`formats.CHAT_TEMPLATE_JINJA`)."""
     segs: list[dict[str, Any]] = []
     idx = 0
@@ -64,10 +82,16 @@ def _chat_v1(turns: list[tuple[Any, ...]], *, source: str) -> dict[str, Any]:
         item = turns[idx]
         kind = item[0]
         if kind in ("system", "user"):
+            body = str(item[1])
             segs.extend([
                 _seg("", ID_IM_START, False),
                 _seg(f"{kind}\n", None, False),
-                _seg(str(item[1]), None, False),
+            ])
+            if kind == "system":
+                segs.extend(_split_system_tool_tags(body))
+            else:
+                segs.append(_seg(body, None, False))
+            segs.extend([
                 _seg("", ID_IM_END, False),
                 _seg("\n", None, False),
             ])
@@ -124,7 +148,10 @@ def _chat_v1(turns: list[tuple[Any, ...]], *, source: str) -> dict[str, Any]:
             segs.extend([_seg("", ID_IM_END, False), _seg("\n", None, False)])
         else:
             raise ValueError(f"Unsupported turn kind: {kind!r}")
-    return {"segments": segs, "meta": {"source": source}}
+    row: dict[str, Any] = {"segments": segs, "meta": {"source": source}}
+    if tools:
+        row["tools"] = tools
+    return row
 
 
 # ---------------------------------------------------------------------------
@@ -561,17 +588,15 @@ def generate_ast_mutated_repairs(
 # ---------------------------------------------------------------------------
 # 3. Parallel / MCP / Abstention / Stateful Policy Tools + Systems/CLI Triage
 # ---------------------------------------------------------------------------
-MCP_SYS = (
-    "You are Orrery 1B, a concise engineering assistant.\n\n"
-    "# Tools\n\nYou may call one or more functions to assist with the user query.\n"
-    "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
-    '{"type":"function","function":{"name":"read_file","description":"Read a file range","parameters":{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer"},"end_line":{"type":"integer"}},"required":["path"]}}}\n'
-    '{"type":"function","function":{"name":"grep_search","description":"Search text across a bounded root","parameters":{"type":"object","properties":{"root":{"type":"string"},"pattern":{"type":"string"}},"required":["root","pattern"]}}}\n'
-    '{"type":"function","function":{"name":"run_command","description":"Execute a shell command","parameters":{"type":"object","properties":{"shell":{"type":"string","enum":["powershell","bash"]},"cmd":{"type":"string"}},"required":["shell","cmd"]}}}\n'
-    '{"type":"function","function":{"name":"edit_file","description":"Replace an exact target snippet","parameters":{"type":"object","properties":{"path":{"type":"string"},"target":{"type":"string"},"replacement":{"type":"string"}},"required":["path","target","replacement"]}}}\n'
-    '{"type":"function","function":{"name":"mcp_query_metrics","description":"Query service telemetry","parameters":{"type":"object","properties":{"service":{"type":"string"},"window_min":{"type":"integer"},"fields":{"type":"array","items":{"type":"string"}}},"required":["service"]}}}\n'
-    "</tools>\n\nFor each function call, return a json object within <tool_call></tool_call> XML tags."
-)
+MCP_INSTRUCTION = "You are Orrery 1B, a concise engineering assistant."
+MCP_TOOLS: list[dict[str, Any]] = [
+    {"type": "function", "function": {"name": "read_file", "description": "Read a file range", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "start_line": {"type": "integer"}, "end_line": {"type": "integer"}}, "required": ["path"]}}},
+    {"type": "function", "function": {"name": "grep_search", "description": "Search text across a bounded root", "parameters": {"type": "object", "properties": {"root": {"type": "string"}, "pattern": {"type": "string"}}, "required": ["root", "pattern"]}}},
+    {"type": "function", "function": {"name": "run_command", "description": "Execute a shell command", "parameters": {"type": "object", "properties": {"shell": {"type": "string", "enum": ["powershell", "bash"]}, "cmd": {"type": "string"}}, "required": ["shell", "cmd"]}}},
+    {"type": "function", "function": {"name": "edit_file", "description": "Replace an exact target snippet", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "target": {"type": "string"}, "replacement": {"type": "string"}}, "required": ["path", "target", "replacement"]}}},
+    {"type": "function", "function": {"name": "mcp_query_metrics", "description": "Query service telemetry", "parameters": {"type": "object", "properties": {"service": {"type": "string"}, "window_min": {"type": "integer"}, "fields": {"type": "array", "items": {"type": "string"}}}, "required": ["service"]}}},
+]
+MCP_SYS = MCP_INSTRUCTION + "\n\n" + formats.render_tools_block(MCP_TOOLS)
 
 MODS = ["scheduler", "allocator", "parser", "tokenizer", "transport", "shader_cache", "manifest", "loader", "metrics", "worker", "router", "codec", "renderer", "physics", "vfs", "quantizer"]
 LANG_EXT = [("cpp", "hpp"), ("py", "py"), ("rs", "rs"), ("ts", "ts"), ("cs", "cs")]
@@ -627,7 +652,7 @@ def _gen_mcp_parallel_systems_row(rng: random.Random, idx: int) -> dict[str, Any
             f"Audited `{f1}` and `{f2}`: `{sym}` checks `{var_name} > 0` at `{f1}:42`, but does not enforce the upper bound `{var_name} <= 1024` documented in `{f2}:18`. "
             f"Add `{var_name} <= 1024` in `{f1}:42` and add a boundary test for `{var_name} == 1025`.",
         ))
-        return _chat_v1(turns, source="mcp_parallel_tool_call")
+        return _chat_v1(turns, source="mcp_parallel_tool_call", tools=MCP_TOOLS)
 
     elif kind == 1:
         # Nested MCP schema query + chained follow-up tool call
@@ -666,7 +691,7 @@ def _gen_mcp_parallel_systems_row(rng: random.Random, idx: int) -> dict[str, Any
                     )
                 ]
             ),
-        ], source="mcp_nested_conditional_chain")
+        ], source="mcp_nested_conditional_chain", tools=MCP_TOOLS)
 
     elif kind == 2:
         # BFCL-style irrelevant-tool / missing-required-param abstention
@@ -686,7 +711,7 @@ def _gen_mcp_parallel_systems_row(rng: random.Random, idx: int) -> dict[str, Any
                     "Provide an authorized integration/tool or perform that step manually.",
                     f"Checking declared tools: none supports `{req_action}`. Must abstain with zero tool calls.",
                 ),
-            ], source="bfcl_tool_abstention")
+            ], source="bfcl_tool_abstention", tools=MCP_TOOLS)
         else:
             return _chat_v1([
                 ("system", MCP_SYS),
@@ -696,7 +721,7 @@ def _gen_mcp_parallel_systems_row(rng: random.Random, idx: int) -> dict[str, Any
                     f"I need the target file path (and exact config key/line) before calling `edit_file` — or confirm if you want me to search `src/` for `{mod}` retry settings first.",
                     "Required argument `path` for `edit_file` is missing; do not invent a file path.",
                 ),
-            ], source="bfcl_missing_required_arg")
+            ], source="bfcl_missing_required_arg", tools=MCP_TOOLS)
 
     elif kind == 3:
         # Multi-turn stateful policy adherence (tau2-style)

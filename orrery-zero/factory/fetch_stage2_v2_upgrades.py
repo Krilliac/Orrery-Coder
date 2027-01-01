@@ -31,6 +31,86 @@ os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
 os.environ["HIP_VISIBLE_DEVICES"] = "-1"
 os.environ["HF_HUB_DISABLE_XET"] = "1"
 
+# SWE-agent / SWE-smith tool-split schemas (bash, submit, str_replace_editor). Saved on each window so
+# a later pack can render the canonical eval ``<tools>`` block.
+SWE_SMITH_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "description": (
+                "Execute a bash command in the terminal. Can be empty to view additional logs when previous "
+                "exit code is `-1`. Can be `ctrl+c` to interrupt the currently running process."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "The bash command to execute. Can be empty to view additional logs when previous exit code is `-1`. Can be `ctrl+c` to interrupt the currently running process.",
+                    }
+                },
+                "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "submit",
+            "description": "Finish the interaction when the task is complete OR if the assistant cannot proceed further with the task.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "str_replace_editor",
+            "description": (
+                "Custom editing tool for viewing, creating and editing files. State is persistent across command "
+                "calls and discussions with the user."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "The commands to run. Allowed options are: `view`, `create`, `str_replace`, `insert`, `undo_edit`.",
+                        "enum": ["view", "create", "str_replace", "insert", "undo_edit"],
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Absolute path to file or directory, e.g. `/repo/file.py` or `/repo`.",
+                    },
+                    "file_text": {
+                        "type": "string",
+                        "description": "Required parameter of `create` command, with the content of the file to be created.",
+                    },
+                    "old_str": {
+                        "type": "string",
+                        "description": "Required parameter of `str_replace` command containing the string in `path` to replace.",
+                    },
+                    "new_str": {
+                        "type": "string",
+                        "description": "Optional parameter of `str_replace` command containing the new string (if not given, no string will be added). Required parameter of `insert` command containing the string to insert.",
+                    },
+                    "insert_line": {
+                        "type": "integer",
+                        "description": "Required parameter of `insert` command. The `new_str` will be inserted AFTER the line `insert_line` of `path`.",
+                    },
+                    "view_range": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": "Optional parameter of `view` command when `path` points to a file. If none is given, the full file is shown. If provided, the file will be shown in the indicated line number range, e.g. [11, 12] will show lines 11 and 12.",
+                    },
+                },
+                "required": ["command", "path"],
+            },
+        },
+    },
+]
+
+
 # Fixed tok32k_ml_v2 special token IDs (Orrery runtime format v1: text role headers, tool responses in user turn)
 ID_IM_START = 4
 ID_IM_END = 5
@@ -244,7 +324,7 @@ def window_swe_trajectory(raw_msgs: Any, *, max_window_chars: int = 12_500) -> l
     cur_has_sup = False
     for segs, is_asst, clen in body:
         if cur_has_sup and (cur_chars + clen > max_window_chars):
-            rows.append({"segments": cur_segs})
+            rows.append({"segments": cur_segs, "tools": SWE_SMITH_TOOLS})
             cur_segs = list(header_segs)
             cur_chars = header_chars
             cur_has_sup = False
@@ -253,7 +333,7 @@ def window_swe_trajectory(raw_msgs: Any, *, max_window_chars: int = 12_500) -> l
         if is_asst:
             cur_has_sup = True
     if cur_has_sup:
-        rows.append({"segments": cur_segs})
+        rows.append({"segments": cur_segs, "tools": SWE_SMITH_TOOLS})
     return rows
 
 

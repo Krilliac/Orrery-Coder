@@ -31,6 +31,7 @@ import os
 import re
 import shutil
 import sys
+import warnings
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -50,6 +51,7 @@ for _p in (str(REPO_ROOT), str(HERE)):
 import build_ast_spans  # noqa: E402
 import build_midtrain_shards  # noqa: E402
 from build_midtrain_shards import Segment  # noqa: E402
+from orrery import formats  # noqa: E402
 
 # Fixed tok32k_ml_v2 special token IDs (never change without matching tokenizer.json).
 # Orrery runtime format v1 (`orrery/formats.py`): ChatML with text role headers
@@ -82,6 +84,8 @@ _VALID_CHAT_ROLES: frozenset[str] = frozenset({"system", "user", "assistant", "t
 _FAMILY_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _LEADING_THINK_RE = re.compile(r"^\s*<think>(.*?)</think>(\s*)", re.DOTALL)
 _TOOL_CALL_BLOCK_RE = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)
+_TOOL_CALL_TAG_RE = re.compile(r"(</?tool_call>)")
+MISSING_TOOL_SCHEMA_STATS: dict[str, int] = {"warned": 0, "rejected": 0}
 
 DEFAULT_WEIGHTS: dict[str, float] = {
     "pretrain_v4_fim": 0.50,
@@ -541,11 +545,168 @@ def normalize_segments_to_chatml_v1(segs: Sequence[Segment]) -> list[Segment]:
     return out
 
 
-def row_to_segments(row: Mapping[str, Any]) -> list[Segment]:
+def parse_row_tools(row: Mapping[str, Any]) -> list[Any] | None:
+    """Return the row's tools list, or ``None`` when the key is absent.
+
+    ``tools`` may be a list or a JSON string of a list. Any other present value raises ``ValueError``.
+    """
+    if "tools" not in row:
+        return None
+    tools = row["tools"]
+    if isinstance(tools, str):
+        try:
+            tools = json.loads(tools)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Row 'tools' JSON string is invalid: {exc}") from exc
+    if not isinstance(tools, list):
+        raise ValueError("Row 'tools' must be a list or a JSON string of a list")
+    for i, tool in enumerate(tools):
+        if not isinstance(tool, Mapping):
+            raise ValueError(f"Row 'tools'[{i}] must be an object")
+    return tools
+
+
+def _split_unsupervised_tool_call_tags(text: str) -> list[Segment]:
+    """Emit footer / instruction ``<tool_call>`` tags as special ids 16/17; surrounding text stays literal."""
+    if not text:
+        return []
+    out: list[Segment] = []
+    for part in _TOOL_CALL_TAG_RE.split(text):
+        if not part:
+            continue
+        if part == formats.TOOL_CALL_OPEN:
+            out.append(Segment("", ID_TOOL_CALL, supervised=False))
+        elif part == formats.TOOL_CALL_CLOSE:
+            out.append(Segment("", ID_TOOL_CALL_END, supervised=False))
+        else:
+            out.append(Segment(part, None, supervised=False))
+    return out
+
+
+def _system_body_from_template(messages: Sequence[Mapping[str, str]], tools: Sequence[Any]) -> str:
+    """System-turn body as the eval chat template renders it with ``tools=``."""
+    rendered = formats.render_v1_chat_template(messages, tools=tools, add_generation_prompt=False)
+    start = formats.IM_START + "system\n"
+    if not rendered.startswith(start):
+        raise ValueError("chat template did not emit a system turn for declared tools")
+    end = rendered.find(formats.IM_END, len(start))
+    if end < 0:
+        raise ValueError("chat template system turn is missing <|im_end|>")
+    return rendered[len(start) : end]
+
+
+def _joined_segment_text(segs: Sequence[Segment]) -> str:
+    parts: list[str] = []
+    for s in segs:
+        if s.special_id == ID_TOOL_CALL:
+            parts.append(formats.TOOL_CALL_OPEN)
+        elif s.special_id == ID_TOOL_CALL_END:
+            parts.append(formats.TOOL_CALL_CLOSE)
+        elif s.special_id is None and s.text:
+            parts.append(s.text)
+    return "".join(parts)
+
+
+def _inject_tools_into_messages(messages: list[dict[str, str]], tools: Sequence[Any]) -> list[dict[str, str]]:
+    """Append or prepend the canonical tools block so the packed system turn matches the eval template."""
+    if not tools:
+        return messages
+    block = formats.render_tools_block(tools)
+    out = [dict(m) for m in messages]
+    if out and out[0]["role"] == "system":
+        content = out[0]["content"]
+        if block in content:
+            return out
+        if "<tools>" in content or "</tools>" in content:
+            raise ValueError("Row system turn contains a conflicting <tools> block")
+        out[0]["content"] = _system_body_from_template(out, tools)
+        return out
+    body = _system_body_from_template(out, tools)
+    return [{"role": "system", "content": body}, *out]
+
+
+def _first_system_span(segs: Sequence[Segment]) -> tuple[int, int] | None:
+    """Return ``(start, end)`` of the first system turn, covering header through the trailing newline."""
+    i = 0
+    n = len(segs)
+    while i < n:
+        if segs[i].special_id == ID_IM_START and i + 1 < n and segs[i + 1].text.startswith("system"):
+            j = i + 2
+            while j < n and segs[j].special_id != ID_IM_END:
+                j += 1
+            if j < n:
+                end = j + 1
+                if end < n and segs[end].special_id is None and segs[end].text == "\n":
+                    end += 1
+                return i, end
+        i += 1
+    return None
+
+
+def _system_turn_segments(body: str) -> list[Segment]:
+    return [
+        Segment("", ID_IM_START, supervised=False),
+        Segment("system\n", None, supervised=False),
+        *_split_unsupervised_tool_call_tags(body),
+        Segment("", ID_IM_END, supervised=False),
+        Segment("\n", None, supervised=False),
+    ]
+
+
+def _inject_tools_into_segments(segs: list[Segment], tools: Sequence[Any]) -> list[Segment]:
+    if not tools:
+        return segs
+    block = formats.render_tools_block(tools)
+    span = _first_system_span(segs)
+    if span is not None:
+        start, end = span
+        content_segs = segs[start + 2 : end]
+        # Drop the closing <|im_end|> and optional trailing newline from the content slice.
+        trimmed: list[Segment] = []
+        for s in content_segs:
+            if s.special_id == ID_IM_END:
+                break
+            trimmed.append(s)
+        content = _joined_segment_text(trimmed)
+        if block in content:
+            return segs
+        if "<tools>" in content or "</tools>" in content:
+            raise ValueError("Row system turn contains a conflicting <tools> block")
+        body = _system_body_from_template([{"role": "system", "content": content}], tools)
+        return [*segs[:start], *_system_turn_segments(body), *segs[end:]]
+    body = _system_body_from_template([], tools)
+    return [*_system_turn_segments(body), *segs]
+
+
+def _row_has_supervised_tool_call(segs: Sequence[Segment]) -> bool:
+    return any(s.supervised and s.special_id == ID_TOOL_CALL for s in segs)
+
+
+def _note_missing_tool_schemas(segs: Sequence[Segment], tools: Sequence[Any] | None, *, reject: bool) -> None:
+    if tools:
+        return
+    if not _row_has_supervised_tool_call(segs):
+        return
+    if reject:
+        MISSING_TOOL_SCHEMA_STATS["rejected"] += 1
+        raise ValueError("Row has a supervised <tool_call> but no tool schemas")
+    MISSING_TOOL_SCHEMA_STATS["warned"] += 1
+    warnings.warn(
+        "Row has a supervised <tool_call> but no tool schemas; packing without a canonical <tools> block",
+        stacklevel=3,
+    )
+
+
+def row_to_segments(
+    row: Mapping[str, Any],
+    *,
+    reject_missing_tool_schemas: bool = False,
+) -> list[Segment]:
     """Convert an instruct / chat / tool-dialogue JSONL row into canonical Orrery v1 ``Segment`` items."""
     meta = row.get("meta")
     if isinstance(meta, Mapping) and meta.get("source") == "compiled_pairs" and meta.get("split") != "train":
         raise ValueError(f"compiled_pairs document with meta.split={meta.get('split')!r} refused (only 'train' may be sharded)")
+    tools = parse_row_tools(row)
     if "segments" in row and isinstance(row["segments"], list):
         segs_raw = [
             Segment(str(s.get("text", "")), s.get("special_id"), bool(s.get("supervised", True)))
@@ -555,8 +716,11 @@ def row_to_segments(row: Mapping[str, Any]) -> list[Segment]:
         if not segs_raw:
             raise ValueError("Row 'segments' list is empty")
         segs_v1 = normalize_segments_to_chatml_v1(segs_raw)
+        if tools:
+            segs_v1 = _inject_tools_into_segments(segs_v1, tools)
         if not any(s.supervised and (bool(s.text) or s.special_id is not None) for s in segs_v1):
             raise ValueError("Row 'segments' has no non-empty supervised segment")
+        _note_missing_tool_schemas(segs_v1, tools, reject=reject_missing_tool_schemas)
         return segs_v1
 
     messages: list[dict[str, str]] = []
@@ -581,6 +745,9 @@ def row_to_segments(row: Mapping[str, Any]) -> list[Segment]:
 
     if not messages:
         raise ValueError("Row produced no chat/instruct messages")
+
+    if tools:
+        messages = _inject_tools_into_messages(messages, tools)
 
     segs: list[Segment] = []
     has_supervised = False
@@ -617,13 +784,17 @@ def row_to_segments(row: Mapping[str, Any]) -> list[Segment]:
             segs.append(Segment("", ID_IM_END, supervised=True))
         else:
             segs.append(Segment(f"{role}\n", None, supervised=False))
-            segs.append(Segment(content, None, supervised=False))
+            if tools and role == "system":
+                segs.extend(_split_unsupervised_tool_call_tags(content))
+            else:
+                segs.append(Segment(content, None, supervised=False))
             segs.append(Segment("", ID_IM_END, supervised=False))
         segs.append(Segment("\n", None, supervised=False))
         idx += 1
 
     if not has_supervised:
         raise ValueError("Row has no non-empty assistant turn to supervise")
+    _note_missing_tool_schemas(segs, tools, reject=reject_missing_tool_schemas)
     return segs
 
 
@@ -633,11 +804,12 @@ def _read_and_filter_jsonl(
     *,
     val_mod: int = 50,
     max_rows: int | None = None,
+    reject_missing_tool_schemas: bool = False,
 ) -> tuple[list[list[Segment]], list[list[Segment]], dict[str, int]]:
     """Read JSONL rows, drop any eval-contaminated rows, and split deterministically into train/val segment lists."""
     train_docs: list[list[Segment]] = []
     val_docs: list[list[Segment]] = []
-    stats = {"seen": 0, "kept": 0, "dropped_contaminated": 0, "dropped_invalid": 0}
+    stats = {"seen": 0, "kept": 0, "dropped_contaminated": 0, "dropped_invalid": 0, "missing_tool_schemas": 0}
     reached_limit = False
     for p in paths:
         if reached_limit:
@@ -655,7 +827,10 @@ def _read_and_filter_jsonl(
                     if not isinstance(row, Mapping):
                         stats["dropped_invalid"] += 1
                         continue
-                    segs = row_to_segments(row)
+                    before_missing = MISSING_TOOL_SCHEMA_STATS["warned"] + MISSING_TOOL_SCHEMA_STATS["rejected"]
+                    segs = row_to_segments(row, reject_missing_tool_schemas=reject_missing_tool_schemas)
+                    if MISSING_TOOL_SCHEMA_STATS["warned"] + MISSING_TOOL_SCHEMA_STATS["rejected"] > before_missing:
+                        stats["missing_tool_schemas"] += 1
                 except (json.JSONDecodeError, ValueError):
                     stats["dropped_invalid"] += 1
                     continue
@@ -691,6 +866,7 @@ def _build_streaming_midtrain_family(
     doc_start_id: int = build_midtrain_shards.DEFAULT_DOC_START_ID,
     eos_id: int = build_midtrain_shards.DEFAULT_EOS_ID,
     progress_label: str = "",
+    reject_missing_tool_schemas: bool = False,
 ) -> tuple[dict[str, Any], dict[str, int]]:
     """Stream-filter and shard JSONL rows into ``midtrain-structured`` + ``.lossmask.bin`` with bounded RAM (~200 MB)."""
     out = Path(out_dir)
@@ -700,7 +876,7 @@ def _build_streaming_midtrain_family(
         raise ValueError("shard_tokens must be >= 1")
     out.mkdir(parents=True, exist_ok=True)
 
-    stats = {"seen": 0, "kept": 0, "dropped_contaminated": 0, "dropped_invalid": 0}
+    stats = {"seen": 0, "kept": 0, "dropped_contaminated": 0, "dropped_invalid": 0, "missing_tool_schemas": 0}
     train_buf: list[tuple[np.ndarray, np.ndarray]] = []
     train_buf_tokens = 0
     val_buf: list[tuple[np.ndarray, np.ndarray]] = []
@@ -774,7 +950,10 @@ def _build_streaming_midtrain_family(
                     if not isinstance(row, Mapping):
                         stats["dropped_invalid"] += 1
                         continue
-                    segs = row_to_segments(row)
+                    before_missing = MISSING_TOOL_SCHEMA_STATS["warned"] + MISSING_TOOL_SCHEMA_STATS["rejected"]
+                    segs = row_to_segments(row, reject_missing_tool_schemas=reject_missing_tool_schemas)
+                    if MISSING_TOOL_SCHEMA_STATS["warned"] + MISSING_TOOL_SCHEMA_STATS["rejected"] > before_missing:
+                        stats["missing_tool_schemas"] += 1
                 except (json.JSONDecodeError, ValueError):
                     stats["dropped_invalid"] += 1
                     continue
@@ -1042,6 +1221,7 @@ def prepare_stage2_bundle(
     shard_tokens: int = 25_000_000,
     dry_run: bool = True,
     encode_override: tuple[Callable[[Sequence[str]], list[list[int]]], str, int] | None = None,
+    reject_missing_tool_schemas: bool = False,
 ) -> dict[str, Any]:
     """Plan (``dry_run=True``) or materialize (``dry_run=False``) the full multi-family Stage 2 annealing bundle."""
     from orrery.data_pipeline import load_manifest, manifest_train_shards
@@ -1195,6 +1375,7 @@ def prepare_stage2_bundle(
         vocab_size=vocab_size,
         shard_tokens=shard_tokens,
         progress_label="opencode_instruct",
+        reject_missing_tool_schemas=reject_missing_tool_schemas,
     )
 
     # 3. Tool/Chat/Test family (streaming midtrain-structured + lossmask, bounded RAM)
@@ -1208,6 +1389,7 @@ def prepare_stage2_bundle(
         vocab_size=vocab_size,
         shard_tokens=shard_tokens,
         progress_label="tool_chat_test",
+        reject_missing_tool_schemas=reject_missing_tool_schemas,
     )
 
     # 3b. Extra structured annealing families (e.g. repo_4k_fim, math_prose_anneal)
@@ -1223,6 +1405,7 @@ def prepare_stage2_bundle(
             vocab_size=vocab_size,
             shard_tokens=shard_tokens,
             progress_label=fn,
+            reject_missing_tool_schemas=reject_missing_tool_schemas,
         )
         extra_results[fn] = (em, es)
 
@@ -1331,6 +1514,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--max-pretrain-shards", type=int, default=None)
     ap.add_argument("--shard-tokens", type=int, default=25_000_000)
     ap.add_argument("--execute", action="store_true", help="Materialize shards & proof (dry-run by default)")
+    ap.add_argument(
+        "--reject-missing-tool-schemas",
+        action="store_true",
+        help="Drop rows that supervise a <tool_call> but declare no tools list (default: warn and count)",
+    )
     args = ap.parse_args(list(argv) if argv is not None else None)
 
     weights: dict[str, float] = {}
@@ -1368,6 +1556,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_pretrain_shards=args.max_pretrain_shards,
         shard_tokens=args.shard_tokens,
         dry_run=not args.execute,
+        reject_missing_tool_schemas=args.reject_missing_tool_schemas,
     )
     print(json.dumps(res, indent=2))
     return 0

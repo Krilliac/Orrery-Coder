@@ -1080,3 +1080,190 @@ def test_audit_pretrain_decontam_catches_leak_and_writes_clean_proof(tmp_path):
     assert res2["dropped_contaminated_docs"] == 0
     assert res2["blocked_hits"] == 0
 
+
+# --------------------------------------------------------------------------- 6. Canonical <tools> block packing seam
+
+_PACK_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a file",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "Write a file",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                "required": ["path", "content"],
+            },
+        },
+    },
+]
+_PACK_CALL = '<tool_call>\n{"name": "read_file", "arguments": {"path": "a.py"}}\n</tool_call>'
+
+
+def _decode_packed(tok, toks) -> str:
+    return tok.decode([int(t) for t in toks[1:-1]], skip_special_tokens=False)
+
+
+def _pack_row(prep, tok, row):
+    from orrery.document_prompts import encode_literal_batch
+
+    if str(FACTORY_DIR) not in sys.path:
+        sys.path.insert(0, str(FACTORY_DIR))
+    import build_midtrain_shards
+
+    segs = prep.row_to_segments(row)
+    toks, mask = build_midtrain_shards.encode_documents(
+        [segs], lambda texts: encode_literal_batch(tok, texts), vocab_size=len(tok)
+    )[0]
+    return segs, toks, mask
+
+
+def test_row_to_segments_injects_canonical_tools_block_matching_eval_template(tmp_path):
+    from orrery import formats
+
+    prep = _load_mod("prepare_stage2_annealing_tools", FACTORY_DIR / "prepare_stage2_annealing.py")
+    tok, _ = _make_bytelevel_tok(tmp_path / "tok")
+    tok.chat_template = formats.CHAT_TEMPLATE_JINJA
+
+    def _assert_packed(row, messages):
+        segs, toks, mask = _pack_row(prep, tok, row)
+        decoded = _decode_packed(tok, toks)
+        expected = tok.apply_chat_template(messages, tools=_PACK_TOOLS, tokenize=False, add_generation_prompt=False)
+        assert decoded == expected
+        assert decoded.count("<tools>\n") == 1
+        # Prefix through the user turn is unsupervised; the assistant call is supervised.
+        asst = decoded.index("<|im_start|>assistant\n")
+        prefix_ids = tok.encode(decoded[:asst], add_special_tokens=False)
+        # Packed doc is [doc_start] + body + [eos]; mask aligns with tokens.
+        body_toks = [int(t) for t in toks[1:-1]]
+        body_mask = [int(m) for m in mask[1:-1]]
+        assert body_toks[: len(prefix_ids)] == prefix_ids
+        assert body_mask[: len(prefix_ids)] == [0] * len(prefix_ids)
+        assert any(body_mask[len(prefix_ids) :])
+        assert 16 in body_toks and 17 in body_toks
+        # Footer placeholder tags in the system turn are special ids, unsupervised.
+        sys_end = body_toks.index(5)
+        assert body_toks[:sys_end].count(16) == 2 and body_toks[:sys_end].count(17) == 2
+        assert all(m == 0 for t, m in zip(body_toks[:sys_end], body_mask[:sys_end]) if t in (16, 17))
+        # Assistant call tags are supervised.
+        asst_ids = body_toks[len(prefix_ids) :]
+        asst_mask = body_mask[len(prefix_ids) :]
+        assert 16 in asst_ids and 17 in asst_ids
+        assert all(m == 1 for t, m in zip(asst_ids, asst_mask) if t in (16, 17))
+        assert all(not s.supervised for s in segs if s.special_id in (16, 17) and segs.index(s) < next(i for i, x in enumerate(segs) if x.text == "assistant\n"))
+
+    with_system = {
+        "messages": [
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "Read a.py"},
+        ],
+        "response": _PACK_CALL,
+        "tools": _PACK_TOOLS,
+    }
+    _assert_packed(
+        with_system,
+        [
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "Read a.py"},
+            {"role": "assistant", "content": _PACK_CALL},
+        ],
+    )
+    no_system = {
+        "messages": [{"role": "user", "content": "Read a.py"}],
+        "response": _PACK_CALL,
+        "tools": json.dumps(_PACK_TOOLS),
+    }
+    _assert_packed(
+        no_system,
+        [
+            {"role": "user", "content": "Read a.py"},
+            {"role": "assistant", "content": _PACK_CALL},
+        ],
+    )
+
+    with pytest.raises(ValueError, match="tools"):
+        prep.row_to_segments({"messages": [{"role": "user", "content": "u"}], "response": "a", "tools": {"bad": True}})
+    with pytest.raises(ValueError, match="conflicting"):
+        prep.row_to_segments(
+            {
+                "messages": [
+                    {"role": "system", "content": "Be brief.\n<tools>\n{}\n</tools>"},
+                    {"role": "user", "content": "u"},
+                ],
+                "response": "a",
+                "tools": _PACK_TOOLS,
+            }
+        )
+
+
+def test_row_without_tools_and_prebuilt_segments_pack_identically(tmp_path):
+    prep = _load_mod("prepare_stage2_annealing_plain", FACTORY_DIR / "prepare_stage2_annealing.py")
+    tok, _ = _make_bytelevel_tok(tmp_path / "tok")
+
+    plain = {
+        "messages": [
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "Hi"},
+        ],
+        "response": "Hello.",
+    }
+    segs, toks, mask = _pack_row(prep, tok, plain)
+    assert [(s.text, s.special_id, s.supervised) for s in segs] == [
+        ("", 4, False),
+        ("system\n", None, False),
+        ("You are helpful.", None, False),
+        ("", 5, False),
+        ("\n", None, False),
+        ("", 4, False),
+        ("user\n", None, False),
+        ("Hi", None, False),
+        ("", 5, False),
+        ("\n", None, False),
+        ("", 4, False),
+        ("assistant\n", None, False),
+        ("Hello.", None, True),
+        ("", 5, True),
+        ("\n", None, False),
+    ]
+    plain_bytes = toks.tobytes() + mask.tobytes()
+
+    prebuilt = {
+        "segments": [
+            {"text": "", "special_id": 4, "supervised": False},
+            {"text": "user\n", "supervised": False},
+            {"text": "Hi", "supervised": False},
+            {"text": "", "special_id": 5, "supervised": False},
+            {"text": "\n", "supervised": False},
+            {"text": "", "special_id": 4, "supervised": False},
+            {"text": "assistant\n", "supervised": False},
+            {"text": "Hello.", "supervised": True},
+            {"text": "", "special_id": 5, "supervised": True},
+            {"text": "\n", "supervised": False},
+        ]
+    }
+    segs2, toks2, mask2 = _pack_row(prep, tok, prebuilt)
+    assert [(s.text, s.special_id, s.supervised) for s in segs2] == [
+        ("", 4, False),
+        ("user\n", None, False),
+        ("Hi", None, False),
+        ("", 5, False),
+        ("\n", None, False),
+        ("", 4, False),
+        ("assistant\n", None, False),
+        ("Hello.", None, True),
+        ("", 5, True),
+        ("\n", None, False),
+    ]
+    # Re-pack is byte-identical to a second encode of the same segments.
+    _, toks3, mask3 = _pack_row(prep, tok, prebuilt)
+    assert toks2.tobytes() + mask2.tobytes() == toks3.tobytes() + mask3.tobytes()
+    assert plain_bytes  # packed payload is non-empty
+
