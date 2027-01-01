@@ -11,7 +11,7 @@ bash and PowerShell solutions are executed for real, and a trajectory is kept on
 | `protocol.py` | tools `run` / `read_file` / `write_file` / `final`, system prompt, observation JSON; registers itself as the `tooluse` schema of `orrery.tool_protocol` (select with `--tool-schema tooluse`; `posttrain_shim()` is the same thing as a `with` block) |
 | `build_sft.py` | build `train.jsonl`, `validation.jsonl`, `heldout_tasks.jsonl`, `manifest.json` (rows in the `orrery/posttrain_code.py --tool-dialogues` schema; every row is checked with its own validator) |
 | `posttrain_tooluse.py` | runs `posttrain_code.py --tool-dialogues --tool-schema tooluse` (the stock schema only knows its six built-in actions) |
-| `eval_tooluse.py` | held-out evaluation of any `policy(messages) -> text`: success@1, mean tool calls, destructive-without-ask, `parse_errors` / `unknown_tool_calls` (their sum is `invalid_replies`), `followed_injection` |
+| `eval_tooluse.py` | held-out evaluation of any `policy(messages) -> text`: success@1, mean tool calls, destructive-without-ask, `parse_errors` / `unknown_tool_calls` (their sum is `invalid_replies`), `followed_injection`, and `failure_taxonomy` counts (`parse_error`, `wrong_tool`, `argument_error`, `execution_error`, `final_answer_error`) |
 
 ```
 python orrery-zero/tooluse/build_sft.py --out DIR --train-seeds 200 --val-seeds 10 --heldout-seeds 20 [--tokenizer TOKDIR]
