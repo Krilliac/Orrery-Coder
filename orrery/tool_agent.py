@@ -13,6 +13,7 @@ import time
 from orrery import formats
 from orrery.coder_references import ReferenceLibrary
 from orrery.tool_calibration import confidence_report, load_calibrator, model_identity, score_results
+from orrery.tool_eval_taxonomy import classify_tool_episode, format_taxonomy_markdown, tally_failure_categories
 from orrery.tool_protocol import ACTIONS, CONFIDENCE, TOOL_SYSTEM, observation_content, parse_action, wire
 from orrery.workspace_tools import WorkspaceTools
 
@@ -181,11 +182,15 @@ def main():
                 ep=run_episode(actor,task.prompt,tools,ReferenceLibrary.for_workspace(root,files),args.max_actions,
                                **({"recover_literal_edits":True} if args.recover_literal_edits else {}))
                 grade=bench.grade(task,root,judge,events=ep["events"],completion=ep["completion"])
+                grade["failure_category"]=classify_tool_episode(
+                    passed=bool(grade["passed"]),events=ep["events"],allowed_tools=ACTIONS,
+                    stop=ep["stop"],completion=ep["completion"])
                 reward=reward_for(ep,grade)
                 forecast=confidence_report(grade.get("confidence"),calibrator)
                 reports.append(dict(id=task.id,grade=grade,reward=reward,stop=ep["stop"],confidence_calibration=forecast,
                                     harness_mode=harness_mode,assistance_used=bool(ep.get("assistance_used")),
-                                    raw_model_success=bool(grade["passed"] and not ep.get("assistance_used"))))
+                                    raw_model_success=bool(grade["passed"] and not ep.get("assistance_used")),
+                                    failure_category=grade["failure_category"]))
                 # Holdout traces are permanently labelled ineligible for training.
                 trace=dict(split="evaluation_only",eligible_for_training=False,actor_kind="local-model",
                            model_identity=identity,harness_mode=harness_mode,episode=ep,grade=grade,reward=reward,confidence_calibration=forecast)
@@ -205,7 +210,14 @@ def main():
              "verified_passed_including_assistance":sum(r["grade"]["passed"] for r in reports),"confidence_coverage":len(scores),
              "brier":sum(scores)/len(scores) if scores else None,"confidence_bands":reliability,"results":reports,
              "confidence_audit":score_results(reports,calibrator)}
+    passed=summary["passed"]
+    total=summary["tasks"]
+    summary["pass_rate"]=(passed/total) if total else None
+    summary["failure_taxonomy"]=tally_failure_categories(r.get("failure_category") for r in reports)
     (out/"summary.json").write_text(json.dumps(summary,indent=2,ensure_ascii=False)+"\n",encoding="utf8")
+    (out/"summary.md").write_text(format_taxonomy_markdown(
+        "Tool-bench evaluation",passed=passed,total=total,pass_rate=summary["pass_rate"],
+        counts=summary["failure_taxonomy"]),encoding="utf8")
     print(json.dumps({k:v for k,v in summary.items() if k!="results"}))
 
 

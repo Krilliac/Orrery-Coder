@@ -14,6 +14,9 @@ from pathlib import Path
 import tempfile
 from typing import Any
 
+from orrery.tool_eval_taxonomy import classify_tool_episode
+from orrery.tool_protocol import ACTIONS
+
 
 @dataclass(frozen=True)
 class ToolTask:
@@ -252,7 +255,10 @@ def grade(task: ToolTask, root: Path, judge, *, events=(), completion=None) -> d
             required_evidence.add('ci/jobs.json')
     evidence_ok = required_evidence <= read_paths
     passed = bool(file_ok and completion_ok and evidence_ok)
-    return {"id": task.id, "passed": passed, "file_state_passed": bool(file_ok),
+    failure_category = classify_tool_episode(
+        passed=passed, events=events, allowed_tools=ACTIONS, completion=completion,
+    )
+    return {"id": task.id, "passed": passed, "failure_category": failure_category, "file_state_passed": bool(file_ok),
             "immutable_files_preserved": unchanged, "hidden_status": hidden['status'],
             "completion_passed": bool(completion_ok), "tool_outcomes": counts,
             "evidence_passed": evidence_ok,

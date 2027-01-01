@@ -164,8 +164,10 @@ completion JSONL, `generation.json` with model/prompt hashes and decoding
 settings, and suite-specific scoring output. Required pinned WASI and
 multilanguage judge assets must already exist locally.
 
-The tool runner writes per-task traces and `summary.json`, including objective
-passes, confidence coverage, Brier score, and confidence bands. Its independently
+The tool runner writes per-task traces, `summary.json`, and `summary.md`, including objective
+passes, pass rate, confidence coverage, Brier score, confidence bands, and per-category
+`failure_taxonomy` counts (`parse_error`, `wrong_tool`, `argument_error`, `execution_error`,
+`final_answer_error`). Its independently
 graded outcome reward is +1 for success and -1 for failure. A final confidence
 label maps to low=0.25, medium=0.60, high=0.90; Brier is `(confidence - success)^2`
 and confidence-adjusted reward is outcome minus Brier. Lower Brier is better.
