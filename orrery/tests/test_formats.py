@@ -150,6 +150,10 @@ def test_system_and_tools(tok):
         "<|im_start|>system\n" + TOOLS_BLOCK + "<|im_end|>\n<|im_start|>user\nweather?<|im_end|>\n"
     )
     assert formats.TOOLS_HEADER in TOOLS_BLOCK and TOOLS_BLOCK.endswith(formats.TOOLS_FOOTER)
+    assert formats.render_tools_block([TOOL]) == TOOLS_BLOCK
+    assert formats.render_v1_chat_template(messages, tools=[TOOL], add_generation_prompt=True) == render(
+        tok, messages, tools=[TOOL], add_generation_prompt=True
+    )
 
 
 def test_assistant_tool_calls_and_tool_responses(tok):

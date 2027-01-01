@@ -18,7 +18,7 @@ import tempfile
 from typing import Any
 
 from orrery.workspace_tools import WorkspaceTools
-from orrery.tool_protocol import TOOL_SYSTEM, observation_content, parse_action, wire
+from orrery.tool_protocol import TOOL_SYSTEM, hermes_tools, observation_content, parse_action, wire
 from orrery.coder_references import ReferenceLibrary
 
 
@@ -357,7 +357,12 @@ def execute_scenario(scenario: Scenario, root: Path, system: str):
         source = {"kind": "original-executed-tool-dialogue", "scenario": scenario.identifier,
                   "family": scenario.family, "step": step, "fixture_sha256": fixture_hash,
                   "validator": VALIDATOR, "author": "trusted-reference-generator-v1"}
-        rows.append({"messages": list(messages), "response": response, "source": source})
+        rows.append({
+            "messages": list(messages),
+            "response": response,
+            "source": source,
+            "tools": hermes_tools("builtin"),
+        })
         messages.append({"role": "assistant", "content": response})
         if call["tool"] == "final":
             trace.append({"action": call})
