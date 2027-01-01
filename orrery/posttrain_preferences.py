@@ -681,9 +681,104 @@ def build_parser():
                    help="Feedback controller for aux-loss-free MoE router bias updates ('sign' or 'pi'; implies --use-aux-loss-free-router)")
     p.add_argument("--router-aux-loss-coef", type=float, default=None,
                    help="Override router_aux_loss_coef on the loaded MoE model (e.g. 0.0 with --use-aux-loss-free-router)")
+    p.add_argument("--policy-dtype", choices=("float32", "bfloat16", "auto"), default="float32",
+                   help="Dtype used to load full-tune policy weights (and the DPO reference). "
+                        "Default float32 keeps existing fp32 master-weight AdamW training. "
+                        "bfloat16, and auto when the checkpoint is bf16, keeps weights in bf16. "
+                        "Pair with --bf16-update stochastic so 5e-7-scale AdamW steps survive bf16 rounding.")
+    p.add_argument("--bf16-update", choices=("plain", "stochastic"), default="plain",
+                   help="Write-back mode for bf16 policy weights. Unused for fp32. "
+                        "plain (default) keeps AdamW moments in fp32 and writes bf16 weights with round-to-nearest, "
+                        "so updates near 5e-7 are mostly lost (bf16 has ~3 decimal digits). "
+                        "stochastic uses unbiased stochastic rounding via the repo SR-BF16 store, so those small "
+                        "steps move the weights in expectation; each write is noisier and resume must keep this flag.")
     p.add_argument("--resume", type=Path)
     p.add_argument("--stop-after-step", type=int)
     return p
+
+
+def policy_load_dtype_kwargs(policy_dtype: str, *, sparse_tuning: bool, device: torch.device) -> dict[str, Any]:
+    """Resolve from_pretrained dtype kwargs. Default float32 preserves sparse-CUDA native loads."""
+    if policy_dtype == "float32":
+        return {"dtype": "auto"} if (sparse_tuning and device.type == "cuda") else {"dtype": torch.float32}
+    if policy_dtype == "bfloat16":
+        return {"dtype": torch.bfloat16}
+    if policy_dtype == "auto":
+        return {"dtype": "auto"}
+    raise ValueError(f"Unsupported --policy-dtype {policy_dtype!r}")
+
+
+def trainable_uses_bf16(params) -> bool:
+    return any(param.dtype == torch.bfloat16 for param in params)
+
+
+@torch.no_grad()
+def bf16_adamw_step_(optimizer: torch.optim.AdamW, *, stochastic: bool, generator: torch.Generator | None = None) -> None:
+    """AdamW step for bf16 weights: fp32 moments and update math, then plain RTN or stochastic write-back."""
+    from orrery.muon import store_state_
+
+    for group in optimizer.param_groups:
+        lr = float(group["lr"])
+        beta1, beta2 = group["betas"]
+        eps = float(group["eps"])
+        weight_decay = float(group["weight_decay"])
+        for param in group["params"]:
+            if param.grad is None:
+                continue
+            if param.dtype not in (torch.bfloat16, torch.float32):
+                raise ValueError(f"bf16_adamw_step_ does not support parameter dtype {param.dtype}")
+            grad = param.grad.detach()
+            if grad.is_sparse:
+                raise ValueError("bf16 AdamW updates do not support sparse gradients")
+            state = optimizer.state[param]
+            if not state:
+                state["step"] = torch.tensor(0.0, dtype=torch.float32)
+                state["exp_avg"] = torch.zeros_like(param, dtype=torch.float32, memory_format=torch.preserve_format)
+                state["exp_avg_sq"] = torch.zeros_like(param, dtype=torch.float32, memory_format=torch.preserve_format)
+            if state["exp_avg"].dtype != torch.float32:
+                state["exp_avg"] = state["exp_avg"].float()
+            if state["exp_avg_sq"].dtype != torch.float32:
+                state["exp_avg_sq"] = state["exp_avg_sq"].float()
+            state["step"] = state["step"] + 1
+            step = float(state["step"])
+            exp_avg = state["exp_avg"]
+            exp_avg_sq = state["exp_avg_sq"]
+            grad32 = grad.float()
+            updated = param.detach().float()
+            if weight_decay != 0.0:
+                updated.mul_(1.0 - lr * weight_decay)
+            exp_avg.mul_(beta1).add_(grad32, alpha=1.0 - beta1)
+            exp_avg_sq.mul_(beta2).addcmul_(grad32, grad32, value=1.0 - beta2)
+            bias_correction1 = 1.0 - beta1 ** step
+            bias_correction2 = 1.0 - beta2 ** step
+            denom = exp_avg_sq.sqrt().div_(math.sqrt(bias_correction2)).add_(eps)
+            updated.addcdiv_(exp_avg, denom, value=-(lr / bias_correction1))
+            if param.dtype == torch.float32:
+                param.data.copy_(updated)
+            elif stochastic:
+                dest = param.data if param.data.is_contiguous() else param.data.contiguous()
+                store_state_(dest, updated, generator)
+                if dest is not param.data:
+                    param.data.copy_(dest)
+            else:
+                param.data.copy_(updated.to(dtype=torch.bfloat16))
+
+
+def restore_bf16_adamw_fp32_state_(optimizer: torch.optim.AdamW, saved_optimizer: dict[str, Any]) -> None:
+    """AdamW.load_state_dict casts moments to the bf16 parameter dtype; put the saved fp32 moments back."""
+    saved_state = saved_optimizer["state"]
+    for group, saved_group in zip(optimizer.param_groups, saved_optimizer["param_groups"], strict=True):
+        for param, param_id in zip(group["params"], saved_group["params"], strict=True):
+            src = saved_state.get(param_id)
+            if not src:
+                continue
+            dst = optimizer.state[param]
+            for key in ("exp_avg", "exp_avg_sq"):
+                if key in src:
+                    dst[key] = src[key].detach().to(device=param.device, dtype=torch.float32).clone()
+            if "step" in src:
+                step = src["step"]
+                dst["step"] = step.detach().clone() if torch.is_tensor(step) else step
 
 
 def main(argv=None):
@@ -747,7 +842,7 @@ def main(argv=None):
             "loss_type", "simpo_gamma", "sft_nll_coef", "compile",
             "fused_projections", "use_aux_loss_free_router", "router_bias_update_speed",
             "router_bias_mode", "router_aux_loss_coef", "use_cplm_uncertainty_gate", "use_cplm_support_tilt",
-            "dpo_batch_planner", "dpo_batch_token_cap",
+            "dpo_batch_planner", "dpo_batch_token_cap", "policy_dtype", "bf16_update",
         )
     }
     if args.dpo_batch_planner != "legacy":  # absent at the default so older checkpoints still resume
@@ -767,6 +862,10 @@ def main(argv=None):
         config["lr_schedule"] = args.lr_schedule
     if args.tune != "full":  # absent at the default so older checkpoints still resume
         config["tune"] = args.tune
+    if args.policy_dtype != "float32":  # absent at the default so older checkpoints still resume
+        config["policy_dtype"] = args.policy_dtype
+    if args.bf16_update != "plain":  # absent at the default so older checkpoints still resume
+        config["bf16_update"] = args.bf16_update
     if args.loss_type != "dpo":  # absent at the default so older checkpoints still resume
         config["loss_type"] = args.loss_type
     if is_simpo or args.simpo_gamma != 0.5:
@@ -834,7 +933,9 @@ def main(argv=None):
             for mod in m.modules():
                 if hasattr(mod, "router_aux_loss_coef"):
                     mod.router_aux_loss_coef = coef
-    load_dtype_kwargs = {"dtype": "auto"} if (sparse_tuning and device.type == "cuda") else {"dtype": torch.float32}
+    load_dtype_kwargs = policy_load_dtype_kwargs(
+        args.policy_dtype, sparse_tuning=sparse_tuning, device=device
+    )
     source_sha = checkpoint_fingerprint(args.model)
     if is_simpo:
         reference_sha = None
@@ -957,7 +1058,20 @@ def main(argv=None):
     if args.grad_checkpoint:
         policy.gradient_checkpointing_enable()
     trainable = [param for param in policy.parameters() if param.requires_grad]
-    optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.0, fused=device.type == "cuda", foreach=False)
+    use_bf16_update = trainable_uses_bf16(trainable)
+    if args.bf16_update == "stochastic" and not use_bf16_update:
+        raise ValueError("--bf16-update stochastic requires bfloat16 policy weights")
+    optimizer = torch.optim.AdamW(
+        trainable,
+        lr=args.lr,
+        weight_decay=0.0,
+        fused=device.type == "cuda" and not use_bf16_update,
+        foreach=False,
+    )
+    sr_generator = None
+    if use_bf16_update and args.bf16_update == "stochastic":
+        sr_generator = torch.Generator(device=device)
+        sr_generator.manual_seed(int(args.seed))
     step, epoch, cursor, best_step, best_loss = 0, 0, 0, 0, math.inf
     state_path, best_path = args.out / "state.pt", args.out / "best_weights.pt"
     best_reference = None
@@ -975,6 +1089,10 @@ def main(argv=None):
             policy.load_state_dict(saved["model"], strict=True)
             load_router_pi_integrals(policy, saved.get("router_pi_integrals"))
         optimizer.load_state_dict(saved["optimizer"])
+        if use_bf16_update:
+            restore_bf16_adamw_fp32_state_(optimizer, saved["optimizer"])
+        if sr_generator is not None and saved.get("bf16_sr_generator") is not None:
+            sr_generator.set_state(saved["bf16_sr_generator"])
         step, epoch, cursor = saved["step"], saved["epoch"], saved["cursor"]
         best_step, best_loss = saved["best_step"], saved["best_loss"]
         best_reference = saved.get("best_reference")
@@ -1062,6 +1180,8 @@ def main(argv=None):
                        "optimizer": optimizer.state_dict(), "step": step, "epoch": epoch, "cursor": cursor,
                        "best_step": best_step, "best_loss": best_loss, "best_reference": best_reference,
                        "rng": capture_rng_state()}
+        if sr_generator is not None:
+            payload["bf16_sr_generator"] = sr_generator.get_state()
         if sparse_tuning:
             payload["model_state_kind"] = args.tune
         else:
@@ -1222,7 +1342,10 @@ def main(argv=None):
         if not all(math.isfinite(value) for value in (loss_value, pref_value, sft_value, aux_value, margin_value, norm_value)):
             policy.reset_aux_loss_free_router_accumulators()
             raise ValueError(f"Nonfinite preference loss or gradient at step {step + 1}; weights were not updated")
-        optimizer.step()
+        if use_bf16_update:
+            bf16_adamw_step_(optimizer, stochastic=args.bf16_update == "stochastic", generator=sr_generator)
+        else:
+            optimizer.step()
         if getattr(policy.config, "use_aux_loss_free_router", False):
             if policy.model.router_requires_grad():
                 policy.update_aux_loss_free_router_biases()
