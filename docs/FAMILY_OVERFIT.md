@@ -16,7 +16,7 @@ down-weight or drop does not change `val_loss_contract`.
 | `--family-overfit-action` | `drop` | `cap` (no further wraps), `downweight`, `drop` (live mix weight 0), or `stop` the run. |
 | `--family-overfit-downweight F` | `0.5` | With `downweight`, multiply the live mix weight by `F` in `(0, 1)`. |
 | `--family-overfit-min-delta D` | `0` | Ignore moves of size `D` or smaller when updating the best or counting a rise. |
-| `--save-best-weights` | off | Keep one weights-only export at `<out>/best_weights`, replaced when the metric improves. |
+| `--save-best-weights` | off | Keep one weights-only export at `<out>/best_weights`, replaced when the metric improves. Chat/SFT runs persist the serving contract (`eos_token_id` `[5, 2]`, `chat_template` in `tokenizer_config.json`) unless `--no-configure-chat` is set. |
 | `--best-checkpoint-metric` | `combined` | `combined` uses headline `val_loss`. `family_weighted` uses a weighted mean of family val losses. |
 | `--best-checkpoint-family-weights JSON` | equal | With `family_weighted`, a JSON object of family → positive weight. |
 

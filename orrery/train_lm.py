@@ -4694,6 +4694,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="With --best-checkpoint-metric family_weighted: JSON object of family -> positive weight. "
         "Default: equal weight per family.",
     )
+    parser.add_argument(
+        "--no-configure-chat",
+        action="store_true",
+        help="Skip the chat serving contract on --save-best-weights exports (eos stays the training id, "
+        "and tokenizer_config.json is left without a chat_template). Default: persist the contract when "
+        "the run tokenizer carries a chat template, matching export_training_core.",
+    )
     # Core-v2 model flags (new models only; a --resume checkpoint keeps its own config)
     parser.add_argument("--intra-doc-mask", action="store_true", help="Block-diagonal attention over documents in a packed row (all-GQA models)")
     parser.add_argument("--attn-value-residual", action="store_true", help="ResFormer value residual from the first GQA layer")
@@ -6955,13 +6962,29 @@ def _best_family_weights(args: argparse.Namespace, family_specs: Sequence[Any]) 
     return parsed if parsed is not None else {name: 1.0 for name in names}
 
 
+def _tokenizer_chat_template(tokenizer: Any) -> str | None:
+    template = getattr(tokenizer, "chat_template", None)
+    if isinstance(template, str) and template.strip():
+        return template
+    return None
+
+
 def save_best_weights_export(
     model: OrreryForCausalLM,
     tokenizer: Any,
     out_dir: Path,
     record: Mapping[str, Any],
+    *,
+    persist_chat: bool = True,
 ) -> Path:
-    """Write a weights-only HF export of the current model to ``<out>/best_weights``, replacing the previous best."""
+    """Write a weights-only HF export of the current model to ``<out>/best_weights``, replacing the previous best.
+
+    Chat/SFT runs keep a chat template on the tokenizer. Native ``save_pretrained`` writes
+    ``chat_template.jinja`` but leaves ``generation_config.json`` at the training EOS (id 2) and
+    omits ``chat_template`` from ``tokenizer_config.json``. When ``persist_chat`` is true, apply
+    the same serving contract ``export_training_core`` writes so default ``generate()`` stops at
+    ``<|im_end|>``. ``persist_chat=False`` is the ``--no-configure-chat`` opt-out.
+    """
     dest = Path(out_dir) / "best_weights"
     staging = Path(out_dir) / ".best_weights_staging"
     if staging.exists():
@@ -6970,6 +6993,12 @@ def save_best_weights_export(
     raw_model = unwrap_compiled_blocks(model)
     raw_model.save_pretrained(staging, safe_serialization=True)
     tokenizer.save_pretrained(staging)
+    if persist_chat:
+        from orrery.release_hygiene import scrub_release_files
+        from orrery.serving_contract import persist_chat_serving_contract
+
+        scrub_release_files(staging)
+        persist_chat_serving_contract(staging, chat_template=_tokenizer_chat_template(tokenizer))
     (staging / "best.json").write_text(json.dumps(dict(record), indent=2, sort_keys=True) + "\n", encoding="utf-8")
     if dest.exists():
         shutil.rmtree(dest)
@@ -9450,6 +9479,7 @@ def _main_body(
                             "val_loss": val_res.get("val_loss"),
                             "val_loss_kind": val_res.get("val_loss_kind"),
                         },
+                        persist_chat=not bool(getattr(args, "no_configure_chat", False)),
                     )
                     best_ckpt.path = str(path)
                     print(f"  BEST_WEIGHTS step {step}: {best_ckpt.metric}={value:.6f} -> {path}", flush=True)
