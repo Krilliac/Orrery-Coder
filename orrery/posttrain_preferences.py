@@ -681,9 +681,25 @@ def build_parser():
                    help="Feedback controller for aux-loss-free MoE router bias updates ('sign' or 'pi'; implies --use-aux-loss-free-router)")
     p.add_argument("--router-aux-loss-coef", type=float, default=None,
                    help="Override router_aux_loss_coef on the loaded MoE model (e.g. 0.0 with --use-aux-loss-free-router)")
+    p.add_argument("--policy-dtype", choices=("float32", "bfloat16", "auto"), default="float32",
+                   help="Dtype used to load full-tune policy weights (and the DPO reference). "
+                        "Default float32 keeps existing fp32 master-weight AdamW training. "
+                        "bfloat16, and auto when the checkpoint is bf16, is pure-bf16 training: "
+                        "this trainer has no fp32 master copies and does not use the SR-BF16/Muon path.")
     p.add_argument("--resume", type=Path)
     p.add_argument("--stop-after-step", type=int)
     return p
+
+
+def policy_load_dtype_kwargs(policy_dtype: str, *, sparse_tuning: bool, device: torch.device) -> dict[str, Any]:
+    """Resolve from_pretrained dtype kwargs. Default float32 preserves sparse-CUDA native loads."""
+    if policy_dtype == "float32":
+        return {"dtype": "auto"} if (sparse_tuning and device.type == "cuda") else {"dtype": torch.float32}
+    if policy_dtype == "bfloat16":
+        return {"dtype": torch.bfloat16}
+    if policy_dtype == "auto":
+        return {"dtype": "auto"}
+    raise ValueError(f"Unsupported --policy-dtype {policy_dtype!r}")
 
 
 def main(argv=None):
@@ -747,7 +763,7 @@ def main(argv=None):
             "loss_type", "simpo_gamma", "sft_nll_coef", "compile",
             "fused_projections", "use_aux_loss_free_router", "router_bias_update_speed",
             "router_bias_mode", "router_aux_loss_coef", "use_cplm_uncertainty_gate", "use_cplm_support_tilt",
-            "dpo_batch_planner", "dpo_batch_token_cap",
+            "dpo_batch_planner", "dpo_batch_token_cap", "policy_dtype",
         )
     }
     if args.dpo_batch_planner != "legacy":  # absent at the default so older checkpoints still resume
@@ -767,6 +783,8 @@ def main(argv=None):
         config["lr_schedule"] = args.lr_schedule
     if args.tune != "full":  # absent at the default so older checkpoints still resume
         config["tune"] = args.tune
+    if args.policy_dtype != "float32":  # absent at the default so older checkpoints still resume
+        config["policy_dtype"] = args.policy_dtype
     if args.loss_type != "dpo":  # absent at the default so older checkpoints still resume
         config["loss_type"] = args.loss_type
     if is_simpo or args.simpo_gamma != 0.5:
@@ -834,7 +852,9 @@ def main(argv=None):
             for mod in m.modules():
                 if hasattr(mod, "router_aux_loss_coef"):
                     mod.router_aux_loss_coef = coef
-    load_dtype_kwargs = {"dtype": "auto"} if (sparse_tuning and device.type == "cuda") else {"dtype": torch.float32}
+    load_dtype_kwargs = policy_load_dtype_kwargs(
+        args.policy_dtype, sparse_tuning=sparse_tuning, device=device
+    )
     source_sha = checkpoint_fingerprint(args.model)
     if is_simpo:
         reference_sha = None

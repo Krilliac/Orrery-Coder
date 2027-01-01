@@ -10,7 +10,15 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from orrery import OrreryForCausalLM
 from orrery.posttrain_code import CHAT_TEMPLATE, configure_chat_tokenizer, collate_examples, encode_pair
-from orrery.posttrain_preferences import main, preference_loss, read_preferences, scheduled_lr, sequence_logprobs
+from orrery.posttrain_preferences import (
+    build_parser,
+    main,
+    policy_load_dtype_kwargs,
+    preference_loss,
+    read_preferences,
+    scheduled_lr,
+    sequence_logprobs,
+)
 from orrery.tests.test_posttrain_code import fixture_model
 
 
@@ -303,3 +311,106 @@ def test_moe_preferences_aux_loss_free_router_fused_projections_and_resume(tmp_p
     assert a.config.use_aux_loss_free_router is True
     assert a.config.router_bias_update_speed == pytest.approx(0.01)
     assert a.config.router_bias_mode == "pi"
+
+
+def _preference_cli(source, train, val, out, *extra):
+    return [
+        "--model", str(source), "--train", str(train), "--validation", str(val), "--out", str(out),
+        "--steps", "1", "--device", "cpu", "--attn-backend", "auto", "--batch-size", "1",
+        "--grad-accum", "1", "--max-length", "128", "--head-chunk-size", "16", "--warmup", "0",
+        "--eval-every", "1", "--save-every", "1", "--log-every", "1", "--lr", "0.0003",
+        *extra,
+    ]
+
+
+def _write_preference_pair(train, val):
+    train.write_text(json.dumps({"prompt": "Add numbers", "chosen": "def add(a,b):\n    return a+b", "rejected": "return 0"}) + "\n", encoding="utf8")
+    val.write_text(json.dumps({"prompt": "Combine inputs", "chosen": "def add(a,b):\n    return a+b", "rejected": "return 0"}) + "\n", encoding="utf8")
+
+
+def test_policy_dtype_flag_parsing():
+    required = ["--model", "m", "--train", "t", "--validation", "v", "--out", "o", "--steps", "1"]
+    parser = build_parser()
+    assert parser.parse_args(required).policy_dtype == "float32"
+    for dtype in ("float32", "bfloat16", "auto"):
+        assert parser.parse_args(required + ["--policy-dtype", dtype]).policy_dtype == dtype
+    with pytest.raises(SystemExit):
+        parser.parse_args(required + ["--policy-dtype", "float16"])
+    cpu = torch.device("cpu")
+    cuda = torch.device("cuda")
+    assert policy_load_dtype_kwargs("float32", sparse_tuning=False, device=cpu) == {"dtype": torch.float32}
+    assert policy_load_dtype_kwargs("float32", sparse_tuning=True, device=cuda) == {"dtype": "auto"}
+    assert policy_load_dtype_kwargs("bfloat16", sparse_tuning=False, device=cpu) == {"dtype": torch.bfloat16}
+    assert policy_load_dtype_kwargs("auto", sparse_tuning=False, device=cpu) == {"dtype": "auto"}
+
+
+def _floating_weight_dtype(model):
+    return model.model.embed_tokens.weight.dtype
+
+
+@pytest.mark.parametrize("policy_dtype,expected", [
+    ("float32", torch.float32),
+    ("bfloat16", torch.bfloat16),
+    ("auto", torch.float32),
+])
+def test_policy_dtype_loaded_full_tune_policy_and_dpo_reference(tmp_path, monkeypatch, policy_dtype, expected):
+    torch.set_num_threads(1)
+    source, _ = fixture_model(tmp_path)
+    train, val = tmp_path / "train.jsonl", tmp_path / "val.jsonl"
+    _write_preference_pair(train, val)
+    loaded = []
+    orig = OrreryForCausalLM.from_pretrained
+
+    def spy(path, *args, **kwargs):
+        model = orig(path, *args, **kwargs)
+        loaded.append(_floating_weight_dtype(model))
+        return model
+
+    monkeypatch.setattr("orrery.posttrain_preferences.OrreryForCausalLM.from_pretrained", spy)
+    extra = [] if policy_dtype == "float32" else ["--policy-dtype", policy_dtype]
+    main(_preference_cli(source, train, val, tmp_path / f"dpo_{policy_dtype}", *extra))
+    assert loaded == [expected, expected], f"DPO must load reference then policy in {expected}, got {loaded}"
+
+
+def test_policy_dtype_auto_honours_bf16_checkpoint(tmp_path, monkeypatch):
+    torch.set_num_threads(1)
+    source, tok = fixture_model(tmp_path)
+    bf16_src = tmp_path / "source_bf16"
+    OrreryForCausalLM.from_pretrained(source, local_files_only=True).to(dtype=torch.bfloat16).save_pretrained(
+        bf16_src, safe_serialization=True
+    )
+    tok.save_pretrained(bf16_src)
+    train, val = tmp_path / "train.jsonl", tmp_path / "val.jsonl"
+    _write_preference_pair(train, val)
+    loaded = []
+    orig = OrreryForCausalLM.from_pretrained
+
+    def spy(path, *args, **kwargs):
+        model = orig(path, *args, **kwargs)
+        loaded.append(_floating_weight_dtype(model))
+        return model
+
+    monkeypatch.setattr("orrery.posttrain_preferences.OrreryForCausalLM.from_pretrained", spy)
+    main(_preference_cli(bf16_src, train, val, tmp_path / "dpo_auto_bf16", "--policy-dtype", "auto"))
+    assert loaded == [torch.bfloat16, torch.bfloat16]
+
+
+def test_simpo_policy_dtype_does_not_construct_reference_model(tmp_path, monkeypatch):
+    torch.set_num_threads(1)
+    source, _ = fixture_model(tmp_path)
+    train, val = tmp_path / "train.jsonl", tmp_path / "val.jsonl"
+    _write_preference_pair(train, val)
+    loaded = []
+    orig = OrreryForCausalLM.from_pretrained
+
+    def spy(path, *args, **kwargs):
+        model = orig(path, *args, **kwargs)
+        loaded.append((str(path), _floating_weight_dtype(model)))
+        return model
+
+    monkeypatch.setattr("orrery.posttrain_preferences.OrreryForCausalLM.from_pretrained", spy)
+    out = tmp_path / "simpo_bf16"
+    main(_preference_cli(source, train, val, out, "--loss-type", "simpo", "--policy-dtype", "bfloat16"))
+    assert len(loaded) == 1, f"SimPO must load only the policy, saw {loaded}"
+    assert loaded[0][1] == torch.bfloat16
+    assert not (out / "reference_scores.pt").exists()
