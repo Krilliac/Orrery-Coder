@@ -3343,7 +3343,6 @@ def _sample_markdown(sample: dict[str, Any]) -> str:
 
 V5_SHARD_SCHEMA = "orrery-v5-family-shards-v1"
 WEIGHTS_LICENSE_SPDX = "MIT"
-CARD_LICENSE_NAME = "mit-with-training-data-notice"
 
 
 def _repo_license_path() -> Path:
@@ -3571,8 +3570,8 @@ def build_model_card(
             f"compiled from all training-data family manifests by `orrery-zero/factory/v5/attribution.py`. "
             f"Upstream datasets (including attribution-required and share-alike text sources where present) remain "
             f"under their own licences and are credited per family and source in `{notice_file}`. Model weights are "
-            f"governed by `LICENSE` and do not inherit share-alike terms from training text, but redistribution must "
-            f"keep both `LICENSE` and `{notice_file}`."
+            f"released under the MIT License in `LICENSE` and do not inherit share-alike terms from training text. "
+            f"Redistribution must keep both `LICENSE` and `{notice_file}`."
         )
     elif dataset == FINEWEB_EDU_DATASET:
         data_license_md = (
@@ -3669,8 +3668,7 @@ def build_model_card(
     )
 
     return f"""---
-license: other
-license_name: {CARD_LICENSE_NAME}
+license: mit
 license_link: LICENSE
 {language_yaml}library_name: transformers
 pipeline_tag: text-generation
@@ -3735,7 +3733,7 @@ print(tokenizer.decode(out[0], skip_special_tokens=True))
 
 ## License and Data Attribution
 
-Model code, weights, and tokenizer are released under the **MIT License** (see [`LICENSE`](LICENSE)) **together with the required training-data attribution notice ([`NOTICE.md`](NOTICE.md))**. This release is **not** plain MIT without its accompanying `LICENSE` and `NOTICE.md`.
+Model code, weights, and tokenizer are released under the **MIT License** (see [`LICENSE`](LICENSE)). Public releases also ship the training-data attribution notice ([`NOTICE.md`](NOTICE.md)); that notice credits upstream sources and does not change the MIT grant for the code or the weights.
 
 {data_license_md}
 """

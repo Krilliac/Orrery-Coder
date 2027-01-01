@@ -1,5 +1,6 @@
 """Tests for T8 (Lane R): train_lm calls v5 write_attribution, ships LICENSE + NOTICE.md,
-records family/source attribution in metrics, and renders a model card that never reads as plain MIT."""
+records family/source attribution in metrics, and renders a model card that states the MIT
+weights licence together with the training-data notice."""
 from __future__ import annotations
 
 import hashlib
@@ -146,14 +147,14 @@ def _card_metrics(**over) -> dict:
     return base
 
 
-def test_model_card_never_reads_as_plain_mit_and_states_weights_license_plus_notice():
+def test_model_card_states_mit_weights_license_plus_notice():
     card = train_lm.build_model_card(_card_metrics(), {"trunk_layer_types": ["gqa"]}, samples=[])
     front = card.split("---")[1]
-    assert "license: mit" not in front.lower()
-    assert "license: other" in front
-    assert "license_name:" in front and "notice" in front.lower()
+    assert "license: mit" in front.lower()
+    assert "license: other" not in front.lower()
     assert "NOTICE.md" in card and "LICENSE" in card
-    assert "not plain mit" in card.lower() or "not** plain mit" in card.lower() or "plain mit" in card.lower()
+    assert "MIT License" in card
+    assert "weights" in card.lower()
 
 
 def test_model_card_lists_all_data_families_with_upstream_ids_and_revisions():
@@ -184,7 +185,7 @@ def test_model_card_lists_all_data_families_with_upstream_ids_and_revisions():
     )
     card = train_lm.build_model_card(metrics, {"trunk_layer_types": ["gqa"]}, samples=[])
     front = card.split("---")[1]
-    assert "license: mit" not in front.lower()
+    assert "license: mit" in front.lower()
     assert "- org/wiki-dump" in front and "- org/books-pd" in front
     for needle in ("wiki", "books_pd", "org/wiki-dump", REV_WIKI, "org/books-pd", REV_PD, "NOTICE.md", "LICENSE", "9" * 64):
         assert needle in card, needle
@@ -261,7 +262,7 @@ def test_train_lm_data_families_v5_calls_write_attribution_and_passes_release_ga
 
     card = (rel / "README.md").read_text(encoding="utf-8")
     front = card.split("---")[1]
-    assert "license: mit" not in front.lower()
+    assert "license: mit" in front.lower()
     assert "- org/wiki-dump" in front and "- org/books-pd" in front
     for needle in ("wiki", "books_pd", "org/wiki-dump", REV_WIKI, "org/books-pd", REV_PD, "NOTICE.md", "LICENSE", notice_sha):
         assert needle in card, needle
@@ -363,7 +364,7 @@ def test_train_lm_single_v5_data_dir_writes_notice_and_attribution(v5_tok, tmp_p
     assert metrics["attribution"]["notice_file"] == "NOTICE.md"
     card = (rel / "README.md").read_text(encoding="utf-8")
     assert "org/wiki-dump" in card and REV_WIKI in card and "NOTICE.md" in card
-    assert "license: mit" not in card.split("---")[1].lower()
+    assert "license: mit" in card.split("---")[1].lower()
 
 
 def test_train_lm_fails_closed_when_v5_attribution_cannot_be_compiled(v5_tok, tmp_path):

@@ -7,3 +7,7 @@ A pretrained dense Orrery was widened to a 537,997,312-parameter core, continued
 Development evaluation passed 2/24 Python tasks and 0/8 workspace tasks. The release files reproduce the verified native tensor payloads. Data were repartitioned into ordinary safetensors with every frozen tensor byte-checked against the trained export. This remains an experimental coding model.
 
 After cloning, run `python fetch_weights.py moe-3b` followed by `python chat.py moe-3b`. [Checksums](weights.json) · [Training sources](../../FOUNDATION_PROVENANCE.md) · [Hardware](../../HARDWARE.md)
+
+## License
+
+The implementation and these released model weights are covered by the repository [MIT license](../../LICENSE). Training sources keep their own notices and terms; see [FOUNDATION_PROVENANCE.md](../../FOUNDATION_PROVENANCE.md) and [notices/](../../notices/).
