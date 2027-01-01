@@ -95,9 +95,11 @@ def write_derived_card(dst: Path, *, how: str, config: dict[str, Any]) -> None:
         tags.append("gated-deltanet")
     front = "\n".join(f"- {t}" for t in tags)
     text = (
-        f"---\nlibrary_name: transformers\ntags:\n{front}\n---\n\n# Orrery checkpoint\n\n"
+        f"---\nlibrary_name: transformers\nlicense: mit\ntags:\n{front}\n---\n\n# Orrery checkpoint\n\n"
         f"{how}\n\nThe configuration and modeling code in this folder (`configuration_orrery.py`, "
-        f"`modeling_orrery.py`) is loaded with `trust_remote_code=True`; read it before running it.\n"
+        f"`modeling_orrery.py`) is loaded with `trust_remote_code=True`; read it before running it.\n\n"
+        f"The implementation and these released model weights are covered by the MIT License "
+        f"(see `LICENSE` when that file is shipped with the checkpoint).\n"
     )
     Path(dst).write_text(text, encoding="utf-8")
 

@@ -7,11 +7,12 @@ to a new model. Prepared counts below describe data artifacts; a checkpoint's
 own training record must identify what it actually consumed, including any
 mixture exclusions or repeated sampling.
 
-This repository's MIT implementation license does not relicense these sources
-or establish a blanket weight license. Original authors and projects retain
-their notices and terms. No source owner endorses this project. The publication
-contains public attribution/license documents and aggregate hashes only, rather
-than training examples, source archives, private tasks, or execution journals.
+This repository's MIT license covers the implementation and the released model
+weights. It does not relicense these sources. Original authors and projects
+retain their notices and terms. No source owner endorses this project. The
+publication contains public attribution/license documents and aggregate hashes
+only, rather than training examples, source archives, private tasks, or
+execution journals.
 
 ## Consolidated library corpus: release-004
 

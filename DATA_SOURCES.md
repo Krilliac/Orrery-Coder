@@ -6,11 +6,11 @@ dataset or that later training experiments are included in these release tags.
 Per-checkpoint [dense](checkpoints/dense-214m/weights.json) and
 [MoE](checkpoints/moe-1b/weights.json) manifests identify the released artifacts.
 
-The top-level [MIT license](LICENSE) covers repository implementation code.
-It does not relicense source datasets, copied third-party files, or their
-underlying works. Retain the source-specific attribution and full license notices
-bundled under [notices/](notices/). No broader weight or content rights are
-asserted by this summary.
+The top-level [MIT license](LICENSE) covers repository implementation code and
+the released model weights, including `dense-214m-v1`, `moe-1b-v1`, and later
+Orrery checkpoints. It does not relicense source datasets, copied third-party
+files, or their underlying works. Retain the source-specific attribution and
+full license notices bundled under [notices/](notices/).
 
 ## Base web pretraining
 

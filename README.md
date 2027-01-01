@@ -464,8 +464,9 @@ foundation track has separate [data provenance](FOUNDATION_PROVENANCE.md). See t
 
 ## License
 
-The repository [MIT license](LICENSE) applies to its implementation. Third-party
-materials retain their own notices and terms in [notices/](notices/). This document
-does not assert a blanket license grant for model weights, training data, or
-generated programs; consult the verified source records and applicable upstream
-terms.
+The repository [MIT license](LICENSE) covers the implementation and the released
+model weights, including `krill156/orrery-zero-1b-gqa` and all Orrery checkpoints.
+Third-party materials retain their own notices and terms in [notices/](notices/).
+Training data remains under the licences of its upstream sources; consult the
+verified source records and applicable upstream terms. Generated programs are
+model outputs and keep the terms that apply to those outputs.

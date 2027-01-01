@@ -764,8 +764,8 @@ def _render(sources: Mapping[tuple[str, str], _Source], rows: Mapping[tuple[str,
     out += [f"Families: {len(families)}; sources: {len(sources)}; documents: {total_docs:,}; tokens: {total_tokens:,} "
             f"(token bytes: {total_tokens * 2:,})", ""]
     out += ["The model was trained on the data below. Credit is given as each licence requires. Text under a "
-            "share-alike licence (CC-BY-SA, GFDL) is credited here; the model weights are released under the licence "
-            "in the LICENSE file and are not offered under that share-alike licence. The source datasets and the "
+            "share-alike licence (CC-BY-SA, GFDL) is credited here; the model weights are released under the MIT "
+            "License in the LICENSE file and are not offered under that share-alike licence. The source datasets and the "
             "original text stay under their own licences.", "",
             "Counts: documents are the rows of the shard doc_meta sidecars; tokens are the summed token lengths "
             "(framing ids included); token bytes are tokens x 2 (uint16 shards). The size of the original text is not "
