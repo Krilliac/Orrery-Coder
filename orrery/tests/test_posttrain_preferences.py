@@ -11,7 +11,9 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from orrery import OrreryForCausalLM
 from orrery.posttrain_code import CHAT_TEMPLATE, configure_chat_tokenizer, collate_examples, encode_pair
 from orrery.posttrain_preferences import (
+    bf16_adamw_step_,
     build_parser,
+    restore_bf16_adamw_fp32_state_,
     main,
     policy_load_dtype_kwargs,
     preference_loss,
@@ -336,6 +338,11 @@ def test_policy_dtype_flag_parsing():
         assert parser.parse_args(required + ["--policy-dtype", dtype]).policy_dtype == dtype
     with pytest.raises(SystemExit):
         parser.parse_args(required + ["--policy-dtype", "float16"])
+    assert parser.parse_args(required).bf16_update == "plain"
+    for mode in ("plain", "stochastic"):
+        assert parser.parse_args(required + ["--bf16-update", mode]).bf16_update == mode
+    with pytest.raises(SystemExit):
+        parser.parse_args(required + ["--bf16-update", "nearest"])
     cpu = torch.device("cpu")
     cuda = torch.device("cuda")
     assert policy_load_dtype_kwargs("float32", sparse_tuning=False, device=cpu) == {"dtype": torch.float32}
@@ -414,3 +421,42 @@ def test_simpo_policy_dtype_does_not_construct_reference_model(tmp_path, monkeyp
     assert len(loaded) == 1, f"SimPO must load only the policy, saw {loaded}"
     assert loaded[0][1] == torch.bfloat16
     assert not (out / "reference_scores.pt").exists()
+
+
+def _bf16_adamw_step_from_ones(stochastic, n=1_000_000, seed=1234):
+    param = torch.nn.Parameter(torch.ones(n, dtype=torch.bfloat16))
+    param.grad = torch.ones(n, dtype=torch.bfloat16)
+    optimizer = torch.optim.AdamW([param], lr=5e-7, weight_decay=0.0, foreach=False)
+    generator = torch.Generator().manual_seed(seed) if stochastic else None
+    bf16_adamw_step_(optimizer, stochastic=stochastic, generator=generator)
+    return param, optimizer
+
+
+def test_bf16_update_plain_is_noop_and_stochastic_moves_weights_in_expectation():
+    # First AdamW step at lr=5e-7 is ~5e-7, far below half a bf16 ulp at 1.0 (2^-8).
+    plain, plain_opt = _bf16_adamw_step_from_ones(False)
+    assert torch.equal(plain, torch.ones_like(plain)), "plain bf16 write-back should drop a 5e-7 AdamW step"
+    assert plain_opt.state[plain]["exp_avg"].dtype == torch.float32
+    assert plain_opt.state[plain]["exp_avg_sq"].dtype == torch.float32
+
+    stochastic, stoch_opt = _bf16_adamw_step_from_ones(True)
+    assert stoch_opt.state[stochastic]["exp_avg"].dtype == torch.float32
+    assert stoch_opt.state[stochastic]["exp_avg_sq"].dtype == torch.float32
+    unique_vals = set(stochastic.float().unique().tolist())
+    assert unique_vals <= {1.0, 1.0 - 2.0 ** -8}
+    mean_move = (stochastic.float() - 1.0).mean().item()
+    assert abs(mean_move - (-5e-7)) < 1.5e-7, (mean_move, -5e-7)
+    assert not torch.equal(stochastic, torch.ones_like(stochastic))
+
+    saved = stoch_opt.state_dict()
+    reloaded_param = torch.nn.Parameter(stochastic.detach().clone())
+    reloaded = torch.optim.AdamW([reloaded_param], lr=5e-7, weight_decay=0.0, foreach=False)
+    reloaded.load_state_dict(saved)
+    restore_bf16_adamw_fp32_state_(reloaded, saved)
+    assert reloaded.state[reloaded_param]["exp_avg"].dtype == torch.float32
+    torch.testing.assert_close(
+        reloaded.state[reloaded_param]["exp_avg"],
+        stoch_opt.state[stochastic]["exp_avg"],
+        atol=0,
+        rtol=0,
+    )
