@@ -116,3 +116,28 @@ test('callers own results and cannot change subsequent census calculations', () 
   assert.equal(next.groups[0].parameters, 67108864);
   assert.equal(arch.params, 968973331);
 });
+
+test('FlexOlmo 3x1 MoE architecture (1 shared + 3 routed experts) reconciles to 3,045,276,691 parameters', () => {
+  const moe3x1 = Object.freeze({
+    model: 'orrery-moe-3x1', params: 3_045_276_691, num_layers: 20,
+    hidden_size: 2048, intermediate_size: 5632, shared_expert_intermediate_size: 5632,
+    num_experts: 3, num_experts_per_tok: 2, num_expert_slots: 4, has_router_bias: false,
+    num_q_heads: 16, num_kv_heads: 4, head_dim: 128, vocab_size: 32768,
+    attn_value_residual: true, total_mlp_neurons: 450_560, total_q_heads: 320, total_kv_heads: 80,
+  });
+  const census = parameterCensus(moe3x1);
+  assert.ok(census);
+  assert.equal(census.total, 3_045_276_691);
+  assert.deepEqual(Object.fromEntries(census.groups.map(r => [r.key, r.parameters])), {
+    embedding: 67_108_864,
+    attention: 209_715_200,
+    mlp: 2_768_240_640,
+    router: 122_880,
+    norm: 89_088,
+    residual: 19,
+  });
+  const withBias = { ...moe3x1, has_router_bias: true, params: 3_045_276_751 };
+  assert.equal(parameterCensus(withBias).total, 3_045_276_751);
+  assert.equal(parameterCensus({ ...moe3x1, params: 3_045_276_690 }), null);
+  assert.equal(cacheBudget(moe3x1, 4096).bytes, 167_772_160);
+});

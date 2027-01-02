@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
-os.environ["HIP_VISIBLE_DEVICES"] = "-1"
+os.environ["HIP_VISIBLE_DEVICES"] = ""
 os.environ.setdefault("OMP_NUM_THREADS", "4")
 
 APP_DIR = Path(__file__).resolve().parent
