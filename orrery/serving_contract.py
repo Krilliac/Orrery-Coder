@@ -28,13 +28,29 @@ def _write_json(path: Path, data: dict[str, Any]) -> None:
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
 def _token_id(tokenizer_json: dict[str, Any], name: str) -> int | None:
     for entry in tokenizer_json.get("added_tokens") or []:
-        if entry.get("content") == name and isinstance(entry.get("id"), int):
+        if entry.get("content") == name and _is_strict_int(entry.get("id")):
             return int(entry["id"])
     vocab = (tokenizer_json.get("model") or {}).get("vocab") or {}
     value = vocab.get(name)
-    return int(value) if isinstance(value, int) else None
+    return int(value) if _is_strict_int(value) else None
+
+
+def _token_name(tokenizer_json: dict[str, Any], token_id: int) -> str | None:
+    for entry in tokenizer_json.get("added_tokens") or []:
+        eid = entry.get("id")
+        if _is_strict_int(eid) and eid == token_id and isinstance(entry.get("content"), str):
+            return str(entry["content"])
+    vocab = (tokenizer_json.get("model") or {}).get("vocab") or {}
+    for tok, tid in vocab.items():
+        if _is_strict_int(tid) and tid == token_id:
+            return str(tok)
+    return None
 
 
 def persist_chat_serving_contract(
@@ -98,13 +114,46 @@ def persist_chat_serving_contract(
         if entry.get("content") in formats.TEXT_VISIBLE_MARKERS:
             entry["special"] = False
 
+    cfg_bos_id: int | None = None
+    cfg_bos_name: str | None = None
+    cfg_path = root / "config.json"
+    if cfg_path.is_file():
+        cfg = _read_json(cfg_path)
+        raw_cfg_bos = cfg.get("bos_token_id")
+        if _is_strict_int(raw_cfg_bos):
+            resolved_name = _token_name(tokenizer_json, int(raw_cfg_bos))
+            if resolved_name is not None:
+                cfg_bos_id = int(raw_cfg_bos)
+                cfg_bos_name = resolved_name
+                if isinstance(tok_cfg.get("bos_token"), dict):
+                    tok_cfg["bos_token"] = {**tok_cfg["bos_token"], "content": cfg_bos_name}
+                else:
+                    tok_cfg["bos_token"] = cfg_bos_name
+                if tok_cfg.get("bos_token_id") is not None:
+                    tok_cfg["bos_token_id"] = cfg_bos_id
+
     _write_json(tok_json_path, tokenizer_json)
     _write_json(tok_cfg_path, tok_cfg)
 
+    stm_path = root / "special_tokens_map.json"
+    if cfg_bos_name is not None and stm_path.is_file():
+        stm = _read_json(stm_path)
+        if "bos_token" in stm:
+            if isinstance(stm.get("bos_token"), dict):
+                stm["bos_token"] = {**stm["bos_token"], "content": cfg_bos_name}
+            else:
+                stm["bos_token"] = cfg_bos_name
+            _write_json(stm_path, stm)
+
     gen_path = root / "generation_config.json"
     generation = _read_json(gen_path) if gen_path.is_file() else {}
-    generation["bos_token_id"] = int(generation.get("bos_token_id") or bos_id)
-    generation["pad_token_id"] = int(generation.get("pad_token_id") if generation.get("pad_token_id") is not None else pad_id)
+    if cfg_bos_id is not None:
+        generation["bos_token_id"] = int(cfg_bos_id)
+    else:
+        raw_gen_bos = generation.get("bos_token_id")
+        generation["bos_token_id"] = int(raw_gen_bos if _is_strict_int(raw_gen_bos) else bos_id)
+    raw_gen_pad = generation.get("pad_token_id")
+    generation["pad_token_id"] = int(raw_gen_pad if _is_strict_int(raw_gen_pad) else pad_id)
     generation["eos_token_id"] = [int(im_end_id), int(eos_id)]
     _write_json(gen_path, generation)
 
